@@ -1,3 +1,4 @@
+#include <map>
 #include "PsyX_GPU.h"
 
 #include "PsyX/PsyX_globals.h"
@@ -221,8 +222,9 @@ inline void ApplyVertexPGXP(GrVertex* v, const PGXPVData& vd, float ofsX,
 
 	// Preserve the exact unsaturated projection which generated the packet.
 	// Only the framebuffer-page part of OFX/OFY is wrapped to the display.
-	const float centerX = fmodf(vd.ofx, dispW);
-	const float centerY = fmodf(vd.ofy, dispH);
+	// (dentro de la pagina fmodf devuelve lo mismo: se ahorra la llamada, dos por vertice)
+	const float centerX = vd.ofx >= 0.0f && vd.ofx < dispW ? vd.ofx : fmodf(vd.ofx, dispW);
+	const float centerY = vd.ofy >= 0.0f && vd.ofy < dispH ? vd.ofy : fmodf(vd.ofy, dispH);
 	const float screenX = vd.sx - vd.ofx + centerX + ofsX;
 	const float screenY = vd.sy - vd.ofy + centerY + ofsY;
 	v->x				= screenX / dispW - 0.5f;
@@ -862,6 +864,79 @@ int GR_UsesWorldDepth(const GrVertex* triangle, int depthRequested)
 		triangle[2].scr_h > 0.0f;
 }
 
+// SF3 v270: pasada previa de profundidad (g_psyx_depthPrepass, la pone el
+// dibujo nativo para las salas). pass 1 = solo profundidad de lo opaco;
+// pass 2 = color con profundidad EQUAL (cada pixel se sombrea una vez).
+int g_psyx_depthPrepass = 0;
+int g_psyx_roomPass = 0;
+int g_psyx_tilesActive = 1;  // v272: la tabla de orden que se dibuja es la de las salas
+extern void GR_PrepassMode(int pass);
+extern void GR_SetPrepassUniform(void);
+extern void GR_EqualDepthState(int on);
+extern void GR_PrepassClearGate(void);
+static void DrawSplitPass(const GPUDrawSplit& split, int pass)
+{
+	const bool opaque = split.blendMode == BM_NONE && !split.drawPrimMode;
+	if(pass == 1 && !opaque)
+		return;
+	GR_SetStencilMode(split.drawPrimMode);
+	GR_SetTexture(split.textureId, split.texFormat, split.textureFilterMode);
+	GR_SetTextureBlendMode(split.blendMode);
+	if(pass == 1)
+		GR_SetPrepassUniform();
+	if(split.texFormat == TF_32_BIT_RGBA)
+		GR_SetOverrideTextureSize(split.drawenv.tw.w, split.drawenv.tw.h);
+	const bool drawOnScreen = split.drawenv.dfe;
+	GR_SetupClipMode(&split.drawenv.clip, drawOnScreen);
+	GR_SetOffscreenState(&split.drawenv.clip, !drawOnScreen);
+	GR_SetBlendMode(split.blendMode);
+	const bool depthRequested = g_RequestedDepthMode != 0;
+	const bool depthWrite = split.blendMode == BM_NONE;
+	int runStart = split.startVertex, runVertices = 0;
+	bool runUsesDepth = false;
+	const auto flushRun = [&]()
+	{
+		if(runVertices == 0)
+			return;
+		if(pass == 1)
+		{
+			if(runUsesDepth)
+			{
+				GR_SetDepthState(1, 1);
+				GR_DrawTriangles(runStart, runVertices / 3);
+			}
+		}
+		else if(runUsesDepth && opaque)
+		{
+			GR_EqualDepthState(1);
+			GR_DrawTriangles(runStart, runVertices / 3);
+			GR_EqualDepthState(0);
+			GR_SetStencilMode(split.drawPrimMode);
+		}
+		else
+		{
+			GR_SetDepthState(runUsesDepth ? 1 : 0, runUsesDepth && depthWrite ? 1 : 0);
+			GR_DrawTriangles(runStart, runVertices / 3);
+		}
+		runVertices = 0;
+	};
+	for(int vertexIndex = split.startVertex;
+		vertexIndex < split.startVertex + split.numVerts; vertexIndex += 3)
+	{
+		const GrVertex* triangle = &g_vertexBuffer[vertexIndex];
+		const bool usesDepth = GR_UsesWorldDepth(triangle, depthRequested) != 0;
+		if(runVertices != 0 && runUsesDepth != usesDepth)
+			flushRun();
+		if(runVertices == 0)
+		{
+			runStart = vertexIndex;
+			runUsesDepth = usesDepth;
+		}
+		runVertices += 3;
+	}
+	flushRun();
+}
+
 void DrawSplit(const GPUDrawSplit& split)
 {
 	if(split.debugText)
@@ -963,11 +1038,67 @@ void DrawAllSplits()
 		ClearSplits();
 		return;
 	}
+	// SF3 v272: teselas filtradas por la tarjeta grafica (solo lo opaco de las salas)
+	{
+		const bool tiles = g_psyx_roomPass && g_psyx_tilesActive && GR_TilesEnabled();
+		for(int i = 1; i <= g_splitIndex; i++)
+		{
+			const GPUDrawSplit& sp = g_splits[i];
+			const bool eligible = tiles && sp.blendMode == BM_NONE && sp.textureFilterMode > 0 &&
+								  (sp.texFormat == TF_4_BIT || sp.texFormat == TF_8_BIT || sp.texFormat == TF_16_BIT);
+			unsigned long long lastKey = ~0ull; float lastLayer = 0.0f;
+			for(int v = sp.startVertex; v + 2 < sp.startVertex + sp.numVerts; v += 3)
+			{
+				GrVertex* t = &g_vertexBuffer[v];
+				float layer = 0.0f;
+				if(eligible)
+				{
+					const unsigned long long key = (unsigned long long)(unsigned)t[0].page << 48 ^ (unsigned long long)(unsigned)t[0].clut << 32 ^
+												   (unsigned long long)t[0].umin | (unsigned long long)t[0].vmin << 8 | (unsigned long long)t[0].umax << 16 | (unsigned long long)t[0].vmax << 24;
+					if(key == lastKey) layer = lastLayer;
+					else { layer = GR_TileLayer(sp.texFormat, int(t[0].page), int(t[0].clut), t[0].umin, t[0].vmin, t[0].umax, t[0].vmax); lastKey = key; lastLayer = layer; }
+				}
+				t[0].tile = t[1].tile = t[2].tile = layer;
+			}
+		}
+	}
 	// next code ideally should be called before EndScene
 	GR_UpdateVertexBuffer(g_vertexBuffer, g_vertexIndex);
 
-	for(int i = 1; i <= g_splitIndex; i++)
-		DrawSplit(g_splits[i]);
+	if(static const bool tl = getenv("SF3N_TESELAS_LOG") != nullptr; tl && g_psyx_depthPrepass >= 0 && g_psyx_roomPass)
+	{
+		static std::map<unsigned long long, int> uniq; static int sizes[9][9] = {}; static int frames = 0; static int big = 0;
+		for(int i = 1; i <= g_splitIndex; i++)
+		{
+			const GPUDrawSplit& sp = g_splits[i];
+			if(sp.blendMode != BM_NONE || sp.texFormat == TF_32_BIT_RGBA) continue;
+			for(int v = sp.startVertex; v < sp.startVertex + sp.numVerts; v += 3)
+			{
+				const GrVertex& q = g_vertexBuffer[v];
+				const int w = q.umax - q.umin + 1, h = q.vmax - q.vmin + 1;
+				int cw = 0, ch = 0; while((1 << cw) < w) ++cw; while((1 << ch) < h) ++ch;
+				const unsigned long long key = (unsigned long long)(unsigned)q.page << 48 ^ (unsigned long long)(unsigned)q.clut << 32 ^ (unsigned long long)q.umin << 24 ^ (unsigned long long)q.vmin << 16 ^ (unsigned long long)q.umax << 8 ^ q.vmax;
+				if(uniq.emplace(key, 1).second) { sizes[cw][ch]++; if(w > 64 || h > 64) ++big; }
+			}
+		}
+		if(++frames % 120 == 0) { FILE* f = fopen("teselas.txt", "w"); if(f) { fprintf(f, "teselas unicas %zu (>64: %d)\n", uniq.size(), big); for(int a = 0; a < 9; ++a) for(int b2 = 0; b2 < 9; ++b2) if(sizes[a][b2]) fprintf(f, "  %dx%d: %d\n", 1 << a, 1 << b2, sizes[a][b2]); fclose(f); } }
+	}
+	extern int g_cfg_pgxpZBuffer;
+	if(g_psyx_depthPrepass && g_RequestedDepthMode != 0 && g_cfg_pgxpZBuffer)
+	{
+		GR_PrepassMode(1);
+		for(int i = 1; i <= g_splitIndex; i++)
+			DrawSplitPass(g_splits[i], 1);
+		GR_PrepassMode(2);
+		for(int i = 1; i <= g_splitIndex; i++)
+			DrawSplitPass(g_splits[i], 2);
+		GR_PrepassClearGate();
+	}
+	else
+	{
+		for(int i = 1; i <= g_splitIndex; i++)
+			DrawSplit(g_splits[i]);
+	}
 
 	ClearSplits();
 }

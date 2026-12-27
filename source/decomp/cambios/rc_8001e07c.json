@@ -1,0 +1,19 @@
+[
+[0, 1, ["#include \"../auto/rc.h\"", "void sf3_diag_sala(uint32_t emd);", "", "int rc_8001e07c(sf3_ctx* c)"]],
+[4, 5, ["    L_8001e07c: sf3_diag_sala(c->r[4]); if (c->n + 15 > c->lim) { c->pc = 0x8001e07cu; return 1; } c->n += 15; c->r[29] = c->r[29] + 0xffffff94u;"]],
+[23, 24, ["    c->r[14] = c->r[0] + 0x0u;"]],
+[378, 379, ["    { c->r[31] = 0x8001e740u; { uint8_t* p = rc_p(c->r[12] + 0xcu); if (!p) { c->n -= 2; c->pc = 0x8001e738u; return 1; } c->r[12] = rc_ld32(p); } { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 179, rc_8001d7b0, 0x8001d7b0u, 0x8001e740u, sp0)) return 1;     } }"]],
+[380, 381, ["    L_8001e748: if (c->n + 2 > c->lim) { c->pc = 0x8001e748u; return 1; } c->n += 2; { c->r[31] = 0x8001e750u; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 182, rc_8001dc20, 0x8001dc20u, 0x8001e750u, sp0)) return 1;     } }"]],
+[407, 408, ["    { c->r[31] = 0x8001e7c4u; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 181, rc_8001db40, 0x8001db40u, 0x8001e7c4u, sp0)) return 1;     } }"]],
+[414, 415, ["    { c->r[31] = 0x8001e7e8u; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 181, rc_8001db40, 0x8001db40u, 0x8001e7e8u, sp0)) return 1;     } }"]],
+[421, 422, ["    { c->r[31] = 0x8001e80cu; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 181, rc_8001db40, 0x8001db40u, 0x8001e80cu, sp0)) return 1;     } }"]],
+[435, 436, ["    { c->r[31] = 0x8001e854u; { uint8_t* p = rc_p(c->r[12] + 0xcu); if (!p) { c->n -= 2; c->pc = 0x8001e84cu; return 1; } c->r[12] = rc_ld32(p); } { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 179, rc_8001d7b0, 0x8001d7b0u, 0x8001e854u, sp0)) return 1;     } }"]],
+[437, 438, ["    L_8001e85c: if (c->n + 2 > c->lim) { c->pc = 0x8001e85cu; return 1; } c->n += 2; { c->r[31] = 0x8001e864u; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 182, rc_8001dc20, 0x8001dc20u, 0x8001e864u, sp0)) return 1;     } }"]],
+[457, 458, ["    L_8001e8b4: if (c->n + 2 > c->lim) { c->pc = 0x8001e8b4u; return 1; } c->n += 2; { c->r[31] = 0x8001e8bcu; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 185, rc_8001decc, 0x8001deccu, 0x8001e8bcu, sp0)) return 1;     } }"]],
+[543, 544, ["    { c->r[31] = 0x8001ea30u; { uint8_t* p = rc_p(c->r[10] + 0xcu); if (!p) { c->n -= 2; c->pc = 0x8001ea28u; return 1; } c->r[13] = rc_ld32(p); } { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 181, rc_8001db40, 0x8001db40u, 0x8001ea30u, sp0)) return 1;     } }"]],
+[1039, 1040, ["    { c->r[31] = 0x8001f320u; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 190, rc_8001fb90, 0x8001fb90u, 0x8001f320u, sp0)) return 1;     } }"]],
+[1045, 1046, ["    L_8001f340: if (c->n + 2 > c->lim) { c->pc = 0x8001f340u; return 1; } c->n += 2; { c->r[31] = 0x8001f348u; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 188, rc_8001f9bc, 0x8001f9bcu, 0x8001f348u, sp0)) return 1;     } }"]],
+[1065, 1066, ["    { c->r[31] = 0x8001f3b4u; ; { const uint32_t sp0 = c->r[29]; if (rc_llama(c, 189, rc_8001fafc, 0x8001fafcu, 0x8001f3b4u, sp0)) return 1;     } }"]],
+[1231, 1231, ["", "    { const uint32_t sg = r32(0x80768114u); if (sg && c->r[13] != sg) c->r[15] = 0; }"]],
+[1361, 1361, [""]]
+]

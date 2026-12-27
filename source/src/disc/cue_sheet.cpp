@@ -48,6 +48,27 @@ std::uint32_t DataTrack::userDataOffset() const noexcept {
 }
 
 CueSheet CueSheet::load(const std::filesystem::path& cue_path) {
+
+    if (uppercase(cue_path.extension().string()) != ".CUE") {
+        std::ifstream disco{cue_path, std::ios::binary};
+        unsigned char cab[16]{}, vol[6]{};
+        if (!disco || !disco.read(reinterpret_cast<char*>(cab), sizeof cab)) {
+            throw core::Error{core::ErrorCode::io, "Cannot open disc image"};
+        }
+        bool marca = cab[0] == 0 && cab[11] == 0;
+        for (int i = 1; i <= 10; ++i) marca = marca && cab[i] == 0xff;
+        CueSheet result;
+        result.path_ = cue_path;
+        if (marca && (cab[15] == 1 || cab[15] == 2)) {
+            result.data_track_ = DataTrack{cue_path, cab[15] == 2 ? TrackMode::mode2_2352 : TrackMode::mode1_2352, 0};
+            return result;
+        }
+        if (disco.seekg(16 * 2048) && disco.read(reinterpret_cast<char*>(vol), sizeof vol) && std::string(reinterpret_cast<char*>(vol) + 1, 5) == "CD001") {
+            result.data_track_ = DataTrack{cue_path, TrackMode::mode1_2048, 0};
+            return result;
+        }
+        throw core::Error{core::ErrorCode::invalid_format, "Not a disc image"};
+    }
     std::ifstream stream{cue_path};
     if (!stream) {
         throw core::Error{core::ErrorCode::io, "Cannot open CUE file: " + cue_path.string()};

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cctype>
 #include <cstdint>
@@ -21,17 +22,25 @@ inline const std::vector<std::string>& weaponTableNames() {
   static const std::vector<std::string> v = {
       "GLOCK17", "GLOKSIL", "COLT45", "FALCON", "GLOCK18", "MP5", "MP5S", "AK102", "M16", "BIZON2", "H11",
       "AU300", "MARS", "SPYDER", "G3", "BERELLI", "UAS12", "MIL15", "MAKS", "SUPERG", "SUPERGS", "DRAGSVD",
-      "TASER", "GRENLAUN", "FLAMETRK", "CHNGUN", "TEARGUN", "CROSSBOW", "TASERH", "KNIFE", "GRENADE", "GASGREN", "STRYKER"};
+      "TASER", "GRENLAUN", "FLAMETRK", "CHNGUN", "TEARGUN", "CROSSBOW", "TASERH", "KNIFE", "GRENADE", "GASGREN", "COMBATSG", "REVOLVER", "SUPERG1"};
   return v;
 }
 
+inline std::atomic<bool>& revolverPuesto() { static std::atomic<bool> b{false}; return b; }
+inline std::atomic<bool>& superG1Puesta() { static std::atomic<bool> b{false}; return b; }
 inline std::string weaponIdName(int id) {
   const auto& n = weaponTableNames();
   if (id >= 1 && id <= 32) return n[std::size_t(id - 1)];
-  if (id == 37) return "STRYKER";
+  if (id == 37) return "COMBATSG";
+  if (id == 36 && revolverPuesto()) return "REVOLVER";
+  if (id == 35 && superG1Puesta()) return "SUPERG1";
   return {};
 }
+
+inline std::string weaponIdNameEnLinea(int id) { return id == 36 ? std::string("REVOLVER") : id == 35 ? std::string("SUPERG1") : weaponIdName(id); }
 inline int weaponGameId(const std::string& name) {
+  if (name == "REVOLVER") return 36;
+  if (name == "SUPERG1") return 35;
   for (int id = 1; id <= 39; ++id) if (weaponIdName(id) == name) return id;
   return 0;
 }
@@ -55,6 +64,7 @@ inline void loadWeaponConfig(const std::string& armasDir, FILE* log) {
   weaponConfigDir() = armasDir;
   auto& cfg = weaponConfigs(); cfg.clear();
   for (const auto& w : weaponTableNames()) cfg[w].humo = weaponSmokeDefault(w);
+  cfg["REVOLVER"].sonido = "sonidos/REVOLVER.wav";
   const std::string path = armasDir + "/armas.txt";
   std::string text;
 
@@ -80,8 +90,18 @@ inline void loadWeaponConfig(const std::string& armasDir, FILE* log) {
   const bool isConfig = text.find("\n[1 ") != std::string::npos || text.rfind("[1 ", 0) == 0 || text.find("CONFIGURACION DE LAS ARMAS") != std::string::npos;
   if (isConfig) {
 
+    bool nuevo58 = false;
+    if (const auto at = text.find("[37 STRYKER]"); at != std::string::npos) { text.replace(at, 12, "[37 COMBATSG]"); nuevo58 = true; }
+    if (text.find("[33 STRYKER]") == std::string::npos && text.find(" REVOLVER]") == std::string::npos) {
+      if (!text.empty() && text.back() != '\n') text += "\r\n";
+      text += "\r\n[36 REVOLVER]\r\nhumo=si\r\nfoto=\r\nicono=\r\nsonido=sonidos/REVOLVER.wav\r\nvolumen_sonido=100\r\n"; nuevo58 = true; }
+    if (text.find("[33 STRYKER]") == std::string::npos && text.find(" SUPERG1]") == std::string::npos) {
+      if (!text.empty() && text.back() != '\n') text += "\r\n";
+      text += "\r\n[35 SUPERG1]\r\nhumo=si\r\nfoto=\r\nicono=\r\nsonido=\r\nvolumen_sonido=100\r\n"; nuevo58 = true; }
+    if (nuevo58) if (FILE* f = writable ? std::fopen(path.c_str(), "wb") : nullptr) { std::fwrite(text.data(), 1, text.size(), f); std::fclose(f); }
+
     if (const auto at = text.find("[33 STRYKER]"); at != std::string::npos) {
-      text.replace(at, 12, "[37 STRYKER]");
+      text.replace(at, 12, "[37 COMBATSG]");
       if (FILE* f = writable ? std::fopen(path.c_str(), "wb") : nullptr) { std::fwrite(text.data(), 1, text.size(), f); std::fclose(f); }
     }
 
@@ -128,6 +148,7 @@ inline void loadWeaponConfig(const std::string& armasDir, FILE* log) {
       }
       else if (k == "volumen_sonido") w.volumen_sonido = std::clamp(std::atoi(v.c_str()), 0, 400);
     }
+    if (cfg["REVOLVER"].sonido.empty()) cfg["REVOLVER"].sonido = "sonidos/REVOLVER.wav";
     if (log) std::fprintf(log, "armas: configuracion leida de %s (%zu armas)\n", path.c_str(), cfg.size());
     return;
   }
@@ -152,7 +173,7 @@ inline void loadWeaponConfig(const std::string& armasDir, FILE* log) {
     std::fprintf(f, "# modelo esta en informe_armas.txt (se rehace al arrancar).\r\n");
     const auto& names = weaponTableNames();
     for (std::size_t i = 0; i < names.size(); ++i)
-      std::fprintf(f, "\r\n[%d %s]\r\nhumo=%s\r\nfoto=\r\nicono=\r\nsonido=\r\nvolumen_sonido=100\r\n", weaponGameId(names[i]), names[i].c_str(), cfg[names[i]].humo ? "si" : "no");
+      std::fprintf(f, "\r\n[%d %s]\r\nhumo=%s\r\nfoto=\r\nicono=\r\nsonido=%s\r\nvolumen_sonido=100\r\n", weaponGameId(names[i]), names[i].c_str(), cfg[names[i]].humo ? "si" : "no", names[i] == "REVOLVER" ? "sonidos/REVOLVER.wav" : "");
     std::fclose(f);
     if (log) std::fprintf(log, "armas: plantilla de configuracion escrita en %s\n", path.c_str());
   }

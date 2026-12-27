@@ -1,4 +1,3 @@
-// Syphon Filter 3 PC: recursos comprimidos (data/recursos.bin).
 #pragma once
 #include <cstdint>
 #include <cstring>

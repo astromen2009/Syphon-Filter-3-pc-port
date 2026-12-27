@@ -1,4 +1,3 @@
-// Syphon Filter 3 PC: paquetes de datos (idiomas.pak, armas.pak, m_media.pak, personajes.pak).
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -53,7 +52,8 @@ inline bool mount(const std::string& path) {
   return true;
 }
 
-inline void init(const std::string& exeDir) {
+inline constexpr const char* kDeAntes[] = {"armas.pak", "m_media.pak", "personajes.pak", "multijugador.pak"};
+inline void init(const std::string& exeDir, bool origen = false) {
   auto& s = st();
   if (s.ready) return;
   s.ready = true;
@@ -66,11 +66,11 @@ inline void init(const std::string& exeDir) {
     if (par.empty() || par == cur) break;
     s.up.push_back(par + "/"); cur = par;
   }
+  auto busca = [&](const char* p) { if (mount(s.base + p)) return true; for (const auto& d : s.up) if (mount(d + p)) return true; return false; };
+  busca("idiomas.pak");
 
-  for (const char* p : {"idiomas.pak", "armas.pak", "m_media.pak", "personajes.pak"}) {
-    if (mount(s.base + p)) continue;
-    for (const auto& d : s.up) if (mount(d + p)) break;
-  }
+  if (origen) { for (const char* p : kDeAntes) busca(p); busca("data.pak"); }
+  else if (!busca("data.pak")) for (const char* p : kDeAntes) busca(p);
 }
 
 inline std::string rel(const std::string& path) {
@@ -208,104 +208,80 @@ inline std::unique_ptr<std::istream> open(const std::string& path) {
   return nullptr;
 }
 
-inline bool writePak(const std::string& out, const std::vector<std::pair<std::string, std::string>>& files, std::string& msg) {
-  std::uint64_t hdr = 16;
-  for (const auto& [name, src] : files) hdr += 2 + name.size() + 16;
-  std::vector<std::uint64_t> sizes;
-  for (const auto& [name, src] : files) { std::error_code ec; sizes.push_back(std::filesystem::file_size(src, ec)); }
+struct Pieza { std::string name, src; std::uint64_t off = 0, size = 0; };
+inline bool writePak(const std::string& out, const std::vector<Pieza>& files, std::string& msg) {
+  std::uint64_t off = 16;
+  for (const auto& f : files) off += 2 + f.name.size() + 16;
   const std::string tmp = out + ".tmp";
   std::ofstream o(tmp, std::ios::binary);
   if (!o) { msg += "no se pudo escribir " + out + "\n"; return false; }
   o.write("SF3PAK01", 8);
   const std::uint32_t n = std::uint32_t(files.size()), z = 0;
   o.write(reinterpret_cast<const char*>(&n), 4); o.write(reinterpret_cast<const char*>(&z), 4);
-  std::uint64_t off = hdr;
-  for (std::size_t i = 0; i < files.size(); ++i) {
-    const std::uint16_t l = std::uint16_t(files[i].first.size());
-    o.write(reinterpret_cast<const char*>(&l), 2); o.write(files[i].first.data(), l);
-    o.write(reinterpret_cast<const char*>(&off), 8); o.write(reinterpret_cast<const char*>(&sizes[i]), 8);
-    off += sizes[i];
+  for (const auto& f : files) {
+    const std::uint16_t l = std::uint16_t(f.name.size());
+    o.write(reinterpret_cast<const char*>(&l), 2); o.write(f.name.data(), l);
+    o.write(reinterpret_cast<const char*>(&off), 8); o.write(reinterpret_cast<const char*>(&f.size), 8);
+    off += f.size;
   }
   std::vector<char> buf(1 << 20);
-  for (const auto& [name, src] : files) {
-    std::ifstream in(src, std::ios::binary);
-    while (in) { in.read(buf.data(), std::streamsize(buf.size())); o.write(buf.data(), in.gcount()); }
+  for (const auto& f : files) {
+    std::ifstream in(f.src, std::ios::binary); in.seekg(std::streamoff(f.off));
+    for (std::uint64_t q = f.size; q;) {
+      const auto k = std::min<std::uint64_t>(q, buf.size());
+      if (!in.read(buf.data(), std::streamsize(k))) { o.close(); std::error_code e; std::filesystem::remove(tmp, e); msg += "no se pudo leer " + f.src + "\n"; return false; }
+      o.write(buf.data(), std::streamsize(k)); q -= k;
+    }
   }
   o.close();
   std::error_code ec;
+  if (!o) { std::filesystem::remove(tmp, ec); msg += "no se pudo escribir " + out + " (disco lleno?)\n"; return false; }
   std::filesystem::rename(tmp, out, ec);
   if (ec) { std::filesystem::remove(out, ec); std::filesystem::rename(tmp, out, ec); }
   msg += out + ": " + std::to_string(files.size()) + " archivos, " + std::to_string(off / (1024 * 1024)) + " MB\n";
   return !ec;
 }
 
-inline std::string createPaks(const std::string& exeDir, const std::string& which = "") {
-  init(exeDir);
+inline std::string createPaks(const std::string& exeDir) {
+  init(exeDir, true);
   const auto& s = st();
   std::string msg;
   std::error_code ec;
-
   auto pick = [&](const std::string& name) { if (std::filesystem::exists(s.base + name, ec)) return s.base; for (const auto& d : s.up) if (std::filesystem::exists(d + name, ec)) return d; return std::string(); };
   auto ext = [](const std::string& n) { const auto d = n.rfind('.'); return d == std::string::npos ? std::string() : lower(n.substr(d)); };
-
-  auto folder = [&](const std::string& name, auto keep, std::vector<std::pair<std::string, std::string>>& files, std::string& where) {
-    const std::string d = pick(name);
-    if (d.empty()) return;
-    if (where.empty()) where = d;
-    const std::filesystem::path root = d + name;
-    for (auto it = std::filesystem::recursive_directory_iterator(root, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-      if (!it->is_regular_file(ec)) continue;
-      const std::string r = norm(std::filesystem::relative(it->path(), root, ec).generic_string());
-      if (!ec && keep(lower(r))) files.push_back({name + "/" + r, it->path().string()});
-    }
+  auto uno = [&](std::vector<Pieza>& v, const std::string& name) {
+    if (const auto d = pick(name); !d.empty()) v.push_back({name, d + name, 0, std::filesystem::file_size(d + name, ec)});
+    else if (const auto it = s.index.find(lower(name)); it != s.index.end()) v.push_back({it->second.name, it->second.pak, it->second.off, it->second.size});
   };
-  if (which == "personajes") {
-    std::vector<std::pair<std::string, std::string>> files; std::string where;
-
-    folder("personajes", [&](const std::string& r) { return r.find("respaldo") == std::string::npos && ext(r) != ".png" && ext(r) != ".md"; }, files, where);
-    if (files.empty()) msg += "personajes.pak: no hay carpeta personajes\n";
-    else writePak(where + "personajes.pak", files, msg);
-    return msg;
-  }
-  if (which == "media") {
-    std::vector<std::pair<std::string, std::string>> files; std::string where;
-
-    folder("sonidos", [&](const std::string& r) { return ext(r) == ".wav"; }, files, where);
-    folder("voces_propias", [&](const std::string& r) { return ext(r) == ".wav" && r.find('/') == std::string::npos; }, files, where);
-    folder("videos_propios", [&](const std::string& r) { return (ext(r) == ".wav" || ext(r) == ".mpg") && r.find('/') == std::string::npos; }, files, where);
-    if (files.empty()) msg += "m_media.pak: no hay carpetas sonidos, voces_propias ni videos_propios\n";
-    else writePak(where + "m_media.pak", files, msg);
-    return msg;
-  }
-  {
-    std::vector<std::pair<std::string, std::string>> files;
-    std::string where;
-    auto add = [&](const std::string& name) { const auto d = pick(name); if (!d.empty()) { files.push_back({name, d + name}); if (where.empty()) where = d; } };
-    for (const char* n : {"textos_es.pak", "textos_ru.pak", "voces_es.pak", "voces_es.txt"}) add(n);
-    for (int k = 1; k <= 9; ++k) add("videos_es_" + std::to_string(k) + ".pak");
-    for (int k = 1; k <= 9; ++k) add("voces_ru_" + std::to_string(k) + ".pak");
-    if (files.empty()) msg += "idiomas.pak: no hay archivos de idiomas (textos_es.pak, voces_es.pak...)\n";
-    else writePak(where + "idiomas.pak", files, msg);
-  }
-  {
-    const std::string d = pick("armas");
-    std::vector<std::pair<std::string, std::string>> files;
-    if (!d.empty()) {
-      const std::filesystem::path root = d + "armas";
-      for (auto it = std::filesystem::recursive_directory_iterator(root, ec); it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec || !it->is_regular_file(ec)) continue;
-        const std::string r = norm(std::filesystem::relative(it->path(), root, ec).string());
-        const std::string lr = lower(r);
-        if (lr.rfind("juegos/", 0) == 0 || lr.find("respaldo") != std::string::npos || lr == "cache_fotos_menu.bin" || lr == "informe_armas.txt" ||
-            lr == "catalogo_armas.txt" || (lr.size() > 4 && lr.substr(lr.size() - 4) == ".png") ||
-            lr == "banco_atlas.bin" || lr == "banco_tris.txt")
-          continue;
-        files.push_back({"armas/" + r, it->path().string()});
+  auto folder = [&](std::vector<Pieza>& v, const std::string& name, auto keep) {
+    if (const std::string d = pick(name); !d.empty()) {
+      const std::filesystem::path root = d + name; bool hay = false;
+      for (auto it = std::filesystem::recursive_directory_iterator(root, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const std::string r = norm(std::filesystem::relative(it->path(), root, ec).generic_string());
+        if (!ec && keep(lower(r))) { hay = true; v.push_back({name + "/" + r, it->path().string(), 0, std::filesystem::file_size(it->path(), ec)}); }
       }
+      if (hay) return;
     }
-    if (files.empty()) msg += "armas.pak: no hay carpeta armas\n";
-    else writePak(d + "armas.pak", files, msg);
-  }
+    for (const auto& [k, e] : s.index) if (k.rfind(name + "/", 0) == 0 && keep(k.substr(name.size() + 1))) v.push_back({e.name, e.pak, e.off, e.size});
+  };
+  auto raiz = [](const std::string& r) { return r.find('/') == std::string::npos; };
+  std::vector<Pieza> idi, dat;
+  for (const char* n : {"textos_es.pak", "textos_ru.pak", "textos_ru_vitco.pak", "voces_es.pak", "voces_es.txt"}) uno(idi, n);
+  for (int k = 1; k <= 9; ++k) uno(idi, "videos_es_" + std::to_string(k) + ".pak");
+  for (int k = 1; k <= 9; ++k) uno(idi, "voces_ru_" + std::to_string(k) + ".pak");
+  folder(dat, "voces_propias", [&](const std::string& r) { return ext(r) == ".wav" && raiz(r); });
+  folder(idi, "videos_propios", [&](const std::string& r) { return ext(r) == ".wav" && raiz(r); });
+  folder(dat, "armas", [&](const std::string& r) {
+    return r.rfind("juegos/", 0) != 0 && r.rfind("reemplazados/", 0) != 0 && r.find("respaldo") == std::string::npos && ext(r) != ".png" && r != "cache_fotos_menu.bin" &&
+           r != "informe_armas.txt" && r != "catalogo_armas.txt" && r != "banco_atlas.bin" && r != "banco_tris.txt"; });
+  folder(dat, "personajes", [&](const std::string& r) { return r.find("respaldo") == std::string::npos && ext(r) != ".png" && ext(r) != ".md" && (ext(r) != ".pak" || raiz(r)); });
+  folder(dat, "sonidos", [&](const std::string& r) { return ext(r) == ".wav"; });
+  folder(dat, "videos_propios", [&](const std::string& r) { return ext(r) == ".mpg" && raiz(r); });
+  folder(dat, "mj", [&](const std::string&) { return true; });
+  folder(dat, "sala_mapas", [&](const std::string& r) { return ext(r) == ".bmp" && raiz(r); });
+  if (idi.empty()) msg += "idiomas.pak: no hay archivos de idiomas (textos_es.pak, voces_es.pak...)\n"; else writePak(s.base + "idiomas.pak", idi, msg);
+  if (dat.empty()) msg += "data.pak: no hay carpetas armas, personajes, sonidos...\n"; else writePak(s.base + "data.pak", dat, msg);
   return msg;
 }
 

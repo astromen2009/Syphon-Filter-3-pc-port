@@ -1,9 +1,9 @@
 @echo off
-rem v234: sube el video del menu principal reescalado de 15 a 60 cuadros por
+rem Sube el video del menu principal reescalado de 15 a 60 cuadros por
 rem segundo con RIFE (rife-ncnn-vulkan, portable, usa la grafica por Vulkan) y lo
 rem deja listo para el port: videos_propios\TITLE_alta.mpg
 rem (y una copia para guardar: videos_propios\TITLE_60fps.mp4).
-rem Necesita, en esta carpeta (SF3_NATIVO):
+rem Necesita, en esta carpeta:
 rem   - ffmpeg.exe
 rem   - la carpeta descomprimida de rife-ncnn-vulkan (rife-ncnn-vulkan-...-windows)
 rem Uso: doble clic (usa videos_propios\TITLE.mp4) o arrastra un video encima.
@@ -32,7 +32,7 @@ for /d %%d in ("%~dp0rife-ncnn-vulkan*") do if exist "%%d\rife-ncnn-vulkan.exe" 
 if "%RIFE%"=="" (
   echo No encuentro rife-ncnn-vulkan.exe.
   echo Descarga el .zip de Windows de https://github.com/nihui/rife-ncnn-vulkan/releases
-  echo y descomprimelo dentro de esta carpeta ^(SF3_NATIVO^).
+  echo y descomprimelo dentro de esta carpeta.
   pause & exit /b 1
 )
 for %%r in ("%RIFE%") do set "RIFEDIR=%%~dpr"

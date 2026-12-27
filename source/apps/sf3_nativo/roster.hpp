@@ -18,6 +18,7 @@ struct PortraitForce {
   std::mutex m;
   std::array<std::vector<std::uint16_t>, 3> pix;
   std::array<bool, 3> on{};
+  std::array<std::uint64_t, 3> cambio{};
   std::uint64_t ver = 0;
 };
 inline PortraitForce& portraitForce() { static PortraitForce f; return f; }
@@ -71,6 +72,63 @@ struct ExtraRoster {
 
   struct Item { int native = -1, virt = -1; std::string name; };
   std::vector<Item> mgItems, mpItems;
+  std::vector<std::vector<std::uint8_t>> mgRgb;
+
+  std::vector<std::vector<std::uint16_t>> mgPix, mpPix;
+  struct RetratoTim { std::string nombre; std::vector<std::uint8_t> rgb; std::vector<char> hueco; };
+
+  static std::vector<std::uint16_t> sinFondo(const std::vector<std::uint8_t>& rgb, const std::vector<char>* hueco) {
+    const int W = kPortW * 2, H = kPortH;
+    if (rgb.size() != std::size_t(W * H * 3)) return {};
+    std::vector<char> h(std::size_t(W * H)), fuera(std::size_t(W * H), 0);
+    for (std::size_t i = 0; i < h.size(); ++i) h[i] = hueco ? (*hueco)[i] : char(rgb[i * 3] < 8 && rgb[i * 3 + 1] < 8 && rgb[i * 3 + 2] < 8);
+    std::vector<int> pila;
+    auto mete = [&](int x, int y) { if (x < 0 || y < 0 || x >= W || y >= H) return; const std::size_t i = std::size_t(y * W + x); if (h[i] && !fuera[i]) { fuera[i] = 1; pila.push_back(int(i)); } };
+    for (int x = 0; x < W; ++x) mete(x, 0);
+    for (int y = 0; y < H; ++y) { mete(0, y); mete(W - 1, y); }
+    while (!pila.empty()) { const int i = pila.back(); pila.pop_back(); const int x = i % W, y = i / W; mete(x - 1, y); mete(x + 1, y); mete(x, y - 1); mete(x, y + 1); }
+    std::vector<std::uint16_t> px(h.size(), 0);
+    for (std::size_t i = 0; i < px.size(); ++i) if (!fuera[i]) px[i] = std::uint16_t(0x8000 | (rgb[i * 3] >> 3) | ((rgb[i * 3 + 1] >> 3) << 5) | ((rgb[i * 3 + 2] >> 3) << 10));
+    return px;
+  }
+  static bool leeTim(const std::string& nombre, const std::byte* d, std::size_t n, RetratoTim& r) {
+    auto b = [&](std::size_t o) { return o < n ? std::uint32_t(std::to_integer<std::uint8_t>(d[o])) : 0u; };
+    auto u16 = [&](std::size_t o) { return b(o) | b(o + 1) << 8; };
+    if (n < 20 || (b(4) & 15) != 9) return false;
+    const std::size_t im = 8 + (u16(8) | u16(10) << 16);
+    if (u16(im + 8) != std::uint32_t(kPortW) || u16(im + 10) != std::uint32_t(kPortH) || im + 12 + std::size_t(kPortW * 2 * kPortH) > n) return false;
+    const std::size_t N = std::size_t(kPortW * 2 * kPortH);
+    r.nombre = nombre; r.rgb.resize(N * 3); r.hueco.resize(N);
+    for (std::size_t i = 0; i < N; ++i) {
+      const std::uint32_t c = u16(20 + 2 * b(im + 12 + i));
+      r.rgb[i * 3] = std::uint8_t((c & 31) << 3); r.rgb[i * 3 + 1] = std::uint8_t(((c >> 5) & 31) << 3); r.rgb[i * 3 + 2] = std::uint8_t(((c >> 10) & 31) << 3); r.hueco[i] = c == 0;
+    }
+    return true;
+  }
+
+  void preparaRetratos(const std::vector<RetratoTim>& mgT, const std::vector<RetratoTim>& mpT, FILE* log) {
+    auto busca = [](const std::vector<RetratoTim>& v, const std::string& n) -> const RetratoTim* { for (const auto& r : v) if (r.nombre == n) return &r; return nullptr; };
+    int delDisco = 0, propios = 0, sin = 0;
+    auto deBmp = [&](const std::vector<std::uint8_t>& rgb) {
+      for (const auto* v : {&mgT, &mpT}) for (const auto& r : *v) {
+        if (r.rgb.size() != rgb.size()) continue;
+        long dif = 0; for (std::size_t i = 0; i < rgb.size(); ++i) dif += std::abs(int(rgb[i] >> 3) - int(r.rgb[i] >> 3));
+        if (dif * 4 < long(rgb.size())) { ++delDisco; return sinFondo(r.rgb, &r.hueco); }
+      }
+      if (rgb.empty()) ++sin; else ++propios;
+      return sinFondo(rgb, nullptr);
+    };
+    mgPix.clear(); mpPix.clear();
+    for (std::size_t i = 0; i < mgItems.size(); ++i) {
+      const auto* r = mgItems[i].native >= 0 ? busca(mgT, std::string("MG") + kMgNative[mgItems[i].native] + ".TIM") : nullptr;
+      if (r) { ++delDisco; mgPix.push_back(sinFondo(r->rgb, &r->hueco)); } else mgPix.push_back(deBmp(mgItems[i].virt >= 0 ? mg[std::size_t(mgItems[i].virt)].rgb : mgRgb[i]));
+    }
+    for (const auto& it : mpItems) {
+      const auto* r = it.virt < 0 && it.native >= 0 ? busca(mpT, std::string(kMpNative[it.native]) + ".TIM") : nullptr;
+      if (r) { ++delDisco; mpPix.push_back(sinFondo(r->rgb, &r->hueco)); } else mpPix.push_back(deBmp(it.virt >= 0 ? mp[std::size_t(it.virt)].rgb : std::vector<std::uint8_t>()));
+    }
+    if (log) std::fprintf(log, "personajes: retratos sin fondo: %d del disco, %d propios, %d sin retrato\n", delDisco, propios, sin);
+  }
   int total() const { return int(mgItems.size()); }
   int gOf(int i) const { return mgItems[std::size_t(i)].native >= 0 ? mgItems[std::size_t(i)].native : kCarrier; }
   bool virtOf(int i) const { return i >= 0 && i < total() && mgItems[std::size_t(i)].native < 0; }
@@ -104,7 +162,6 @@ struct ExtraRoster {
     std::string txt; pakfs::read((dir / "personajes.txt").string(), txt);
     std::istringstream f(txt);
     std::string line;
-    auto inList = [](const std::string& st, const char* const* l, int n) { for (int i = 0; i < n; ++i) if (st == l[i]) return true; return false; };
     while (std::getline(f, line)) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.empty() || line[0] == '#') continue;
@@ -132,14 +189,14 @@ struct ExtraRoster {
 
       if (const int ni = idxIn(mgNativeOf(mpStem), kMgNative, 12); ni >= 0) {
         bool dup = false; for (const auto& it : mgItems) dup = dup || it.native == ni;
-        if (!dup && mgItems.size() < 120) mgItems.push_back({ni, -1, clean});
+        if (!dup && mgItems.size() < 120) { mgItems.push_back({ni, -1, clean}); mgRgb.push_back(rgb); }
       } else {
         Entry e;
         e.stem = "MG" + mpStem; e.name = clean; e.female = female; e.rgb = rgb;
         if (mgItems.size() < 120 && e.stem.size() <= 8 && virtualDisc().find("MINIGAME/" + e.stem + ".HOG")) {
           if (const auto* t = virtualDisc().find("RETRATOS/" + e.stem + ".TIM"); t && t->data.size() >= 20) e.portrait = readPortrait("RETRATOS/" + e.stem + ".TIM");
           gender_.push_back({e.stem, female});
-          mgItems.push_back({-1, int(mg.size()), clean});
+          mgItems.push_back({-1, int(mg.size()), clean}); mgRgb.push_back(rgb);
           mg.push_back(e);
         }
       }
@@ -185,6 +242,7 @@ struct ExtraRoster {
       items.insert(items.begin(), v.begin(), v.end());
     };
     addNatives(mgItems, 12); addNatives(mpItems, 27);
+    if (mgRgb.size() < mgItems.size()) mgRgb.insert(mgRgb.begin(), mgItems.size() - mgRgb.size(), std::vector<std::uint8_t>());
     if (log && (!mg.empty() || !mp.empty())) std::fprintf(log, "personajes: %zu anadidos al minijuego y %zu al multijugador\n", mg.size(), mp.size());
   }
 
@@ -243,10 +301,10 @@ struct ExtraRoster {
   static std::vector<std::uint16_t> quantizePortrait(const std::vector<std::uint8_t>& rgb, const std::vector<std::uint16_t>& vram) {
     std::vector<std::uint16_t> out;
     if (rgb.size() != std::size_t(kPortW * 2 * kPortH * 3) || vram.size() < 1024 * 512) return out;
-    int pal[256][3]; bool ok[256];
+    int pal[256][3]; bool ok[256]; int cero = -1;
     for (int i = 0; i < 256; ++i) {
       const auto c = vram[std::size_t(484) * 1024 + 768 + std::size_t(i)];
-      ok[i] = c != 0;
+      ok[i] = c != 0; if (c == 0 && cero < 0) cero = i;
       pal[i][0] = (c & 31) << 3; pal[i][1] = ((c >> 5) & 31) << 3; pal[i][2] = ((c >> 10) & 31) << 3;
     }
     out.assign(std::size_t(kPortW * kPortH), 0);
@@ -258,6 +316,7 @@ struct ExtraRoster {
         const int d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
         if (d < bd) { bd = d; best = i; }
       }
+      if (cero >= 0 && rgb[std::size_t(p * 3)] < 8 && rgb[std::size_t(p * 3 + 1)] < 8 && rgb[std::size_t(p * 3 + 2)] < 8) best = cero;
       auto& hw = out[std::size_t(p / 2)];
       hw = std::uint16_t((p & 1) ? ((hw & 0x00ff) | (best << 8)) : ((hw & 0xff00) | best));
     }
@@ -286,73 +345,6 @@ struct ExtraRoster {
     return out;
   }
 
-  static constexpr int kHiX = 512;
-  static std::uint32_t hiHash(const std::vector<std::uint16_t>& vram, int sx, int sy) {
-    std::uint32_t h = 2166136261u;
-    for (int y = 0; y < kPortH; ++y) for (int x = 0; x < kPortW; ++x) h = (h ^ vram[std::size_t((sy + y) & 511) * 1024 + std::size_t((sx + x) & 1023)]) * 16777619u;
-    return h;
-  }
-
-  struct HiSlot { std::vector<std::uint8_t> cur, from; const std::vector<std::uint8_t>* tgt = nullptr; int step = 0;
-                  std::vector<std::uint16_t> backup, written; bool lost = false; const std::vector<std::uint8_t>* lostTgt = nullptr; };
-  static void hiRegion(const std::vector<std::uint16_t>& vram, int slot, std::vector<std::uint16_t>& out) {
-    out.resize(std::size_t((kPortH + 1) * kPortW * 2));
-    for (int y = 0; y <= kPortH; ++y) for (int x = 0; x < kPortW * 2; ++x) out[std::size_t(y * kPortW * 2 + x)] = vram[std::size_t(slot * 64 + y) * 1024 + std::size_t(kHiX + x)];
-  }
-  HiSlot hi_[3];
-  void writeHi(std::vector<std::uint16_t>& vram, int slot, const std::vector<std::uint8_t>& target, int sx, int sy, const std::vector<std::uint16_t>* carrier = nullptr) {
-    HiSlot& H = hi_[slot];
-    const std::size_t n = std::size_t(kPortW * 2 * kPortH * 3);
-    if (target.size() != n) { clearHi(vram, slot); return; }
-    if (H.lost && &target == H.lostTgt) return;
-    H.lost = false;
-    {
-      std::vector<std::uint16_t> now; hiRegion(vram, slot, now);
-      if (H.written.empty()) H.backup = now;
-      else if (now != H.written) { H.lost = true; H.lostTgt = &target; H.written.clear(); H.backup.clear(); H.cur.clear(); H.tgt = nullptr; return; }
-    }
-    static const int kFade = std::getenv("SF3N_SIN_FUNDIDO_RETRATO") ? 0 : 16;
-    if (H.tgt != &target) {
-      if (H.cur.size() == n && H.tgt && kFade > 0) { H.from = H.cur; H.step = 1; } else H.step = 0;
-      H.tgt = &target;
-    }
-    if (H.step > 0 && H.step <= kFade) {
-      H.cur.resize(n);
-      const int a = H.step * 256 / kFade;
-      for (std::size_t i = 0; i < n; ++i) H.cur[i] = std::uint8_t((H.from[i] * (256 - a) + target[i] * a) >> 8);
-      ++H.step;
-    } else { H.cur = target; H.step = 0; }
-    const int y0 = slot * 64;
-    for (int y = 0; y < kPortH; ++y)
-      for (int x = 0; x < kPortW * 2; ++x) {
-        const std::size_t o = std::size_t((y * kPortW * 2 + x) * 3);
-        vram[std::size_t(y0 + y) * 1024 + std::size_t(kHiX + x)] = std::uint16_t(0x8000 | (H.cur[o] >> 3) | ((H.cur[o + 1] >> 3) << 5) | ((H.cur[o + 2] >> 3) << 10));
-      }
-    const std::uint32_t h = hiHash(vram, sx, sy);
-    vram[std::size_t(y0 + kPortH) * 1024 + kHiX] = std::uint16_t(h & 0xffff);
-    vram[std::size_t(y0 + kPortH) * 1024 + kHiX + 1] = std::uint16_t(h >> 16);
-    vram[std::size_t(y0 + kPortH) * 1024 + kHiX + 2] = 0x5F3A;
-
-    std::uint32_t hc = 0;
-    if (carrier && carrier->size() == std::size_t(kPortW * kPortH)) { hc = 2166136261u; for (const auto c : *carrier) hc = (hc ^ c) * 16777619u; }
-    vram[std::size_t(y0 + kPortH) * 1024 + kHiX + 3] = std::uint16_t(hc & 0xffff);
-    vram[std::size_t(y0 + kPortH) * 1024 + kHiX + 4] = std::uint16_t(hc >> 16);
-    hiRegion(vram, slot, H.written);
-  }
-  void clearHi(std::vector<std::uint16_t>& vram, int slot) {
-    HiSlot& H = hi_[slot];
-    H.tgt = nullptr; H.step = 0; H.cur.clear(); H.lost = false;
-    if (!H.written.empty()) {
-      std::vector<std::uint16_t> now; hiRegion(vram, slot, now);
-      if (now == H.written && H.backup.size() == now.size())
-        for (int y = 0; y <= kPortH; ++y) for (int x = 0; x < kPortW * 2; ++x) vram[std::size_t(slot * 64 + y) * 1024 + std::size_t(kHiX + x)] = H.backup[std::size_t(y * kPortW * 2 + x)];
-      H.written.clear(); H.backup.clear();
-      return;
-    }
-    auto& m = vram[std::size_t(slot * 64 + kPortH) * 1024 + kHiX + 2];
-    if (m == 0x5F3A) m = 0;
-  }
-
   std::vector<Entry> mp;
   int vp[2] = {-1, -1}, old_[2] = {0, 0}, dir_[2] = {0, 0};
   std::uint32_t mp_orig_name[2] = {0, 0};
@@ -372,6 +364,18 @@ struct ExtraRoster {
   int mpGOf(int p, int i) const { return mpItems[std::size_t(i)].native >= 0 ? mpItems[std::size_t(i)].native : kMpCarrier[p]; }
   bool mpVirt(int p) const { return vp[p] >= 0 && vp[p] < mpTotal() && mpItems[std::size_t(vp[p])].native < 0; }
   const Entry& mpEntry(int p) const { return mp[std::size_t(mpItems[std::size_t(vp[p])].virt)]; }
+
+  std::string mpModelName(int i) const {
+    if (i < 0 || i >= mpTotal()) return {};
+    const auto& it = mpItems[std::size_t(i)];
+    std::string file;
+    if (it.virt >= 0 && it.native < 0) file = mp[std::size_t(it.virt)].stem + "1";
+    else if (it.native >= 0) {
+      file = std::string(kMpNative[it.native]) + "1";
+      if (auto r = mp_redirect_.find("MPLAYER/" + file + ".HOG"); r != mp_redirect_.end() && r->second.size() > 12) file = r->second.substr(8, r->second.size() - 12);
+    }
+    return file.empty() ? std::string() : "MP" + file + ".HMD";
+  }
   void syncMp(int p, int idx) {
     if (vp[p] >= 0 && vp[p] < mpTotal() && mpGOf(p, vp[p]) == idx) return;
     vp[p] = -1;
@@ -388,6 +392,7 @@ struct ExtraRoster {
     if (vp[p] < 0 || vp[p] >= mpTotal()) return nullptr;
     const int v = mpItems[std::size_t(vp[p])].virt; return v >= 0 ? &mp[std::size_t(v)] : nullptr;
   }
+  int salta_[2] = {-1, -1};
   std::uint32_t mp_orig_names_[kMpCount] = {};
   std::uint32_t mpNameAddr(int p) const { return kMpNames + std::uint32_t(p) * 64; }
   std::uint32_t mpStemAddr(int p) const { return kMpStems + std::uint32_t(p) * 16; }
@@ -426,7 +431,7 @@ struct ExtraRoster {
     }
     if (pc == A.mpSet && p >= 0 && mpResident(cpu) && dir_[p] != 0) {
       const int d = dir_[p] > 0 ? 1 : -1, n = mpTotal();
-      const int nv = vp[p] < 0 ? (d > 0 ? 0 : n - 1) : (vp[p] + d + n) % n;
+      const int nv = salta_[p] >= 0 && salta_[p] < n ? salta_[p] : vp[p] < 0 ? (d > 0 ? 0 : n - 1) : (vp[p] + d + n) % n; salta_[p] = -1;
       const int g = mpGOf(p, nv);
       vp[p] = nv;
       if (rosterDbg()) std::fprintf(rosterDbg(), "ROSTER mp j%d v %d/%d g %d %s %s\n", p + 1, nv, n, g, mpItems[std::size_t(nv)].native < 0 ? "anadido" : "original", mpItems[std::size_t(nv)].name.c_str());
@@ -455,42 +460,16 @@ struct ExtraRoster {
     return false;
   }
 
-  std::array<const std::vector<std::uint8_t>*, 3> force_tgt_{};
-  std::array<std::vector<std::uint8_t>, 3> force_cur_, force_from_;
-  std::array<int, 3> force_step_{};
-  void setForce(int slot, const Entry* e) {
-    static const bool viejo = std::getenv("SF3N_RETRATO_2J_VIEJO") != nullptr;
-    const std::size_t n = std::size_t(kPortW * 2 * kPortH * 3);
-    const std::vector<std::uint8_t>* tgt = (!viejo && e && e->rgb.size() == n) ? &e->rgb : nullptr;
-    if (FILE* d = rosterDbg(); d) { static const void* last[3] = {}; if (last[slot] != (const void*)tgt) { last[slot] = tgt; std::fprintf(d, "ROSTER retrato forzado casilla %d entrada %d rgb %zu\n", slot, int(e != nullptr), e ? e->rgb.size() : 0); } }
-    auto& F = portraitForce();
-    if (!tgt) {
-      force_tgt_[std::size_t(slot)] = nullptr; force_cur_[std::size_t(slot)].clear(); force_step_[std::size_t(slot)] = 0;
-      std::lock_guard<std::mutex> lk(F.m);
-      if (F.on[std::size_t(slot)]) { F.on[std::size_t(slot)] = false; ++F.ver; }
-      return;
-    }
-    static const int kFade = std::getenv("SF3N_SIN_FUNDIDO_RETRATO") ? 0 : 16;
-    auto& cur = force_cur_[std::size_t(slot)];
-    int& step = force_step_[std::size_t(slot)];
-    if (force_tgt_[std::size_t(slot)] != tgt) {
-      if (cur.size() == n && kFade > 0) { force_from_[std::size_t(slot)] = cur; step = 1; } else step = 0;
-      force_tgt_[std::size_t(slot)] = tgt;
-    } else if (step == 0 && cur.size() == n) {
-      std::lock_guard<std::mutex> lk(F.m);
-      if (F.on[std::size_t(slot)]) return;
-    }
-    if (step > 0 && step <= kFade) {
-      cur.resize(n);
-      const int a = step * 256 / kFade;
-      const auto& from = force_from_[std::size_t(slot)];
-      for (std::size_t i = 0; i < n; ++i) cur[i] = std::uint8_t((from[i] * (256 - a) + (*tgt)[i] * a) >> 8);
-      if (++step > kFade) step = 0;
-    } else { cur = *tgt; step = 0; }
-    std::vector<std::uint16_t> px(std::size_t(kPortW * 2 * kPortH));
-    for (std::size_t i = 0; i < px.size(); ++i) px[i] = std::uint16_t(0x8000 | (cur[i * 3] >> 3) | ((cur[i * 3 + 1] >> 3) << 5) | ((cur[i * 3 + 2] >> 3) << 10));
-    std::lock_guard<std::mutex> lk(F.m);
-    F.pix[std::size_t(slot)] = std::move(px); F.on[std::size_t(slot)] = true; ++F.ver;
+  std::array<const std::vector<std::uint16_t>*, 3> force_tgt_{};
+  void setForce(int slot, const std::vector<std::uint16_t>* px) {
+    const std::size_t k = std::size_t(slot);
+    if (px && px->size() != std::size_t(kPortW * 2 * kPortH)) px = nullptr;
+    if (force_tgt_[k] == px) return;
+    force_tgt_[k] = px;
+    auto& F = portraitForce(); std::lock_guard<std::mutex> lk(F.m);
+    F.on[k] = px != nullptr; if (px) { F.pix[k] = *px; ++F.cambio[k]; }
+    ++F.ver;
+    if (rosterDbg()) std::fprintf(rosterDbg(), "ROSTER retrato casilla %d %s\n", slot, px ? "elegido" : "nada");
   }
   template <class Cpu> void perFieldMp(Cpu& cpu, std::vector<std::uint16_t>& vram) {
     if (mpItems.empty()) return;
@@ -500,7 +479,7 @@ struct ExtraRoster {
       if (idx >= kMpCount) continue;
       syncMp(p, idx);
       mpApplyName(cpu, p);
-      setForce(1 + p, mpPortEntry(p));
+      setForce(1 + p, vp[p] >= 0 && std::size_t(vp[p]) < mpPix.size() ? &mpPix[std::size_t(vp[p])] : nullptr);
       auto at = [&](int x, int y) -> std::uint16_t& { return vram[std::size_t((kMpPortY[p] + y) & 511) * 1024 + std::size_t((kMpPortX[p] + x) & 1023)]; };
       if (static const bool viejo = std::getenv("SF3N_RETRATO_VIEJO") != nullptr; !viejo) {
         const auto now = grabPortrait(vram, kMpPortX[p], kMpPortY[p]);
@@ -538,12 +517,10 @@ struct ExtraRoster {
           mp_fade_target_[p] = &pt; mp_fade_step_[p] = 0;
         }
         mp_portrait_ours[p] = true;
-        writeHi(vram, 1 + p, pe->rgb, kMpPortX[p], kMpPortY[p], &mp_orig_portrait[p]);
       } else if (mp_portrait_ours[p] && !mp_orig_portrait[p].empty()) {
         if (mpGOf(p, vp[p] >= 0 ? vp[p] : 0) == kMpCarrier[p] || std::getenv("SF3N_RETRATO_DESTELLO_VIEJO"))
           for (int y = 0; y < kPortH; ++y) for (int x = 0; x < kPortW; ++x) at(x, y) = mp_orig_portrait[p][std::size_t(y * kPortW + x)];
         mp_portrait_ours[p] = false; mp_fade_step_[p] = 0; mp_fade_target_[p] = nullptr;
-        clearHi(vram, 1 + p);
       }
     }
   }
@@ -587,11 +564,6 @@ struct ExtraRoster {
       cpu.setRegister(18, std::uint32_t(g));
       if (rosterDbg()) std::fprintf(rosterDbg(), "ROSTER mg v %d/%d g %d %s %s\n", v, n, g, virtOf(v) ? "anadido" : "original", mgItems[std::size_t(v)].name.c_str());
       if (virtOf(v)) wstr(cpu, stemAddr(v), mg[std::size_t(mgItems[std::size_t(v)].virt)].stem, 16);
-
-      if (!virtOf(v) && vram_ref_ && vram_ref_->size() >= 1024 * 512) {
-        auto& V = *vram_ref_;
-        V[std::size_t(kPortH) * 1024 + kHiX + 3] = 0; V[std::size_t(kPortH) * 1024 + kHiX + 4] = 0;
-      }
       applyName(cpu);
       return true;
     }
@@ -641,11 +613,12 @@ struct ExtraRoster {
     if (static int dbg = 0; rosterDbg() && ++dbg % 50 == 0)
       std::fprintf(rosterDbg(), "ROSTER campo: mg residente %d idx %d v %d | mp residente %d j1 %d j2 %d vp %d %d | r %08x l %08x modo %d\n", int(resident(cpu)), r8(cpu, A.idxP1), v,
                    int(mpResident(cpu)), r8(cpu, mpBase(0) + 8), r8(cpu, mpBase(1) + 8), vp[0], vp[1], r32(cpu, A.hookRight), r32(cpu, A.hookLeft), r8(cpu, A.mode));
-    if (!resident(cpu)) { portrait_lost_ = false; portrait_written_.clear(); return; }
+    if (!resident(cpu)) { setForce(0, nullptr); portrait_lost_ = false; portrait_written_.clear(); return; }
     const int idx = r8(cpu, A.idxP1);
     if (idx >= kGameCount) return;
     syncMg(idx);
     applyName(cpu);
+    setForce(0, v >= 0 && std::size_t(v) < mgPix.size() ? &mgPix[std::size_t(v)] : nullptr);
 
     auto at = [&](int x, int y) -> std::uint16_t& { return vram[std::size_t((kPortY + y) & 511) * 1024 + std::size_t((kPortX + x) & 1023)]; };
     if (static const bool viejo = std::getenv("SF3N_RETRATO_VIEJO") != nullptr; !viejo) {
@@ -696,7 +669,6 @@ struct ExtraRoster {
         fade_target_ = &p; fade_step_ = 0;
       }
       portrait_ours = true;
-      writeHi(vram, 0, mg[std::size_t(mgItems[std::size_t(v)].virt)].rgb, kPortX, kPortY, !gabe_portrait_.empty() ? &gabe_portrait_ : &orig_portrait);
     } else if (portrait_ours && !orig_portrait.empty()) {
 
       if (gOf(v) == kCarrier || std::getenv("SF3N_RETRATO_DESTELLO_VIEJO")) {
@@ -704,7 +676,6 @@ struct ExtraRoster {
         for (int y = 0; y < kPortH; ++y) for (int x = 0; x < kPortW; ++x) at(x, y) = g[std::size_t(y * kPortW + x)];
       }
       portrait_ours = false; fade_step_ = 0; fade_target_ = nullptr;
-      clearHi(vram, 0);
     }
   }
 

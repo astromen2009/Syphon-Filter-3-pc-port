@@ -142,6 +142,7 @@ typedef struct
 
 	char		tcx, tcy, _p0, _p1;
 	float		precise_u, precise_v;
+	float		tile;	// SF3 v272: capa+1 de la cache de teselas (0 = sin tesela)
 } GrVertex;
 #pragma pack(pop)
 
@@ -279,6 +280,7 @@ typedef enum
 	a_extra,
 	a_texbounds,
 	a_precise_uv,
+	a_tile,
 } ShaderAttrib;
 
 typedef enum
@@ -385,6 +387,7 @@ extern void			GR_SetViewPort(int x, int y, int width, int height);
 extern TextureFilterMode GR_ResolveTextureFilterMode(TextureFilterMode requestedMode,
 	int bilinearFiltering, int trilinearFiltering, int anisotropicFiltering);
 extern void			GR_ApplySceneSMAA(void);
+extern int			GR_DrawImageHQ(TextureID texture, int width, int height, float fx0, float fy0, float fx1, float fy1);	// 
 extern int			GR_BeginVolumetricFrame(int enable);
 extern int			GR_VolumetricEffectsAvailable(void);
 extern int			GR_UploadVolumetricDensityAtlas(int width, int height,
@@ -409,6 +412,13 @@ extern void			GR_Clear(int x, int y, int w, int h, unsigned char r, unsigned cha
 extern void			GR_ClearDepthOnly();
 extern void			GR_ClearVRAM(int x, int y, int w, int h, unsigned char r, unsigned char g, unsigned char b);
 extern void			GR_UpdateVertexBuffer(const GrVertex* vertices, int count);
+// SF3 v272: cache de teselas filtradas por la tarjeta grafica
+extern float			GR_TileLayer(int texFormat, int page, int clut, int umin, int vmin, int umax, int vmax);
+extern void			GR_TileFrame(void);
+extern void			GR_TileStats(double out[4]);
+extern void			GR_TileFrameMs(double out[3]);
+extern void			GR_TileWarm(void);   // crear textura / descodificar teselas (ms) y teselas descodificadas en el cuadro
+extern int			GR_TilesEnabled(void);
 extern void			GR_DrawTriangles(int start_vertex, int triangles);
 
 extern void			GR_PushDebugLabel(const char* label);

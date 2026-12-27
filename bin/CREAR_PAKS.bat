@@ -1,6 +1,7 @@
 @echo off
-rem Syphon Filter 3 - PC: crea idiomas.pak y armas.pak a partir de los archivos sueltos
-rem (textos_es.pak, textos_ru.pak, voces_es.pak, videos_es_*.pak, voces_ru_*.pak y la carpeta armas)
-rem que haya junto al juego o hasta tres carpetas mas arriba. Los .pak se escriben donde estaban esos archivos.
-rem Creates idiomas.pak and armas.pak from the loose language and weapon files.
+rem Syphon Filter 3 - PC: junta los archivos sueltos en los dos paquetes de datos, junto al juego.
+rem   idiomas.pak  textos_*.pak, voces_*.pak, videos_es_*.pak y videos_propios\*.wav
+rem   data.pak     las carpetas armas, personajes, sonidos, voces_propias, videos_propios (.mpg), mj y sala_mapas
+rem Los busca junto al juego o hasta tres carpetas mas arriba. Lo que no este suelto sale de los .pak que ya tengas.
+rem Packs the loose files into idiomas.pak and data.pak, next to the game.
 "%~dp0sf3_nativo.exe" --crear-paks

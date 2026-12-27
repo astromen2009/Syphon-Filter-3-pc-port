@@ -1,5 +1,5 @@
 @echo off
-rem v234: convierte el video del menu principal reescalado (MP4 u otro) al
+rem Convierte el video del menu principal reescalado (MP4 u otro) al
 rem formato que lee el port: videos_propios\TITLE_alta.mpg (MPEG-1, un solo archivo).
 rem Uso: doble clic (usa videos_propios\TITLE.mp4) o arrastra un video encima.
 rem Hace falta ffmpeg.exe junto a este .bat (o instalado en el sistema).
@@ -22,7 +22,7 @@ if exist "%~dp0ffmpeg.exe" set "FFMPEG=%~dp0ffmpeg.exe"
 if errorlevel 1 (
   echo No encuentro ffmpeg.exe.
   echo Descargalo de https://www.gyan.dev/ffmpeg/builds/ ^(ffmpeg-release-essentials.zip^),
-  echo y copia bin\ffmpeg.exe junto a este archivo ^(en la carpeta SF3_NATIVO^).
+  echo y copia bin\ffmpeg.exe junto a este archivo.
   pause
   exit /b 1
 )

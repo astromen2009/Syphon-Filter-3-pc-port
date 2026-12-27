@@ -1,4 +1,4 @@
-SYPHON FILTER 3 - PC  (versión 0.9.0)
+SYPHON FILTER 3 - PC  (versión 0.9.2)
 =====================================
 
 QUÉ ES
@@ -29,6 +29,7 @@ GRÁFICOS
   - Nieve y vaho de la respiración en las misiones frías.
   - Personajes bien apoyados en el suelo (sin pies enterrados ni flotando).
   - Vídeos del juego ampliados o como en la PS1.
+  - Filtro CRT opcional: líneas de monitor o televisor curvado.
 
 MIRAS
   - Mira de rayos X de la AU300 REHECHA: dentro del recuadro el PC dibuja el
@@ -46,21 +47,23 @@ CONTROLES
   - Teclado y mando configurables (ventana de teclas y mando en el
     lanzador), mando analógico como un DualShock, vibración.
   - Movimiento clásico (el original) o moderno.
-  - Segundo jugador (mando o teclado) para el modo de 2 jugadores.
+  - Segundo jugador con cualquier combinación de mandos y teclados.
 
 ARMAS
   - Banco de armas propio: cualquier arma sale con su modelo, textura, foto
     en el menú Armamento y su sonido en cualquier misión.
-  - Armas de Syphon Filter 1 y 2: lanzallamas, ametralladora Gatling, táser
-    de mano y escopeta Stryker, con sus iconos y fotos.
+  - Armas de Syphon Filter 1: escopeta de combate, revólver JYG .357 y
+    Super-G con su mira original.
+  - Armas de Syphon Filter 2: lanzallamas (chorro, fuego en el suelo y llama
+    piloto; solo en 1 jugador), ametralladora Gatling y táser de mano.
   - Sonidos de las armas configurables con archivos WAV (armas.txt).
-  (Requiere armas.pak.)
+  (Requiere data.pak.)
 
 IDIOMAS
   - Textos y voces se eligen por separado.
   - Inglés: el juego original.
   - Español: textos, voces, audio de los vídeos y menús.
-  - Ruso: textos (fuente cirílica, menús) y doblaje completo.
+  - Ruso: textos traducidos por ViT Co y doblaje completo.
   (Español y ruso requieren idiomas.pak.)
 
 MENÚS Y COMODIDAD
@@ -68,8 +71,9 @@ MENÚS Y COMODIDAD
     idioma) y salir.
   - Opciones del PC con F12 en cualquier momento (gráficos, controles,
     sonido, guardar y cargar partida).
-  - Trucos en F12 > TRUCOS: desbloquear todo, invulnerable, todas las armas
-    e invisible.
+  - Trucos en F12 > TRUCOS: desbloquear todo, invulnerable (también ante
+    explosiones, granadas, gas y tiros a la cabeza), todas las armas,
+    munición infinita e invisible.
   - Tarjeta de memoria guardada como archivos, con su propia lista de
     partidas; "Continuar" en el menú principal.
   - Menú principal en alta calidad: el vídeo del título reescalado
@@ -78,21 +82,56 @@ MENÚS Y COMODIDAD
   - Cargas rápidas (turbo) opcionales.
 
 PERSONAJES
-  - Personajes añadidos al minijuego y al modo de 2 jugadores (carpeta
-    personajes), con nombre y retrato propios; el mismo reparto en los dos
-    modos.
+  - Personajes añadidos al minijuego, a 2 jugadores y al Multijugador, con
+    nombre y retrato propios.
+  (Requiere data.pak.)
+
+2 JUGADORES EN PANTALLA PARTIDA
+  - Dibujo nativo a la resolución del PC, lado a lado o arriba y abajo.
+  - 30 mapas: los 10 del juego y los 20 de Syphon Filter 2.
+
+MULTIJUGADOR (sf3_multijugador.exe)
+  - Hasta 6 jugadores por red local o red virtual (Radmin VPN, ZeroTier,
+    Tailscale). No hay servidor: se conectan entre ellos. Puerto UDP 27960.
+  - Todos contra todos, Equipos, Last Man Standing (contra Girdeux) y VS
+    clásico (2 jugadores y hasta 4 espectadores).
+  - 41 mapas: los 20 de Syphon Filter 3, los 20 de Syphon Filter 2 y Georgia
+    Street. Freedom Memorial e Insane, para Last Man Standing.
+  - Reglas: puntos, vidas, tiempo, reaparición, blindaje, munición, armas,
+    fuego amigo y disparos a la cabeza.
+  - Cristales, objetos rotos y marcas de bala iguales para todos.
+  - Modo espectador, marcador (Tab), avisos de bajas y tabla final con el
+    retrato del ganador.
+  - Cada jugador con su idioma de textos y de voces.
+
+EDITOR DE MAPAS (sf3_editor.exe, menús en español)
+  - Vista 3D de los mapas del juego y de los añadidos.
+  - Mover, girar, poner y quitar salidas, cajas, armas, chalecos y objetos.
+  - Quitar, ocultar o atravesar paredes; añadir muros y cajas, también con
+    texturas del mapa. Deshacer y guardar.
+  - Trabaja sobre una copia: el original no se toca. El anfitrión manda su
+    mapa a los demás jugadores.
 
 ARCHIVOS
-  bin\sf3_nativo.exe      el juego
-  bin\SDL2.dll            necesaria
-  bin\CREAR_PAKS.bat      junta los archivos de idiomas y armas en sus .pak
-  bin\AJUSTES_INI.txt     todos los ajustes de sf3_nativo.ini explicados
-  idiomas.pak, armas.pak  datos opcionales (no incluidos); junto al .exe o
-                          hasta tres carpetas más arriba
-  sf3_nativo.ini          ajustes (se crea solo)
-  partidas\               partidas y tarjeta de memoria
+  bin\sf3_nativo.exe        el juego
+  bin\sf3_multijugador.exe  modo Multijugador
+  bin\sf3_editor.exe        editor de mapas
+  bin\SDL2.dll              necesaria
+  bin\CREAR_PAKS.bat        junta los archivos sueltos en los dos .pak
+  bin\AJUSTES_INI.txt       los ajustes del .ini explicados
+  idiomas.pak, data.pak     datos opcionales (no incluidos); junto al .exe o
+                            hasta tres carpetas más arriba
+  sf3_nativo.ini            ajustes (se crea solo); el Multijugador usa
+                            sf3_multijugador.ini
+  partidas\                 partidas y tarjeta de memoria
+  mapas_editor\             tus mapas del editor
 
 TECLAS
   F12        opciones del PC (y trucos)
   Esc        menú de pausa del juego / volver
   Alt+Enter  pantalla completa
+  Tab        marcador (Multijugador)
+
+AGRADECIMIENTOS
+  A ViT Co, por la traducción al ruso.
+  Para portear el juego se utilizó inteligencia artificial como recurso.

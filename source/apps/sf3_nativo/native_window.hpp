@@ -1,16 +1,27 @@
-// Syphon Filter 3 PC: ventana, renderizador nativo, entrada, menus y HUD.
 #pragma once
 #ifndef SF3_VERSION
-#define SF3_VERSION "0.9.1"
+#define SF3_VERSION "0.9.2"
 #endif
+#ifdef SF3_MULTIJUGADOR
+#define SF3_TITULO "Syphon Filter 3 - PC " SF3_VERSION " - Multiplayer"
+#else
 #define SF3_TITULO "Syphon Filter 3 - PC " SF3_VERSION
+#endif
 
 #ifndef SF3_INI
+#ifdef SF3_MULTIJUGADOR
+#define SF3_INI "sf3_multijugador.ini"
+#define SF3_PARTIDAS "partidas_multijugador"
+#define SF3_REGISTRO "sf3_multijugador_registro.txt"
+#else
 #define SF3_INI "sf3_nativo.ini"
 #define SF3_PARTIDAS "partidas"
 #define SF3_REGISTRO "sf3_nativo_registro.txt"
 #endif
+#endif
 
+#include "reloj_juego.hpp"
+#include "env_cache.hpp"
 #include <PsyX/PsyX_globals.h>
 #include <PsyX/PsyX_public.h>
 #include <PsyX/PsyX_render.h>
@@ -30,6 +41,10 @@
 #include "sf/psx/r3000_runtime.hpp"
 #include "soft_gpu.hpp"
 #include "vfs.hpp"
+#include "mapas_sf2.hpp"
+#include "girdeux.hpp"
+#include "girdeux_musica.hpp"
+#include "lanzallamas.hpp"
 #include "recursos.hpp"
 #include "title_hq.hpp"
 #include "pc_textos.hpp"
@@ -44,6 +59,7 @@ inline std::string* g_idioma_mut = nullptr;
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <fstream>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -56,6 +72,8 @@ inline std::string* g_idioma_mut = nullptr;
 #include <unordered_map>
 #include <unordered_set>
 #include "pc_menu.hpp"
+#include "rendimiento_pc.hpp"
+#include "bote_gas.hpp"
 #include "armas.hpp"
 #include "armas_sonido.hpp"
 #include "controls.hpp"
@@ -71,6 +89,54 @@ inline std::string* g_idioma_mut = nullptr;
 
 extern SDL_Window* g_window;
 extern "C" void (*g_psyx_before_swap)(void);
+extern int g_psyx_depthPrepass;
+extern int g_psyx_roomPass;
+extern int g_psyx_tilesActive;
+
+struct DibujoReparto { double salas = 0, modelos = 0, efectos = 0, envio = 0, gpu = 0; int n = 0, ngpu = 0;
+  double pm[6] = {};
+};
+using PortClock = std::chrono::steady_clock;
+inline double portMs(PortClock::time_point a, PortClock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+inline DibujoReparto g_reparto;
+using PfnQueryU64 = void (APIENTRYP)(GLuint, GLenum, GLuint64*);
+inline PfnQueryU64 g_glGetQueryObjectui64v = nullptr;
+#ifndef GL_TIME_ELAPSED
+#define GL_TIME_ELAPSED 0x88BF
+#endif
+#ifndef GL_TIMESTAMP
+#define GL_TIMESTAMP 0x8E28
+#endif
+
+using PfnQueryCounter = void (APIENTRYP)(GLuint, GLenum);
+inline PfnQueryCounter g_glQueryCounter = nullptr;
+struct GpuMarks {
+  enum { kInicio, kSalasAntes, kSalas, kPersonajes, kSombras, kTransp, kMundo, kHud, kFin, kN };
+  static constexpr const char* nombres[kN] = {"", "cielo y preparacion", "salas", "personajes y objetos", "sombras", "transparencias (nieve, humo, cristales)", "resto del mundo", "hud", "final"};
+  GLuint q[4][kN]{}; unsigned set[4]{}; unsigned frame = 0; bool ok = false;
+  double sum[kN]{}; int n = 0;
+  int mode[4]{}; int curMode = 0; double prepSum[2]{}; int prepN[2]{};
+  void begin() {
+    if (!ok) return;
+    const unsigned k = frame & 3u;
+    if (set[k] == (1u << kN) - 1u) {
+      GLuint avail = 0; glGetQueryObjectuiv(q[k][kFin], GL_QUERY_RESULT_AVAILABLE, &avail);
+      if (avail) {
+        GLuint64 t[kN]{};
+        for (int i = 0; i < kN; ++i) g_glGetQueryObjectui64v(q[k][i], GL_QUERY_RESULT, &t[i]);
+        for (int i = 1; i < kN; ++i) sum[i] += t[i] > t[i - 1] ? double(t[i] - t[i - 1]) / 1e6 : 0.0;
+        ++n;
+        if (mode[k] >= 0 && t[kSalas] > t[kSalasAntes]) { prepSum[mode[k]] += double(t[kSalas] - t[kSalasAntes]) / 1e6; ++prepN[mode[k]]; }
+      }
+    }
+    set[k] = 0; mode[k] = curMode;
+    mark(kInicio);
+  }
+  void mark(int i) { if (!ok) return; const unsigned k = frame & 3u; if (i > 0 && !(set[k] & (1u << (i - 1)))) { for (int j = 0; j < i; ++j) if (!(set[k] & (1u << j))) { g_glQueryCounter(q[k][j], GL_TIMESTAMP); set[k] |= 1u << j; } } g_glQueryCounter(q[k][i], GL_TIMESTAMP); set[k] |= 1u << i; }
+  void end() { if (!ok) return; for (int i = 0; i < kN; ++i) if (!(set[frame & 3u] & (1u << i))) mark(i); ++frame; }
+};
+inline GpuMarks g_gpumarks;
+
 extern "C" volatile int g_psyx_quit_requested;
 
 extern unsigned long long g_noDepthTris, g_depthTris, g_flatTris;
@@ -78,6 +144,7 @@ namespace nat {
 
 using Clock = std::chrono::steady_clock;
 
+inline std::atomic<double> g_golpe_t{-100};
 inline double nowSeconds() {
   return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
 }
@@ -201,12 +268,15 @@ struct Model {
   int full_variant = -1;
 
   std::vector<std::uint16_t> own_tex;
+  std::string hmd_name;
   int own_alias = -1;
   int bank = -1;
 };
 
 struct Mission {
   std::string name;
+  std::uint64_t huella = 0;
+mutable std::shared_ptr<void> twins_pre;
   std::vector<sf::assets::EmdScene> rooms;
   std::vector<std::string> room_names;
   std::vector<RoomSignature> signatures;
@@ -239,11 +309,13 @@ inline std::vector<std::byte> readGameFile(sf::disc::Iso9660Image& image, const 
   return std::vector<std::byte>(d.begin(), d.end());
 }
 
-inline std::unique_ptr<Mission> loadMission(sf::disc::Iso9660Image& image, const std::string& fogPath, FILE* log) {
+inline std::unique_ptr<Mission> loadMission(sf::disc::Iso9660Image& image, const std::string& fogPath, FILE* log, const std::vector<std::byte>* datos = nullptr) {
   using namespace sf::assets;
   auto m = std::make_unique<Mission>();
   m->name = fogPath;
-  auto fog = FogArchive::parse(image.readFile(fogPath));
+  auto fog = FogArchive::parse([&] {   if (datos) return *datos;
+    int k = 0; if (std::sscanf(fogPath.c_str(), "FOG2/ARENA%d", &k) == 1 && k > 20) return mapaExtraFog(k, "ARENA01");
+    auto d = image.readFile(fogPath); return std::vector<std::byte>(d.begin(), d.end()); }());
   auto vec = [](std::span<const std::byte> s) { return std::vector<std::byte>(s.begin(), s.end()); };
   auto loadBank = [&](const char* hogName, std::vector<std::uint16_t>& vram) {
   vram.assign(1024 * 512, 0);
@@ -419,13 +491,16 @@ inline std::unique_ptr<Mission> loadMission(sf::disc::Iso9660Image& image, const
           const bool low = e.name.find("X.HMD") != std::string::npos;
           const auto before = m->models.size();
           addModel(stem + (low ? "X.HMD" : ".HMD"), hog.file(e.name));
-          if (m->models.size() > before) m->models.back().own_tex = tex;
+          if (m->models.size() > before) { m->models.back().own_tex = tex;
+            const auto hb = hog.file(e.name); std::string hn; for (std::size_t k = 0x1c; k < 0x24 && k < hb.size(); ++k) { const char c = char(std::to_integer<unsigned>(hb[k])); if (!c) break; hn += char(std::toupper(static_cast<unsigned char>(c))); }
+            m->models.back().hmd_name = hn; }
           ++mgCount;
         }
       } catch (const std::exception& ex) { if (log) std::fprintf(log, "nativo: minijuego %s: %s\n", mg, ex.what()); }
     }
   } catch (const std::exception&) {}
   if (log) std::fprintf(log, "nativo: %d modelos de minijuegos\n", mgCount);
+  if (log && envC("SF3N_DIAG_HMD")) for (const auto& md : m->models) if (!md.hmd_name.empty()) std::fprintf(log, "HMD %s dentro \"%s\"\n", md.name.c_str(), md.hmd_name.c_str());
 
   for (std::size_t i = 0; i < m->models.size(); ++i) {
     auto* hx = std::get_if<HmdModel>(&m->models[i].geometry);
@@ -446,6 +521,9 @@ inline std::unique_ptr<Mission> loadMission(sf::disc::Iso9660Image& image, const
 inline std::map<std::string, std::string>& weaponMenuTims() { static std::map<std::string, std::string> m; return m; }
 struct WeaponMenuPic { std::uint16_t x = 0, y = 0, w = 0, h = 0, cx = 0, cy = 0, cw = 0, ch = 0; std::vector<std::uint16_t> clut, pix; };
 inline std::map<std::string, WeaponMenuPic>& weaponMenuPics() { static std::map<std::string, WeaponMenuPic> m; return m; }
+
+struct CarrEntry { bool ok = false; std::uint64_t seq = 0; int cur = 0; std::uint32_t mask[2] = {0, 0}; int x[7] = {}; int y = 0; };
+inline CarrEntry& carrEntry() { static CarrEntry e; return e; }
 inline int collectWeaponMenuTims(sf::disc::Iso9660Image& image, FILE* log, const std::string& extraDir = {}) {
   using namespace sf::assets;
   std::vector<std::string> want;
@@ -463,7 +541,7 @@ inline int collectWeaponMenuTims(sf::disc::Iso9660Image& image, FILE* log, const
 
   const std::string cachePath = cacheDir.empty() ? std::string() : pakfs::looseDir(cacheDir) ? cacheDir + "/cache_fotos_menu.bin" : [] { std::error_code e; std::filesystem::create_directories(pakfs::st().base + "partidas", e); return pakfs::st().base + "partidas/cache_fotos_menu.bin"; }();
   bool fromCache = false;
-  static const bool noCache = std::getenv("SF3N_SIN_CACHE_FOTOS") != nullptr;
+  static const bool noCache = envC("SF3N_SIN_CACHE_FOTOS") != nullptr;
   if (!cachePath.empty() && !noCache) {
     if (FILE* f = std::fopen(cachePath.c_str(), "rb")) {
       auto rdU = [&](std::uint64_t& v, int nb) { v = 0; for (int i = 0; i < nb; ++i) { const int c = std::fgetc(f); if (c == EOF) return false; v |= std::uint64_t(c) << (8 * i); } return true; };
@@ -576,7 +654,7 @@ inline WeaponSoundBank buildWeaponSounds(sf::disc::Iso9660Image& image, FILE* lo
       {7, 2, "JUNGLE"}, {8, 2, "AFGHAN1"}, {9, 0, "AFGHAN1"}, {10, 0, "AFGHAN2"}, {11, 57, "SENATE"}, {12, 1, "AFGHAN2"},
       {13, 2, "SENATE"}, {14, 57, "AFRICA1"}, {15, 57, "AFGHAN2"}, {16, 6, "AFGHAN2"}, {17, 60, "AFGHAN2"}, {18, 54, "LONDON2"},
       {19, 55, "MCAVES"}, {20, 13, "AFGHAN1"}, {21, 14, "AFRICA1"}, {22, 13, "AFGHAN1"}, {23, 17, "JUNGLE"}, {27, 0, "JUNGLE2"},
-      {28, 8, "AFRICA1"}, {29, 17, "JUNGLE"}, {31, 15, "AFGHAN1"}, {32, 15, "AFRICA1"}};
+      {28, 8, "AFRICA1"}, {29, 17, "JUNGLE"}, {31, 15, "AFGHAN1"}, {32, 15, "AFRICA1"}, {37, 6, "AFGHAN2"}, {35, 14, "AFRICA1"}};
   auto le32 = [](std::span<const std::byte> b, std::size_t o) -> std::uint32_t { return o + 4 <= b.size() ? std::uint32_t(std::to_integer<std::uint32_t>(b[o]) | (std::to_integer<std::uint32_t>(b[o + 1]) << 8) | (std::to_integer<std::uint32_t>(b[o + 2]) << 16) | (std::to_integer<std::uint32_t>(b[o + 3]) << 24)) : 0u; };
   struct Lvl { std::vector<std::byte> vb, vh; };
   std::map<std::string, Lvl> lv;
@@ -656,18 +734,18 @@ inline WeaponSoundBank buildWeaponSounds(sf::disc::Iso9660Image& image, FILE* lo
     std::filesystem::create_directories(od, ec);
     for (const auto& [w, ws] : out.by_weapon) {
       const auto* t = mainTone(ws); if (!t) continue;
-      char nm[96]; std::snprintf(nm, sizeof nm, "%s/%02d_%s.wav", od.c_str(), w, weaponIdName(w).c_str());
+      char nm[96]; std::snprintf(nm, sizeof nm, "%s/%02d_%s.wav", od.c_str(), w, weaponIdNameEnLinea(w).c_str());
       if (std::filesystem::exists(nm, ec)) continue;
       const auto smp = sentinelBytes(std::uint32_t((*t)[20] | ((*t)[21] << 8)));
       if (smp.empty()) continue;
       const auto pcm = sf3wav::decodeAdpcm(reinterpret_cast<const std::uint8_t*>(smp.data()), smp.size());
       const double semis = double(ws.prog[14]) - (double((*t)[2]) + double((*t)[3]) / 128.0);
-      const int rate = int(std::lround(44100.0 * std::pow(2.0, semis / 12.0)));
+      const int rate = int(sf3_lround(44100.0 * std::pow(2.0, semis / 12.0)));
       sf3wav::writeWav(nm, pcm, std::clamp(rate, 1000, 192000));
     }
 
     for (int w = 1; w <= 39; ++w) {
-      const std::string nmw = weaponIdName(w);
+      const std::string nmw = weaponIdNameEnLinea(w);
       const auto* wc = nmw.empty() ? nullptr : weaponConfigFor(nmw);
       if (!wc || wc->sonido.empty()) continue;
       int rin = 0; std::string err;
@@ -685,7 +763,7 @@ inline WeaponSoundBank buildWeaponSounds(sf::disc::Iso9660Image& image, FILE* lo
       ws.program = out.by_weapon.count(w) ? out.by_weapon[w].program : -1;
       ws.prog = base->prog;
       auto tr = *tpl;
-      if (!std::getenv("SF3N_PRUEBA_CENTRO")) { tr[2] = ws.prog[14]; tr[3] = 0; }
+      if (!envC("SF3N_PRUEBA_CENTRO")) { tr[2] = ws.prog[14]; tr[3] = 0; }
       tr[20] = std::uint8_t(sent); tr[21] = std::uint8_t(sent >> 8); tr[22] = 0; tr[23] = 0;
       ws.tones = {tr};
       ws.wav = true; ws.source = "armas/" + wc->sonido;
@@ -837,7 +915,7 @@ inline WeaponBank buildWeaponBank(sf::disc::Iso9660Image& image, FILE* log, cons
       const std::size_t a = w2 & 0xff, b = (w2 >> 8) & 0xff, c = (w2 >> 16) & 0xff;
       const int fl = int((w2 >> 24) & 0x7f);
       if (a >= vc || b >= vc || c >= vc) return {};
-      if (fl == 0) { flashV.insert(a); flashV.insert(b); flashV.insert(c); if (!std::getenv("SF3N_PRUEBA_SIN_FOGONAZO")) keep.push_back(t); continue; }
+      if (fl == 0) { flashV.insert(a); flashV.insert(b); flashV.insert(c); if (!envC("SF3N_PRUEBA_SIN_FOGONAZO")) keep.push_back(t); continue; }
       const bool all92 = vs[a].y >= 92 && vs[b].y >= 92 && vs[c].y >= 92;
       const bool cap = vs[a].y == 92 && vs[b].y == 92 && vs[c].y == 92;
       if (cap) { ++caps; capV.insert(a); capV.insert(b); capV.insert(c); keep.push_back(t); }
@@ -861,15 +939,15 @@ inline WeaponBank buildWeaponBank(sf::disc::Iso9660Image& image, FILE* log, cons
   if (!bank.by_name.count("SUPERG.GMD") && bank.by_name.count("SUPERGS.GMD")) {
     const auto& src = bank.models[bank.by_name["SUPERGS.GMD"]];
     WeaponBank::Model md; md.gmd = "SUPERG.GMD"; md.source = src.source + " (SUPERGS sin silenciador)";
-    md.bytes = std::getenv("SF3N_SUPERG_TAL_CUAL") ? std::vector<std::byte>{} : makeUnsilenced(src.bytes);
+    md.bytes = envC("SF3N_SUPERG_TAL_CUAL") ? std::vector<std::byte>{} : makeUnsilenced(src.bytes);
     if (md.bytes.empty()) { md.bytes = src.bytes; md.source = src.source + " (SUPERGS)"; }
     parsed.push_back(GmdModel::parse(md.bytes));
     texsrc.push_back(texsrc[bank.by_name["SUPERGS.GMD"]]);
     bank.by_name["SUPERG.GMD"] = bank.models.size();
     bank.models.push_back(std::move(md));
   }
-  if (std::getenv("SF3N_VOLCAR_ARMAS")) for (const auto& m : bank.models) if (FILE* f = std::fopen(("volcado_" + m.gmd).c_str(), "wb")) { std::fwrite(m.bytes.data(), 1, m.bytes.size(), f); std::fclose(f); }
-  if (!bank.by_name.count("XUPERG.GMD") && bank.by_name.count("XUPERGS.GMD") && !std::getenv("SF3N_PRUEBA_SIN_XUPERG")) {
+  if (envC("SF3N_VOLCAR_ARMAS")) for (const auto& m : bank.models) if (FILE* f = std::fopen(("volcado_" + m.gmd).c_str(), "wb")) { std::fwrite(m.bytes.data(), 1, m.bytes.size(), f); std::fclose(f); }
+  if (!bank.by_name.count("XUPERG.GMD") && bank.by_name.count("XUPERGS.GMD") && !envC("SF3N_PRUEBA_SIN_XUPERG")) {
     const auto& src = bank.models[bank.by_name["XUPERGS.GMD"]];
     WeaponBank::Model md; md.gmd = "XUPERG.GMD"; md.source = src.source + " (XUPERGS)"; md.bytes = src.bytes;
     parsed.push_back(GmdModel::parse(md.bytes));
@@ -888,6 +966,14 @@ inline WeaponBank buildWeaponBank(sf::disc::Iso9660Image& image, FILE* log, cons
     bank.by_name[floor] = bank.models.size();
     bank.models.push_back(std::move(md));
   }
+#ifdef SF3_MULTIJUGADOR
+  try {
+    const BoteGas bo = hazBoteGas(); const std::string src = "ARMAS:GASBOTE"; auto& vv = vrams[src]; vv[0].assign(1024 * 512, 0);
+    for (int y = 0; y < BoteGas::kH; ++y) std::copy_n(bo.pix.begin() + y * BoteGas::kW, BoteGas::kW, vv[0].begin() + y * 1024);
+    auto gm = GmdModel::parse(bo.gmd); rects[{src, kOwnTp, 0}] = Rect{0, 0, BoteGas::kW - 1, BoteGas::kH - 1}; WeaponBank::Model md; md.gmd = "GASBOTE.GMD"; md.source = "el port"; md.bytes = bo.gmd;
+    parsed.push_back(std::move(gm)); texsrc.push_back(src); bank.by_name[md.gmd] = bank.models.size(); bank.models.push_back(std::move(md));
+  } catch (const std::exception& ex) { if (log) std::fprintf(log, "armas: bote de gas: %s\n", ex.what()); }
+#endif
 
   auto texel = [&](const std::vector<std::uint16_t>& vr, std::uint16_t tp, std::uint16_t clut, int u, int v) -> std::uint16_t {
     if (vr.empty()) return 0;
@@ -942,6 +1028,7 @@ inline WeaponBank buildWeaponBank(sf::disc::Iso9660Image& image, FILE* log, cons
       }
       md.tris.push_back(tr);
     }
+    if (md.gmd == "GASBOTE.GMD") continue;
     if (off + md.bytes.size() > 0x100000u) { if (log) std::fprintf(log, "armas: sin sitio para %s\n", md.gmd.c_str()); continue; }
     md.addr = WeaponBank::kBase + off;
     off = (off + std::uint32_t(md.bytes.size()) + 3u) & ~3u;
@@ -955,7 +1042,7 @@ inline WeaponBank buildWeaponBank(sf::disc::Iso9660Image& image, FILE* log, cons
   }
 
   bank.ok = !bank.models.empty() && WeaponBank::kFirstAlias + 4 * int(bank.groups.size()) <= WeaponBank::kScopeAlias;
-  if (const char* dd = std::getenv("SF3N_BANCODUMP")) {
+  if (const char* dd = envC("SF3N_BANCODUMP")) {
     if (FILE* f = std::fopen((std::string(dd) + "/banco_atlas.bin").c_str(), "wb")) { for (const auto& g : bank.groups) std::fwrite(g.data(), 2, g.size(), f); std::fclose(f); }
     if (FILE* f = std::fopen((std::string(dd) + "/banco_tris.txt").c_str(), "w")) {
       for (std::size_t i = 0; i < bank.models.size(); ++i) {
@@ -993,7 +1080,7 @@ inline std::array<double, 4> quatFromRot(const double R[9]) {
 }
 inline Affine lerpLinear(const Affine& p, const Affine& q, double t);
 inline Affine lerp(const Affine& p, const Affine& q, double t) {
-  static const bool lineal = std::getenv("SF3N_LERP_LINEAL") != nullptr;
+  static const bool lineal = envC("SF3N_LERP_LINEAL") != nullptr;
   if (lineal) return lerpLinear(p, q, t);
 
   double sp[3], sq[3], Rp[9], Rq[9];
@@ -1066,8 +1153,8 @@ inline std::array<double, 3> shade(const Light& l, double nx, double ny, double 
 }
 
 struct RawPart { std::uint32_t offset{}; Ctl ctl{}; Light light; };
-struct RawActor { std::uint32_t a0{}; std::vector<RawPart> parts; std::vector<std::pair<std::uint32_t, std::uint32_t>> vsxy;   std::vector<std::uint32_t> tri_words;   };
-struct RawObject { std::uint32_t a0{}; Ctl ctl{}; Light light; std::uint32_t a1{}; };
+struct RawActor { std::uint32_t a0{}; std::vector<RawPart> parts; int seg = 0;   std::vector<std::pair<std::uint32_t, std::uint32_t>> vsxy;   std::vector<std::uint32_t> tri_words;   };
+struct RawObject { std::uint32_t a0{}; Ctl ctl{}; Light light; std::uint32_t a1{}; int seg = 0; };
 
 struct RawEffectPoint { Ctl ctl{}; std::array<std::int16_t, 3> v{}; std::uint32_t sxy{}; std::uint16_t sz{}; double ofx{}, ofy{}; bool actor{}; bool light{}; std::uint32_t ra{}; std::uint32_t h{}; };
 struct EffectPrim {
@@ -1128,6 +1215,15 @@ struct Snapshot {
   std::uint64_t tex_hash{};
   std::shared_ptr<const Mission> mission;
 };
+#ifdef SF3_MULTIJUGADOR
+}
+#include "online/online.hpp"
+#ifdef SF3_MULTIJUGADOR
+#include <SDL_syswm.h>
+#include "demo.hpp"
+#endif
+namespace nat {
+#endif
 
 inline std::optional<Affine> worldFromGuest(const Ctl& cam, const Ctl& part) {
   auto mat = [](const Ctl& c, double m[9]) {
@@ -1158,10 +1254,12 @@ inline std::optional<Affine> worldFromGuest(const Ctl& cam, const Ctl& part) {
 
 class BootWindow {
  public:
+  static int iniEntero(const char* env, int d) { return envInt(env, d); }
+ public:
   static constexpr int canvas_w = 384;
   static constexpr int canvas_h = 240;
   static constexpr int ot_size = 4096;
-  static inline const double near_base_ = std::getenv("SF3N_NEAR") ? std::atof(std::getenv("SF3N_NEAR")) : 24.0;
+  static inline const double near_base_ = envC("SF3N_NEAR") ? std::atof(envC("SF3N_NEAR")) : 24.0;
   bool trace_clip_ = false;
   double near_z = near_base_;
 
@@ -1180,6 +1278,7 @@ class BootWindow {
     g_cfg_smaa = envInt("SF3N_SMAA", 0) ? 1 : 0;
     if (g_cfg_smaa) g_cfg_msaaSamples = 0;
     g_cfg_volumetricEffects = 0;
+    g_cfg_crt = std::clamp(envInt("SF3N_CRT", 0), 0, 2);
     g_cfg_aspectMode = envInt("SF3N_43", 0) ? PSYX_ASPECT_ORIGINAL_4_3 : PSYX_ASPECT_ADAPTIVE;
     g_cfg_renderWidth = envInt("SF3N_W", 1920);
     g_cfg_renderHeight = envInt("SF3N_H", 1080);
@@ -1219,27 +1318,43 @@ class BootWindow {
     }, this);
     rumble_enabled_ = envInt("SF3N_VIBRACION", 1) != 0;
     initTitleOptions();
-    if (envInt("SF3N_FULL", 0)) { full_ = true; SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP); }
+    if (envInt("SF3N_FULL", 0) && !envC("SF3O_DEMO")) { full_ = true; SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP); }
 
-    if (!std::getenv("SF3N_W")) {
+    if (!envC("SF3N_W")) {
       const auto modes = monitorModes();
       bool ok = false;
       for (const auto& m : modes) ok = ok || (m.first == g_cfg_renderWidth && m.second == g_cfg_renderHeight);
       if (!ok) { std::fprintf(log, "nativo: resolucion %dx%d no es del monitor: %dx%d\n", g_cfg_renderWidth, g_cfg_renderHeight, modes[0].first, modes[0].second); applyResolution(modes[0].first, modes[0].second, true); }
       else applyResolution(g_cfg_renderWidth, g_cfg_renderHeight, false);
     }
+#ifdef SF3_MULTIJUGADOR
+    demoAbre();
+#endif
     sched_ = field_start_ = Clock::now();
     return true;
   }
 
+  bool sinDepuracion() const {
+#ifdef SF3_MULTIJUGADOR
+    return partidaOnlineSinMenus();
+#else
+    return false;
+#endif
+  }
   std::uint16_t buttons() const {
     if (menu_open_) return 0;
+#ifdef SF3_MULTIJUGADOR
+    if (ol_menu_open_.load()) return 0;
+#endif
     std::uint16_t b = rawButtons();
     if (name_entry_.load() && nameKeyHeld()) b = 0;
     if (game_list_.load()) b = std::uint16_t(b & ~0x00a0u);
     if (card_hold_) { if (b == 0 && pad_seq_.empty()) card_hold_ = false; b = 0; }
     if (!pad_seq_.empty()) b |= pad_seq_.front().first;
     if (start_block_) b = std::uint16_t(b & ~0x0008u);
+#ifdef SF3_MULTIJUGADOR
+    if (partidaOnlineSinMenus()) { b = std::uint16_t(b & ~0x0008u); if (!pad_seq_.empty()) b = std::uint16_t(b | (pad_seq_.front().first & 0x0008u)); }
+#endif
     if (title_top_.load() || title_sub_.load()) {
 
       b = pad_seq_.empty() ? 0 : pad_seq_.front().first;
@@ -1249,15 +1364,21 @@ class BootWindow {
     if (weapon_phase_ == 1 || wheel_tap_phase_ == 1) b |= 0x0001;
 
     if (const int wp = wheel_menu_phase_.load(); wp >= 1 && wp <= 3) { b |= 0x0001; if (wp == 2) b |= wheel_step_bit_.load(); }
+    if (hand_active_.load()) b = std::uint16_t(b & ~0x0300u);
     if (menu_step_on_.load() > 0) b |= menu_step_bit_.load();
     if (zoom_fields_.load() > 0) b |= zoom_bit_.load();
-
-    if ((b & 0x8000) && flameLevel() > 0 && !ram_.empty() && weapon_cur_addr_ && ramByte(weapon_cur_addr_) == 25 && ((field_count_ >> 2) & 1)) b = std::uint16_t(b & ~0x8000u);
     return b;
   }
 
+  bool soloYo() const {
+#ifdef SF3_MULTIJUGADOR
+    return on_net_play_.load();
+#else
+    return false;
+#endif
+  }
   SDL_GameController* p1Pad() const {
-    if (two_player_ && p2_source_ == 0 && !pad2_) return nullptr;
+    if (two_player_ && p2_source_ == 0 && !pad2_ && !soloYo()) return nullptr;
     return pad_;
   }
   SDL_GameController* p2Pad() const {
@@ -1266,7 +1387,10 @@ class BootWindow {
   }
   bool p1Key(int code, const Uint8* k, Uint32 mb) const {
     if (!code) return false;
-    if (two_player_ && p2_source_ == 1 && code < ctl::kMouseBase)
+#ifdef SF3_MULTIJUGADOR
+    if ((code == SDL_SCANCODE_SPACE || code == SDL_SCANCODE_RETURN) && onlinePlaying()) return false;
+#endif
+    if (two_player_ && p2_source_ == 1 && code < ctl::kMouseBase && !soloYo())
       for (const auto& row : binds2_.keys) for (int c : row) if (c == code) return false;
     return ctl::keyDown(code, k, mb, mouse_captured_);
   }
@@ -1292,6 +1416,7 @@ class BootWindow {
       if (pd) for (int c : binds2_.pad[std::size_t(a)]) on = on || ctl::padDown(c, pd);
       if (on) b |= bit;
     }
+    if (!pad2_seq_.empty()) b |= pad2_seq_.front().first;
     if (pd) {
       const int lx = SDL_GameControllerGetAxis(pd, SDL_CONTROLLER_AXIS_LEFTX), ly = SDL_GameControllerGetAxis(pd, SDL_CONTROLLER_AXIS_LEFTY);
       if (lx < -16000) b |= 0x0080;
@@ -1310,7 +1435,6 @@ class BootWindow {
     }
     if (p2_source_ == 1) {
       const Uint8* k = SDL_GetKeyboardState(nullptr);
-      auto held = [&](int a) { for (int c : binds2_.keys[std::size_t(a)]) if (c && c < ctl::kMouseBase && k[c]) return true; return false; };
 
     }
     std::array<std::uint8_t, 4> out{};
@@ -1326,23 +1450,40 @@ class BootWindow {
   SDL_GameController* pad2_ = nullptr;
  public:
   std::uint16_t rawButtons() const {
+#ifdef SF3_MULTIJUGADOR
+
+    if (espect_activo_.load()) {
+      const std::uint32_t b = rawButtonsBase(), nuevo = b & ~espect_bits_prev_; espect_bits_prev_ = b;
+      if (nuevo & 0x0004u) --espect_cambio_; if (nuevo & 0x0008u) ++espect_cambio_;
+      free_move_ang_ = kNoMove; free_target_yaw_ = kNoMove; free_back_ = false; free_lock_ok_ = false; return 0; }
+    if (ol_menu_open_.load() || fin_t0_.load() > 0) { free_move_ang_ = kNoMove; free_target_yaw_ = kNoMove; free_back_ = false; free_lock_ok_ = false; return 0; }
+#endif
     std::uint16_t b = rawButtonsBase();
 
     if (freeNow(b)) {
       double mx = 0, my = 0;
       if (b & 0x0080u) mx -= 1; if (b & 0x0020u) mx += 1;
       if (b & 0x0010u) my += 1; if (b & 0x0040u) my -= 1;
-      if (SDL_GameController* p1 = p1Pad()) {
+      if (SDL_GameController* p1 = p1Pad();
+#ifdef SF3_MULTIJUGADOR
+          p1 && !demoAuto()
+#else
+          p1
+#endif
+      ) {
         const double ax = SDL_GameControllerGetAxis(p1, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0, ay = -SDL_GameControllerGetAxis(p1, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0;
         if (std::hypot(ax, ay) > 0.35) { mx = ax; my = ay; }
       }
       b = std::uint16_t(b & ~0x00f0u);
       if (mx != 0 || my != 0) {
-        free_move_ang_ = int(std::lround(std::atan2(mx, my) * 4096.0 / 6.283185307179586));
+        free_move_ang_ = int(sf3_lround(std::atan2(mx, my) * 4096.0 / 6.283185307179586));
+#ifdef SF3_MULTIJUGADOR
+        if (demoAuto()) free_move_ang_ = int(sf3_lround(demoGiro() - cam_free_yaw_));
+#endif
 
-        static const bool giroAndando = std::getenv("SF3N_LIBRE_GIRO_EN_SITIO") == nullptr;
+        static const bool giroAndando = envC("SF3N_LIBRE_GIRO_EN_SITIO") == nullptr;
 
-        static const bool sinAtras = std::getenv("SF3N_LIBRE_ATRAS") == nullptr;
+        static const bool sinAtras = envC("SF3N_LIBRE_ATRAS") == nullptr;
         bool back = false;
         if (!sinAtras && player_ptr_addr_) {
           const auto pl = ramWord(player_ptr_addr_);
@@ -1362,11 +1503,11 @@ class BootWindow {
 
           const bool dispOk2 = disp_view_t_.load() > 0 && nowSeconds() - disp_view_t_.load() < 0.3;
           const int ang = free_move_ang_.load();
-          static const bool sinFijar = std::getenv("SF3N_LIBRE_SIN_FIJAR") != nullptr;
+          static const bool sinFijar = envC("SF3N_LIBRE_SIN_FIJAR") != nullptr;
           const bool relock = sinFijar || !free_lock_ok_ || std::abs(((ang - free_lock_ang_) % 4096 + 6144) % 4096 - 2048) > 160;
           if (relock) { free_lock_base_ = dispOk2 ? disp_view_yaw_.load() : cam_free_yaw_; free_lock_cam_ = cam_free_yaw_; free_lock_ang_ = ang; free_lock_ok_ = true; }
           const double base = free_lock_base_ + (cam_free_yaw_ - free_lock_cam_);
-          free_target_yaw_ = back ? kNoMove : int(std::lround(base + ang));
+          free_target_yaw_ = back ? kNoMove : int(sf3_lround(base + ang));
         }
       } else { free_move_ang_ = kNoMove; free_back_ = false; free_target_yaw_ = kNoMove; free_lock_ok_ = false; }
       return b;
@@ -1387,7 +1528,7 @@ class BootWindow {
   bool freeNow(std::uint16_t b) const { return movement_free_ && in_play_.load() && !(b & 0x0c00) && !playerHanging(); }
 
   bool playerDead() const {
-    static const bool off = std::getenv("SF3N_MUERTE_CAMARA_LIBRE") != nullptr;
+    static const bool off = envC("SF3N_MUERTE_CAMARA_LIBRE") != nullptr;
     if (off || !player_ptr_addr_) return false;
     const auto pl = ramWord(player_ptr_addr_);
     if ((pl >> 24) != 0x80u) return false;
@@ -1395,7 +1536,7 @@ class BootWindow {
     return a == 16u || a == 17u;
   }
   bool playerHanging() const {
-    static const bool off = std::getenv("SF3N_COLGADO_SIN_CLASICO") != nullptr;
+    static const bool off = envC("SF3N_COLGADO_SIN_CLASICO") != nullptr;
     if (off || !player_ptr_addr_) return false;
     const auto pl = ramWord(player_ptr_addr_);
     return (pl >> 24) == 0x80u && ramWord(pl + 0x1d8) == 6u;
@@ -1411,7 +1552,7 @@ class BootWindow {
   std::atomic<int> free_flip_yaw_{kNoMove};
   std::atomic<bool> free_hold_{false}; std::atomic<int> free_hold_ang_{0};
   std::atomic<std::uint64_t> free_written_field_{0};
-  static bool freeDirect() { static const bool v = std::getenv("SF3N_LIBRE_DIRECTO") != nullptr; return v; }
+  static bool freeDirect() { static const bool v = envC("SF3N_LIBRE_DIRECTO") != nullptr; return v; }
  public:
 
   template <class R32, class W32, class W16>
@@ -1433,17 +1574,17 @@ class BootWindow {
     const bool copies = std::abs(wrap(c1 - c2)) <= 4 && std::abs(wrap(c1 - c3)) <= 4 && std::abs(c1) < 0x100000;
     const bool nearH = std::abs(wrap(c1 - h)) <= 1300;
     static int nbad = 0;
-    if (!copies || !nearH) { if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl && nbad++ < 20) std::fprintf(log, "LIBRE cuerpo: no se reconoce (%d %d %d, rumbo %d)\n", c1, c2, c3, h); return; }
+    if (!copies || !nearH) { if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl && nbad++ < 20) std::fprintf(log, "LIBRE cuerpo: no se reconoce (%d %d %d, rumbo %d)\n", c1, c2, c3, h); return; }
 
     const int tc = c1 + wrap(t - c1), th = h + wrap(t - h);
     for (std::uint32_t o : {0x21cu, 0x10cu, 0xccu}) w32(pl - o, std::uint32_t(std::int32_t(tc)));
     for (std::uint32_t o : {0x218u, 0x220u, 0x228u}) w32(pl + o, std::uint32_t(std::int32_t(th)));
     const double a = double(t) * 6.283185307179586 / 4096.0;
-    const int sn = int(std::lround(std::sin(a) * 4096.0)), cs = int(std::lround(std::cos(a) * 4096.0));
+    const int sn = int(sf3_lround(std::sin(a) * 4096.0)), cs = int(sf3_lround(std::cos(a) * 4096.0));
     w32(pl + 0x234, std::uint32_t(std::int32_t(sn))); w32(pl + 0x23c, std::uint32_t(std::int32_t(cs)));
     w16(pl + 0x2d4, std::uint16_t(std::int16_t(sn))); w16(pl + 0x2d8, std::uint16_t(std::int16_t(cs)));
     free_written_yaw_ = th; free_written_field_ = field_count_;
-    if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE cuerpo campo %llu: %d -> %d (rumbo %d)\n", (unsigned long long)field_count_, c1, tc, h);
+    if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE cuerpo campo %llu: %d -> %d (rumbo %d)\n", (unsigned long long)field_count_, c1, tc, h);
   }
  private:
 
@@ -1467,7 +1608,7 @@ class BootWindow {
 
     if (following && cam_free_valid_ && field_count_ >= game_drive_until_ && !free_was_aim_ && field_count_ <= last_walk_take_ + 30) return;
     if (!cam_free_valid_ && yaw == 0) return;
-    if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl && (!cam_free_valid_ || std::fabs(cam_free_yaw_ - yaw) > 50)) std::fprintf(log, "LIBRE: sync campo %llu %d (antes %.0f valida %d sigue %d)\n", (unsigned long long)field_count_, yaw, cam_free_yaw_, int(cam_free_valid_), int(following));
+    if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl && (!cam_free_valid_ || std::fabs(cam_free_yaw_ - yaw) > 50)) std::fprintf(log, "LIBRE: sync campo %llu %d (antes %.0f valida %d sigue %d)\n", (unsigned long long)field_count_, yaw, cam_free_yaw_, int(cam_free_valid_), int(following));
     cam_free_yaw_ = yaw; cam_free_valid_ = true;
     if (!following) game_drive_until_ = std::max(game_drive_until_, field_count_ + 10);
   }
@@ -1514,11 +1655,47 @@ class BootWindow {
 
   std::atomic<int> debug_mission_req_{-1}, debug_cur_mission_{-1};
 
-  std::atomic<bool> cheat_god_{false}, cheat_weapons_{false}, cheat_invis_{false}, cheat_unlock_req_{false};
+  std::atomic<bool> cheat_god_{false}, cheat_weapons_{false}, cheat_invis_{false}, cheat_unlock_req_{false}, cheat_ammo_{false};
+  std::atomic<int> port_ps1_world_{1};
+  bool twoPlayerMode() const { return two_player_.load(); }
   std::atomic<bool> debug_missions_ok_{false};
   std::uint32_t debug_names_addr_ = 0x8010f594u;
   bool debugMissionsAvailable() const { return debug_missions_ok_.load(); }
   int takeDebugMission() { return debug_mission_req_.exchange(-1); }
+#ifdef SF3_MULTIJUGADOR
+
+  struct OnlineHit { int damage; double dir[3]; std::uint32_t shooter = 0; int codigo = 17; int marioneta = -1; bool yoMate = false; bool hayP = false; double p[3]{}; bool rayo = false; double o[3]{}; int arma = 0; };
+  std::mutex online_hit_mtx_;
+  std::vector<OnlineHit> online_hits_;
+
+  void pushHitMarioneta(int dmg, int codigo, int k, const double* p = nullptr) { std::lock_guard<std::mutex> g(online_hit_mtx_); if (online_hits_.size() < 8) { OnlineHit h{dmg, {0, 0, 1}, 0, codigo, k, true}; if (p) { h.hayP = true; h.p[0] = p[0]; h.p[1] = p[1]; h.p[2] = p[2]; } online_hits_.push_back(h); } }
+  void testHit(int dmg) { std::lock_guard<std::mutex> g(online_hit_mtx_); online_hits_.push_back({dmg, {0, 0, 1}}); }
+
+  std::vector<online::BoomMsg> online_booms_;
+  std::vector<online::CosaMsg> online_cosas_;
+  bool takeOnlineCosa(online::CosaMsg& c) { std::lock_guard<std::mutex> g(online_hit_mtx_); if (online_cosas_.empty()) return false; c = online_cosas_.front(); online_cosas_.erase(online_cosas_.begin()); return true; }
+  std::string online_mis_;
+  const std::string& onlineMision() const { return online_mis_; }
+  bool takeOnlineBoom(online::BoomMsg& b) {
+    std::lock_guard<std::mutex> g(online_hit_mtx_);
+    if (online_booms_.empty()) return false;
+    b = online_booms_.front(); online_booms_.erase(online_booms_.begin()); return true;
+  }
+  struct TiroRemoto { std::string arma; std::int32_t pos[3]; };
+  std::vector<TiroRemoto> online_tiros_;
+  bool takeOnlineTiro(TiroRemoto& t) { std::lock_guard<std::mutex> g(online_hit_mtx_); if (online_tiros_.empty()) return false; t = online_tiros_.front(); online_tiros_.erase(online_tiros_.begin()); return true; }
+
+  void onlineAtribuir(std::uint32_t shooter, int modo = 0, int arma = 0) { std::lock_guard<std::mutex> g(online_hit_mtx_); online_last_hit_ = nowSeconds(); online_last_shooter_ = shooter; online_last_modo_ = modo; online_last_arma_ = arma; }
+
+  struct MjBaja { std::string nombre; int modo = 0; bool ultima = false; };
+  std::deque<MjBaja> mj_bajas_;
+  bool popMjBaja(MjBaja& b) { std::lock_guard<std::mutex> g(online_hit_mtx_); if (mj_bajas_.empty()) return false; b = mj_bajas_.front(); mj_bajas_.pop_front(); return true; }
+  bool takeOnlineHit(OnlineHit& h) {
+    std::lock_guard<std::mutex> g(online_hit_mtx_);
+    if (online_hits_.empty()) return false;
+    h = online_hits_.front(); online_hits_.erase(online_hits_.begin()); return true;
+  }
+#endif
   void setDebugMissions(bool ok, int cur) { debug_missions_ok_ = ok; debug_cur_mission_ = cur; }
   std::vector<std::string> debugMissionNames() const {
     std::vector<std::string> out;
@@ -1534,7 +1711,7 @@ class BootWindow {
   }
   std::uint64_t game_drive_until_ = 0;
 
-  static inline const int kFreeWalkGap = std::getenv("SF3N_LIBRE_MARGEN") ? std::atoi(std::getenv("SF3N_LIBRE_MARGEN")) : 30;
+  static inline const int kFreeWalkGap = envC("SF3N_LIBRE_MARGEN") ? std::atoi(envC("SF3N_LIBRE_MARGEN")) : 30;
   bool playerSteering() const { return field_count_ <= last_walk_take_ + 8; }
   std::int32_t free_prev_hd_ = 0; int free_prev_dyaw_ = 0; bool free_prev_ok_ = false;
 
@@ -1545,15 +1722,21 @@ class BootWindow {
   double free_view_elev_ = 0; std::uint64_t free_view_elev_field_ = 0; int free_aim_pitch_extra_ = 0;
   void setFreeViewElev(double e) { free_view_elev_ = e; free_view_elev_field_ = field_count_; }
 
-  static bool freePitchOn() { static const bool on = std::getenv("SF3N_LIBRE_INCLINAR") != nullptr; return on; }
+  static bool freePitchOn() { static const bool on = envC("SF3N_LIBRE_INCLINAR") != nullptr; return on; }
   bool camFreePitch(double& p) const {
     if (!freePitchOn()) return false;
     std::int32_t y = 0;
     if (!cam_following_ || !camFreeYaw(y)) return false;
     p = cam_free_pitch_; return true;
   }
-  bool camFreeYaw(std::int32_t& yaw) const { static const bool off = std::getenv("SF3N_LIBRE_SIN_CAMARA") != nullptr; if (off || !movement_free_ || playerDead() || !cam_free_valid_ || free_was_aim_ || field_count_ < game_drive_until_ || field_count_ > last_walk_take_ + kFreeWalkGap) return false; yaw = std::int32_t(std::lround(cam_free_yaw_)); return true; }
+  bool camFreeYaw(std::int32_t& yaw) const { static const bool off = envC("SF3N_LIBRE_SIN_CAMARA") != nullptr; if (off || !movement_free_ || playerDead() || !cam_free_valid_ || free_was_aim_ || field_count_ < game_drive_until_ || field_count_ > last_walk_take_ + kFreeWalkGap) return false; yaw = std::int32_t(sf3_lround(cam_free_yaw_)); return true; }
   std::uint16_t rawButtonsBase() const {
+#ifdef SF3_MULTIJUGADOR
+    if (demoAuto()) return demo_b_.load();
+#endif
+    return rawButtonsReal();
+  }
+  std::uint16_t rawButtonsReal() const {
     std::uint16_t b = 0;
     const Uint8* k = SDL_GetKeyboardState(nullptr);
     const Uint32 mb = mouse_captured_ ? SDL_GetMouseState(nullptr, nullptr) : 0;
@@ -1574,7 +1757,7 @@ class BootWindow {
       if (ly < -16000) b |= 0x0010;
       if (ly > 16000) b |= 0x0040;
     }
-    if (static const char* mk = std::getenv("SF3N_MENUKEYS"); mk && menu_open_) {
+    if (static const char* mk = envC("SF3N_MENUKEYS"); mk && menu_open_) {
 
       static double t0 = -1; if (t0 < 0) t0 = nowSeconds();
       const double t = nowSeconds() - t0;
@@ -1592,6 +1775,10 @@ class BootWindow {
   }
 
   std::array<std::uint8_t, 4> sticks() {
+#ifdef SF3_MULTIJUGADOR
+    if (ol_menu_open_.load()) return {0x80, 0x80, 0x80, 0x80};
+    if (demoAuto()) { { std::lock_guard lq(mouse_q_mtx_); mouse_q_.clear(); } mouse_acc_x_ = 0; mouse_acc_y_ = 0; return {std::uint8_t(demo_lat_.load()), 0x80, 0x80, 0x80}; }
+#endif
     std::array<double, 4> v{0, 0, 0, 0};
     if (SDL_GameController* p1 = p1Pad()) {
       auto ax = [&](SDL_GameControllerAxis a) { const double x = SDL_GameControllerGetAxis(p1, a) / 32767.0; return std::fabs(x) < 0.12 ? 0.0 : x; };
@@ -1608,7 +1795,7 @@ class BootWindow {
         return on;
       };
 
-      static const bool lateral = std::getenv("SF3N_PASO_LATERAL") != nullptr;
+      static const bool lateral = envC("SF3N_PASO_LATERAL") != nullptr;
       if (lateral && held(ctl::kStrafeL)) v[0] -= 1.0;
       if (lateral && held(ctl::kStrafeR)) v[0] += 1.0;
 
@@ -1685,7 +1872,7 @@ class BootWindow {
   }
   double mouseGain() const {
     double g = mouse_sens_ * mouse_turn_scale_;
-    static const bool off = std::getenv("SF3N_ZOOM_SENS") && std::atoi(std::getenv("SF3N_ZOOM_SENS")) == 0;
+    static const bool off = envC("SF3N_ZOOM_SENS") && std::atoi(envC("SF3N_ZOOM_SENS")) == 0;
     const double fy = zoom_fy_.load();
     if (!off && zoom_sens_ && fy > 450.0) g *= std::clamp(715.0 / fy, 0.05, 1.0);
     return g;
@@ -1717,12 +1904,12 @@ class BootWindow {
     } else dyaw = int(yaw_accum_);
     yaw_accum_ -= dyaw;
 
-    if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "GIRO campo %llu apuntar %d angulo %d juego_hasta %llu camara %.0f libre %d juego %d pl %08x valida %d\n", (unsigned long long)field_count_, int(aimPath), free_move_ang_.load(), (unsigned long long)game_drive_until_, cam_free_yaw_, int(movement_free_), int(in_play_.load()), player_ptr_addr_ ? ramWord(player_ptr_addr_) : 0u, int(cam_free_valid_));
+    if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "GIRO campo %llu apuntar %d angulo %d juego_hasta %llu camara %.0f libre %d juego %d pl %08x valida %d\n", (unsigned long long)field_count_, int(aimPath), free_move_ang_.load(), (unsigned long long)game_drive_until_, cam_free_yaw_, int(movement_free_), int(in_play_.load()), player_ptr_addr_ ? ramWord(player_ptr_addr_) : 0u, int(cam_free_valid_));
 
     if (!aimPath && movement_free_ && field_count_ > last_walk_take_ + 30 && last_walk_take_ != 0 && player_ptr_addr_) {
       const auto pl0 = ramWord(player_ptr_addr_);
       if ((pl0 >> 24) == 0x80u) { cam_free_yaw_ = double(std::int32_t(ramWord(pl0 + 0x220))); cam_free_valid_ = true;
-        if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: vuelve el control, camara a la espalda (%.0f)\n", cam_free_yaw_); }
+        if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: vuelve el control, camara a la espalda (%.0f)\n", cam_free_yaw_); }
     }
     if (!aimPath) last_walk_take_ = field_count_;
     if (movement_free_ && in_play_.load()) {
@@ -1732,7 +1919,7 @@ class BootWindow {
       if (havePl) hd = std::int32_t(ramWord(pl + 0x220));
       auto wrap = [](double d) { while (d > 2048) d -= 4096; while (d < -2048) d += 4096; return d; };
       if (!cam_free_valid_ && havePl) { cam_free_yaw_ = view_yaw_field_ != 0 && view_yaw_field_ + 15 >= field_count_ ? view_yaw_.load() : double(hd); cam_free_valid_ = true; }
-      if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl && field_count_ < 120) std::fprintf(log, "LIBRE: init? campo %llu hd %d vista %.0f (%llu)\n", (unsigned long long)field_count_, hd, view_yaw_.load(), (unsigned long long)view_yaw_field_.load());
+      if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl && field_count_ < 120) std::fprintf(log, "LIBRE: init? campo %llu hd %d vista %.0f (%llu)\n", (unsigned long long)field_count_, hd, view_yaw_.load(), (unsigned long long)view_yaw_field_.load());
       const bool lockHeld = (rawButtonsBase() & 0x0800u) != 0;
       if (aimPath || lockHeld) {
 
@@ -1741,14 +1928,14 @@ class BootWindow {
           const bool viewOk = view_yaw_field_ != 0 && view_yaw_field_ + 15 >= field_count_;
           const double aimYaw = viewOk ? view_yaw_.load() : cam_free_yaw_;
 
-          aim_turn_ = int(std::lround(wrap(aimYaw - hd)));
-          if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: empieza a apuntar camara %.0f vista %.0f (%d) Gabe %d -> giro %d\n", cam_free_yaw_, view_yaw_.load(), int(viewOk), hd, aim_turn_);
+          aim_turn_ = int(sf3_lround(wrap(aimYaw - hd)));
+          if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: empieza a apuntar camara %.0f vista %.0f (%d) Gabe %d -> giro %d\n", cam_free_yaw_, view_yaw_.load(), int(viewOk), hd, aim_turn_);
 
           static const int signo = envInt("SF3N_MIRA_SIGNO", 1);
           if (std::fabs(cam_free_pitch_) > 8.0 && free_view_elev_field_ + 10 >= field_count_) {
             const double ap = double(std::int32_t(ramWord(pl + 0x224)));
-            free_aim_pitch_extra_ = int(std::lround(signo * free_view_elev_ - ap));
-            if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: apuntar con inclinacion %.0f (cabeceo %.0f -> %+d)\n", free_view_elev_, ap, free_aim_pitch_extra_);
+            free_aim_pitch_extra_ = int(sf3_lround(signo * free_view_elev_ - ap));
+            if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: apuntar con inclinacion %.0f (cabeceo %.0f -> %+d)\n", free_view_elev_, ap, free_aim_pitch_extra_);
           }
         }
         free_was_aim_ = true;
@@ -1762,36 +1949,36 @@ class BootWindow {
           if (std::fabs(extra) > 12.0 && !ours) {
             game_drive_until_ = std::max(game_drive_until_, field_count_ + 25);
 
-            if (!std::getenv("SF3N_LIBRE_CAMARA_QUIETA")) cam_free_yaw_ += extra;
-            if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: el juego gira a Gabe (%.0f) campo %llu\n", extra, (unsigned long long)field_count_);
+            if (!envC("SF3N_LIBRE_CAMARA_QUIETA")) cam_free_yaw_ += extra;
+            if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) std::fprintf(log, "LIBRE: el juego gira a Gabe (%.0f) campo %llu\n", extra, (unsigned long long)field_count_);
           }
         }
         cam_free_yaw_ += dyaw + cam_stick_.exchange(0.0);
         dyaw = 0;
         const int ang = (field_count_ < game_drive_until_ || free_back_.load() || freeDirect()) ? kNoMove : free_move_ang_.load();
         if (ang != kNoMove && havePl) {
-          static const bool vieja = std::getenv("SF3N_LIBRE_RUMBO_VIEJO") != nullptr;
-          static const bool vista = std::getenv("SF3N_LIBRE_RUMBO_VISTA") != nullptr;
+          static const bool vieja = envC("SF3N_LIBRE_RUMBO_VIEJO") != nullptr;
+          static const bool vista = envC("SF3N_LIBRE_RUMBO_VISTA") != nullptr;
           const bool dispOk = vista && !vieja && disp_view_t_.load() > 0 && nowSeconds() - disp_view_t_.load() < 0.3;
           const double base = dispOk ? disp_view_yaw_.load() : cam_free_yaw_;
           const double target = base + ang;
-          if (static const bool fl3 = std::getenv("SF3N_FREELOG") != nullptr; fl3) std::fprintf(log, "LIBRE base campo %llu vista %.0f libre %.0f usa %s\n", (unsigned long long)field_count_, disp_view_yaw_.load(), cam_free_yaw_, dispOk ? "vista" : "libre");
+          if (static const bool fl3 = envC("SF3N_FREELOG") != nullptr; fl3) std::fprintf(log, "LIBRE base campo %llu vista %.0f libre %.0f usa %s\n", (unsigned long long)field_count_, disp_view_yaw_.load(), cam_free_yaw_, dispOk ? "vista" : "libre");
           double diff = wrap(target - hd);
 
-          static const bool signo = std::getenv("SF3N_LIBRE_SIGNO") != nullptr;
+          static const bool signo = envC("SF3N_LIBRE_SIGNO") != nullptr;
           if (signo && std::fabs(diff) > 1800 && free_turn_sign_ != 0 && (diff > 0) != (free_turn_sign_ > 0)) diff = diff > 0 ? diff - 4096 : diff + 4096;
           free_turn_sign_ = std::fabs(diff) > 64 ? (diff > 0 ? 1 : -1) : 0;
           const double frames = std::max(1.0, dtg * 60.0);
           double rate = 150.0 * frames; if (std::fabs(diff) > 1400) rate *= 1.6;
-          dyaw = int(std::lround(std::clamp(diff, -rate, rate)));
+          dyaw = int(sf3_lround(std::clamp(diff, -rate, rate)));
 
-          static const bool sinMedia = std::getenv("SF3N_LIBRE_MEDIA_VUELTA") == nullptr;
+          static const bool sinMedia = envC("SF3N_LIBRE_MEDIA_VUELTA") == nullptr;
 
-          static const bool porGiro = std::getenv("SF3N_LIBRE_MEDIA_VUELTA_GIRO") != nullptr;
-          if (!sinMedia && std::fabs(diff) > 1536) { dyaw = porGiro ? int(std::lround(diff)) : 0; free_flip_yaw_ = int(std::lround(double(hd) + diff)); free_hold_ang_ = ang; free_hold_ = true; }
+          static const bool porGiro = envC("SF3N_LIBRE_MEDIA_VUELTA_GIRO") != nullptr;
+          if (!sinMedia && std::fabs(diff) > 1536) { dyaw = porGiro ? int(sf3_lround(diff)) : 0; free_flip_yaw_ = int(sf3_lround(double(hd) + diff)); free_hold_ang_ = ang; free_hold_ = true; }
           if (!sinMedia && !porGiro && free_hold_.load()) dyaw = 0;
           free_turn_left_ = int(std::fabs(diff - dyaw));
-          if (static const bool fl2 = std::getenv("SF3N_FREELOG") != nullptr; fl2) std::fprintf(log, "LIBRE giro campo %llu hd %d objetivo %.0f falta %.0f dyaw %d\n", (unsigned long long)field_count_, int(hd), target, diff, dyaw);
+          if (static const bool fl2 = envC("SF3N_FREELOG") != nullptr; fl2) std::fprintf(log, "LIBRE giro campo %llu hd %d objetivo %.0f falta %.0f dyaw %d\n", (unsigned long long)field_count_, int(hd), target, diff, dyaw);
         } else { free_turn_left_ = 0; free_turn_sign_ = 0; }
         while (cam_free_yaw_ > 1e6) cam_free_yaw_ -= 4096; while (cam_free_yaw_ < -1e6) cam_free_yaw_ += 4096;
       }
@@ -1823,18 +2010,20 @@ class BootWindow {
     pitch += (mouse_invert_ ? -1.0 : 1.0) * mouse_acc_y_.load() * mouseGain();
   }
 
-  void onMissionFile(const std::string& name) {
+  void onMissionFile(const std::string& name, const std::string& real = {}) {
 
     std::string p = name;
     if (!p.empty() && p[0] == '\\') p = p.substr(1);
     if (auto s = p.find(';'); s != std::string::npos) p = p.substr(0, s);
     for (auto& c : p) if (c == '\\') c = '/';
     if (p.rfind("FOG/", 0) != 0 && p.rfind("FOG2/", 0) != 0) return;
-    if (mission_ && mission_->name == p) return;
+    const auto* vf = virtualDisc().find(real.empty() ? p : real); if (vf && (vf->data.empty() || envC("SF3O_SALAS_DISCO"))) vf = nullptr;
+std::uint64_t huella = 0; if (vf) { huella = 0xcbf29ce484222325ull; for (std::size_t i = 0; i + 8 <= vf->data.size(); i += 8) { std::uint64_t q; std::memcpy(&q, vf->data.data() + i, 8); huella = (huella ^ q) * 0x100000001b3ull; huella ^= huella >> 29; } huella |= 1u; }
+    if (mission_ && mission_->name == p && (real.empty() || mission_->huella == huella)) return;
 
     if (!in_state_load_ && p.rfind("FOG/", 0) == 0) { std::lock_guard lk(req_mtx_); pending_mission_ = p; }
     try {
-      { auto nm = std::shared_ptr<Mission>(loadMission(*image, p, log)); mission_ = nm; addBankModels(); }
+      { auto nm = std::shared_ptr<Mission>(loadMission(*image, p, log, vf ? &vf->data : nullptr)); nm->huella = huella; if (vf) std::fprintf(log, "nativo: salas de %s: las de la copia (%zu)\n", p.c_str(), nm->rooms.size()); { auto td = std::make_shared<TwinsData>(); computeTwins(*nm, *td); nm->twins_pre = td; } mission_ = nm; addBankModels(); }
       vram_uploaded_ = false;
       room_cache_.clear();
       model_cache_.clear();
@@ -1860,7 +2049,7 @@ class BootWindow {
   static std::string dataDir() {
     static const std::string dir = [] {
       std::string d;
-      if (const char* e = std::getenv("SF3N_DATOS")) d = e;
+      if (const char* e = envC("SF3N_DATOS")) d = e;
       else { const char* base = SDL_GetBasePath(); d = base ? base : ""; }
       while (!d.empty() && (d.back() == '/' || d.back() == '\\')) d.pop_back();
       std::error_code ec;
@@ -1885,6 +2074,7 @@ class BootWindow {
     return path;
   }
   static void iniSave(const std::string& key, const std::string& value) {
+    if (envC("SF3O_DEMO")) return;
     const std::string path = iniPath();
     std::vector<std::string> lines;
     bool done = false;
@@ -1917,7 +2107,7 @@ class BootWindow {
           while (std::fgets(line, sizeof line, f)) {
             std::string l(line);
             while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
-            if ((l.rfind("idioma", 0) == 0 || l.rfind("lenguaje", 0) == 0) && l.find('=') != std::string::npos) { l = l.substr(0, l.find('=') + 1) + value; has = true; }
+            if ([&]{ const auto q = l.find('='); if (q == std::string::npos) return false; std::string k = l.substr(0, q); while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back(); return k == "idioma" || k == "lenguaje"; }()    ) { l = l.substr(0, l.find('=') + 1) + value; has = true; }
             el.push_back(l);
           }
           std::fclose(f);
@@ -1947,16 +2137,74 @@ class BootWindow {
     emu_cur_.reset();
     eff_raw_.clear();
     eff_maps_.clear();
+    emu_alt_ = EmuBank{};
     {
       std::lock_guard lk(mtx_);
-      pub_hist_.clear();
-      pub_effects_.clear(); pub_glow_hist_.clear();
+      pub_hist_.clear(); pub_hist2_.clear();
+      pub_effects_.clear(); pub_glow_hist_.clear(); pub_effects2_.clear(); pub_glow_hist2_.clear(); pub_tritex2_.clear();
       pub_overlay_.clear();
     }
     if (audio_) SDL_ClearQueuedAudio(audio_);
   }
 
-  void onFlip() { if (building_) finalize(); }
+  void onFlip() { last_flip_world_ = building_; if (building_) { const auto fa = Clock::now(); finalize(); port_fin_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - fa).count(); } view_seen_ = false; frame_view_ = 0; hook_seg_ = 0; seg_has_room_ = false; seg_view_.clear(); seg_ctl_.clear(); selectEmuBank(0); dual_view_ = 0; }
+
+#ifdef SF3_MULTIJUGADOR
+  std::atomic<int> split_want_{envC("SF3N_VISTA_JUGADOR") ? std::atoi(envC("SF3N_VISTA_JUGADOR")) - 1 : 0};
+#else
+  std::atomic<int> split_want_{envC("SF3N_VISTA_JUGADOR") ? std::atoi(envC("SF3N_VISTA_JUGADOR")) - 1 : -1};
+#endif
+  bool view_seen_ = false; int frame_view_ = 0; std::int32_t view0_tr_[3]{};
+
+  int hook_seg_ = 0; bool seg_has_room_ = false; std::vector<int> seg_view_;
+
+  std::map<int, Ctl> seg_ctl_;
+  const Ctl& ctlDeTramo(int seg) const { static const bool una = envC("SF3N_CAMARA_UNA") != nullptr; if (!una) if (auto it = seg_ctl_.find(seg); it != seg_ctl_.end()) return it->second; return pending_ctl_; }
+  int splitTag(char que = '?', std::uint32_t a0 = 0) {
+    if (!splitActive()) return 0;
+    if (seg_has_room_) { ++hook_seg_; seg_has_room_ = false; }
+    if (static const bool dl = envC("SF3N_DIAG_ORDEN") != nullptr; dl && field_count_ % 300 < 2) std::fprintf(log, "ORDEN campo %llu %c %08x tramo %d ultima_vista %d\n", (unsigned long long)field_count_, que, a0, hook_seg_, frame_view_);
+    return hook_seg_;
+  }
+  bool splitKeepSeg(int seg) const { return seg >= 0 && seg < int(seg_view_.size()) && seg_view_[std::size_t(seg)] == splitWorldView(); }
+
+  int splitTagObjeto(std::uint32_t a0) {
+    const int t = splitTag('O', a0);
+    if (static const bool viejo = envC("SF3N_OBJETOS_TRAMO_VIEJO") != nullptr; viejo || !splitActive()) return t;
+    if (!view_seen_) return t;
+    return -(frame_view_ + 2);
+  }
+  bool splitKeepObj(int seg) const { if (seg <= -2) return (-seg - 2) == splitWorldView(); return splitKeepSeg(seg); }
+  bool splitActive() const { return (split_want_ >= 0 || split_want_ == -2) && two_player_.load() && mission_ && mission_->name.find("FOG2") != std::string::npos; }
+
+  bool splitDual() const { return split_want_ == -2 && two_player_.load() && mission_ && mission_->name.find("FOG2") != std::string::npos; }
+  bool splitHudOne() const { return hud_half_ >= 0 || (splitActive() && split_want_ >= 0); }
+  int hud_half_ = -1;
+  int dual_view_ = 0, emu_bank_ = 0, split_layout_ = 1;
+  void selectEmuBank(int v) {
+    if (v == emu_bank_) return;
+    std::swap(pending_, emu_alt_.pending); std::swap(pending_ctl_, emu_alt_.pending_ctl); std::swap(have_camera_, emu_alt_.have_camera);
+    std::swap(eff_raw_, emu_alt_.eff_raw); std::swap(eff_maps_, emu_alt_.eff_maps); std::swap(emu_cur_, emu_alt_.emu_cur); std::swap(world_h_, emu_alt_.world_h);
+    emu_bank_ = v;
+  }
+
+  std::atomic<bool> pass_view_mode_{false};
+  bool pass_capture_ = false;
+
+  std::atomic<std::int32_t> pass_target_[3] = {0, 0, 0};
+  std::atomic<bool> pass_target_ok_{false};
+  std::atomic<std::int32_t> pass_yaw_{0}, pass_pitch_{0};
+  std::atomic<bool> pass_yaw_ok_{false};
+  int splitWorldView() const { return pass_view_mode_ ? 2 : split_want_ == -2 ? dual_view_ : 1 - split_want_; }
+  bool splitSkip() const { return splitActive() && split_want_ != -2 && frame_view_ != splitWorldView(); }
+  void splitNoteCamera(const std::array<std::uint32_t, 32>& c) {
+    if (pass_view_mode_) { frame_view_ = pass_capture_ ? 2 : 0; view_seen_ = true; return; }
+    const std::int32_t tr[3] = {std::int32_t(c[5]), std::int32_t(c[6]), std::int32_t(c[7])};
+    if (!view_seen_) { view_seen_ = true; frame_view_ = 0; std::memcpy(view0_tr_, tr, sizeof tr); }
+    else if (std::memcmp(view0_tr_, tr, sizeof tr) != 0) frame_view_ = 1;
+    if (split_want_ == -2 && splitDual()) { selectEmuBank(frame_view_); dual_view_ = frame_view_; }
+  }
+  bool last_flip_world_ = false;
 
   void beginPhase(int phase) {
     if (!building_) {
@@ -1965,6 +2213,7 @@ class BootWindow {
       pending_actors_.clear();
       pending_objects_.clear();
       have_camera_ = false;
+      emu_alt_.pending = Snapshot{}; emu_alt_.have_camera = false;
     }
     phase_ = phase;
     hooks_this_field_ = true;
@@ -1977,33 +2226,41 @@ class BootWindow {
     world_h_ = s.gte.control[26] & 0xffffu;
     const std::uint32_t a0 = s.gpr[4];
     const auto room = identifyRoom(a0, ram);
-    if (static const bool rl = std::getenv("SF3N_ROOMCALLLOG") != nullptr; rl)
+    if (static const bool rl = envC("SF3N_ROOMCALLLOG") != nullptr; rl)
       std::fprintf(log, "SALA campo %llu a0 %08x %s (%d) ra %08x t %d %d %d\n", (unsigned long long)field_count_, a0, room ? mission_->room_names[*room].c_str() : "?", room ? int(*room) : -1, s.gpr[31], std::int32_t(s.gte.control[5]), std::int32_t(s.gte.control[6]), std::int32_t(s.gte.control[7]));
-    if (static const bool fl = std::getenv("SF3N_FOGLOG") != nullptr; fl && (field_count_ % 100) == 0)
+    if (static const bool fl = envC("SF3N_FOGLOG") != nullptr; fl && (field_count_ % 100) == 0)
       std::fprintf(log, "NIEBLA campo %llu FC %d %d %d DQA %d DQB %d H %u\n", (unsigned long long)field_count_, std::int32_t(s.gte.control[21]), std::int32_t(s.gte.control[22]), std::int32_t(s.gte.control[23]), std::int32_t(std::int16_t(s.gte.control[27])), std::int32_t(s.gte.control[28]), s.gte.control[26] & 0xffff);
     if (!room) {
 
       const auto mi = identifyModel(a0);
-      if (static const bool rl = std::getenv("SF3N_ROOMCALLLOG") != nullptr; rl)
+      if (static const bool rl = envC("SF3N_ROOMCALLLOG") != nullptr; rl)
         std::fprintf(log, "  suelto a0 %08x -> %s\n", a0, mi ? mission_->models[*mi].name.c_str() : "(no reconocido)");
       if (mi && std::holds_alternative<sf::assets::EmdScene>(mission_->models[*mi].geometry)) {
           if (!building_) beginPhase(1);
           Ctl c{};
           for (int i = 0; i < 8; ++i) c[std::size_t(i)] = s.gte.control[std::size_t(i)];
-          pending_objects_.push_back(RawObject{a0, c, lightFromGte(s.gte.control), 0});
+          pending_objects_.push_back(RawObject{a0, c, lightFromGte(s.gte.control), 0, splitTagObjeto(a0)});
         }
       return;
+    }
+    if (!seg_ctl_.count(hook_seg_)) { Ctl c{}; std::memcpy(c.data(), s.gte.control.data(), 8 * 4); seg_ctl_[hook_seg_] = c; }
+    if (splitActive()) {
+      splitNoteCamera(s.gte.control);
+      if (!seg_has_room_) { if (int(seg_view_.size()) <= hook_seg_) seg_view_.resize(std::size_t(hook_seg_) + 1, -1); seg_view_[std::size_t(hook_seg_)] = frame_view_; seg_has_room_ = true;
+        if (static const bool dl = envC("SF3N_DIAG_ORDEN") != nullptr; dl && field_count_ % 300 < 2) std::fprintf(log, "ORDEN campo %llu SALAS tramo %d vista %d\n", (unsigned long long)field_count_, hook_seg_, frame_view_); }
+      if (static const bool vl = envC("SF3N_VISTALOG") != nullptr; vl) std::fprintf(log, "VISTA sala campo %llu vista %d tr %d %d %d of %d %d\n", (unsigned long long)field_count_, frame_view_, std::int32_t(s.gte.control[5]), std::int32_t(s.gte.control[6]), std::int32_t(s.gte.control[7]), std::int32_t(s.gte.control[24]) >> 16, std::int32_t(s.gte.control[25]) >> 16);
+      if (splitSkip()) return;
     }
     if (building_ && std::find(pending_.rooms.begin(), pending_.rooms.end(), *room) != pending_.rooms.end()) return;
     beginPhase(1);
     in_actor_ = false;
     if (!have_camera_) {
-      if (static int ol = std::getenv("SF3N_OFLOG") ? 20 : 0; ol > 0 && field_count_ % 50 == 0) { --ol; std::fprintf(log, "OF campo %llu ofx %.2f ofy %.2f h %u\n", (unsigned long long)field_count_, std::int32_t(s.gte.control[24]) / 65536.0, std::int32_t(s.gte.control[25]) / 65536.0, s.gte.control[26] & 0xffff); }
+      if (static int ol = envC("SF3N_OFLOG") ? 20 : 0; ol > 0 && field_count_ % 50 == 0) { --ol; std::fprintf(log, "OF campo %llu ofx %.2f ofy %.2f h %u\n", (unsigned long long)field_count_, std::int32_t(s.gte.control[24]) / 65536.0, std::int32_t(s.gte.control[25]) / 65536.0, s.gte.control[26] & 0xffff); }
       pending_.camera = camera;
       std::memcpy(pending_ctl_.data(), s.gte.control.data(), 8 * 4);
       have_camera_ = true;
     }
-    if (static const bool rd = std::getenv("SF3N_ROOMCOLDIAG") != nullptr; rd && (field_count_ % 10) == 0) {
+    if (static const bool rd = envC("SF3N_ROOMCOLDIAG") != nullptr; rd && (field_count_ % 10) == 0) {
       const auto& secs = mission_->rooms[*room].sections();
       const auto& offs = mission_->section_offsets[*room];
       const std::uint32_t base = a0 & 0x1fffffu;
@@ -2023,7 +2280,7 @@ class BootWindow {
       }
       std::fprintf(log, "ROOMCOL %s campo %llu dif %d/%d%s\n", mission_->room_names[*room].c_str(), (unsigned long long)field_count_, diff, total, sample.c_str());
     }
-    if (static const bool pd = std::getenv("SF3N_ROOMPOSDIAG") != nullptr; pd && (field_count_ % 25) == 0) {
+    if (static const bool pd = envC("SF3N_ROOMPOSDIAG") != nullptr; pd && (field_count_ % 25) == 0) {
       const auto& secs = mission_->rooms[*room].sections();
       const auto& offs = mission_->section_offsets[*room];
       const std::uint32_t base = a0 & 0x1fffffu;
@@ -2042,7 +2299,7 @@ class BootWindow {
         if (diff) std::fprintf(log, "ROOMPOS %s sec %zu campo %llu dif %d/%zu%s\n", mission_->room_names[*room].c_str(), si, (unsigned long long)field_count_, diff, secs[si].vertices.size(), sample.c_str());
       }
     }
-    if (static const bool liveRoom = std::getenv("SF3N_SALA_VIVA") != nullptr; liveRoom) {
+    if (static const bool liveRoom = envC("SF3N_SALA_VIVA") != nullptr; liveRoom) {
 
       const auto& secs = mission_->rooms[*room].sections();
       const auto& offs = mission_->section_offsets[*room];
@@ -2093,7 +2350,7 @@ class BootWindow {
             if (std::abs(cr - cg) > 2 || std::abs(cg - cb) > 2 || std::abs(cr - cb) > 2 || (cs[vi] & 0x8000)) bad = true;
           }
         }
-        if (static const bool rl = std::getenv("SF3N_COLORRAMLOG") != nullptr; rl && diff) std::fprintf(log, "COLORRAM %s sec %zu %s\n", mission_->room_names[*room].c_str(), si, bad ? "descartada" : "usada");
+        if (static const bool rl = envC("SF3N_COLORRAMLOG") != nullptr; rl && diff) std::fprintf(log, "COLORRAM %s sec %zu %s\n", mission_->room_names[*room].c_str(), si, bad ? "descartada" : "usada");
         if (diff && !bad) pending_.room_ram_colors[{std::uint16_t(*room), std::uint16_t(si)}] = std::move(cs);
       }
     }
@@ -2134,20 +2391,21 @@ class BootWindow {
         for (const auto& sec : room.sections())
           for (const auto& v : sec.vertices) room_vtx_.insert(vkey(v.x, v.y, v.z));
     }
-    const long x = std::lround(w[0]), y = std::lround(w[1]), z = std::lround(w[2]);
+    const long x = sf3_lround(w[0]), y = sf3_lround(w[1]), z = sf3_lround(w[2]);
     for (long dx = -3; dx <= 3; ++dx) for (long dy = -3; dy <= 3; ++dy) for (long dz = -3; dz <= 3; ++dz)
       if (room_vtx_.count(vkey(x + dx, y + dy, z + dz))) return true;
     return false;
   }
 
   void onRoomSection(const sf::psx::R3000State& s, std::span<const std::byte> scratch, std::span<const std::byte> ram = {}) {
+    if (splitSkip()) return;
     if (!building_ || phase_ != 1 || cur_room_ < 0) return;
     const std::uint32_t secPtr = s.gpr[4];
     const std::uint32_t off = secPtr - cur_room_a0_;
     const auto& offs = mission_->section_offsets[std::size_t(cur_room_)];
     auto it = std::find(offs.begin(), offs.end(), off);
 
-    if (static const bool tabla = std::getenv("SF3N_SECCION_DISCO") == nullptr; tabla && !ram.empty()) {
+    if (static const bool tabla = envC("SF3N_SECCION_DISCO") == nullptr; tabla && !ram.empty()) {
       it = offs.end();
       for (std::size_t i = 0; i < offs.size(); ++i) {
         const std::uint32_t a = (cur_room_a0_ + 4u + 4u * std::uint32_t(i)) & 0x1fffffu;
@@ -2156,16 +2414,16 @@ class BootWindow {
         if (v == secPtr) { it = offs.begin() + std::ptrdiff_t(i); break; }
       }
     }
-    if (static const bool sl = std::getenv("SF3N_SECLOG") != nullptr; sl && it == offs.end()) { static int once = 0; if (once++ < 3) { std::fprintf(log, "SECOFFS sala %d:", cur_room_); for (auto o : offs) std::fprintf(log, " %x", o); std::fprintf(log, "\n"); } std::fprintf(log, "SECLOG campo %llu sala %d sin seccion off %x\n", (unsigned long long)field_count_, cur_room_, off); }
+    if (static const bool sl = envC("SF3N_SECLOG") != nullptr; sl && it == offs.end()) { static int once = 0; if (once++ < 3) { std::fprintf(log, "SECOFFS sala %d:", cur_room_); for (auto o : offs) std::fprintf(log, " %x", o); std::fprintf(log, "\n"); } std::fprintf(log, "SECLOG campo %llu sala %d sin seccion off %x\n", (unsigned long long)field_count_, cur_room_, off); }
     if (it == offs.end()) return;
     const auto si = std::size_t(it - offs.begin());
     const auto& sec = mission_->rooms[std::size_t(cur_room_)].sections()[si];
     const std::size_t n = sec.vertices.size();
-    if (static const bool sl = std::getenv("SF3N_SECLOG") != nullptr; sl) std::fprintf(log, "SECLOG campo %llu sala %d sec %zu n %zu scratch %zu\n", (unsigned long long)field_count_, cur_room_, si, n, scratch.size());
+    if (static const bool sl = envC("SF3N_SECLOG") != nullptr; sl) std::fprintf(log, "SECLOG campo %llu sala %d sec %zu n %zu scratch %zu\n", (unsigned long long)field_count_, cur_room_, si, n, scratch.size());
     if (n * 8 > scratch.size()) return;
     std::vector<std::uint32_t> cols(n);
     for (std::size_t i = 0; i < n; ++i) std::memcpy(&cols[i], scratch.data() + i * 8 + 4, 4);
-    if (static const long fd = std::getenv("SF3N_FOGDIAG") ? std::atol(std::getenv("SF3N_FOGDIAG")) : -1; fd >= 0 && long(field_count_) >= fd && long(field_count_) < fd + 3) {
+    if (static const long fd = envC("SF3N_FOGDIAG") ? std::atol(envC("SF3N_FOGDIAG")) : -1; fd >= 0 && long(field_count_) >= fd && long(field_count_) < fd + 3) {
       const auto& c = s.gte.control;
       auto lo = [](std::uint32_t v) { return double(std::int16_t(v & 0xffff)); };
       auto hi = [](std::uint32_t v) { return double(std::int16_t(v >> 16)); };
@@ -2178,12 +2436,12 @@ class BootWindow {
         std::fprintf(log, "  v%zu est %06x vivo %06x z %.0f w0 %08x\n", i, unsigned(((v.color & 31) << 3) | (((v.color >> 5) & 31) << 11) | (((v.color >> 10) & 31) << 19)), cols[i], z, w0);
       }
     }
-    if (static const bool ca = std::getenv("SF3N_ROOMCOLAVG") != nullptr; ca) {
+    if (static const bool ca = envC("SF3N_ROOMCOLAVG") != nullptr; ca) {
       static std::uint64_t fc = 0; static double sr = 0, sg = 0; static std::size_t cnt = 0;
       if (fc != field_count_) { if (cnt) std::fprintf(log, "ROOMAVG campo %llu %.1f %.1f (%zu)\n", (unsigned long long)fc, sr / double(cnt), sg / double(cnt), cnt); fc = field_count_; sr = sg = 0; cnt = 0; }
       for (auto c : cols) { sr += double(c & 0xff); sg += double((c >> 8) & 0xff); ++cnt; }
     }
-    if (static const char* bl = std::getenv("SF3N_BLUELOG"); bl && long(field_count_) >= std::atol(bl) && long(field_count_) < std::atol(bl) + 4) {
+    if (static const char* bl = envC("SF3N_BLUELOG"); bl && long(field_count_) >= std::atol(bl) && long(field_count_) < std::atol(bl) + 4) {
       int blue = 0;
       for (auto c : cols) { const int r = int(c & 0xff), g = int((c >> 8) & 0xff), b = int((c >> 16) & 0xff); if (b > r + 30 && b > g + 30) ++blue; }
       if (blue) std::fprintf(log, "AZUL campo %llu sala %d sec %zu %d/%zu\n", (unsigned long long)field_count_, cur_room_, si, blue, cols.size());
@@ -2197,7 +2455,7 @@ class BootWindow {
       if (start < 0x1000) { pending_.fog_near = double(start) / 0.75; pending_.fog_far = double(start + (4096 >> shift)) / 0.75; }
       else pending_.fog_near = pending_.fog_far = 0;
     }
-    if (static const bool cs = std::getenv("SF3N_COLSPIKE") != nullptr; cs) {
+    if (static const bool cs = envC("SF3N_COLSPIKE") != nullptr; cs) {
       static std::map<std::pair<int, int>, std::vector<std::uint32_t>> prev;
       auto& pv = prev[{cur_room_, int(si)}];
       if (pv.size() == cols.size()) {
@@ -2225,21 +2483,22 @@ class BootWindow {
     int diff = 0;
     for (std::size_t i = 0; i < n; ++i) {
       for (int k = 0; k < 3; ++k) ra.tri_words[i * 3 + std::size_t(k)] = le32(ram, base + i * 16 + std::size_t(k) * 4);
-      if (static const bool d = std::getenv("SF3N_TRIDIAG") != nullptr; d) {
+      if (static const bool d = envC("SF3N_TRIDIAG") != nullptr; d) {
         const auto& t = hmd->triangles()[i];
         const std::uint32_t w0 = std::uint32_t(t.uv[0].u | (t.uv[0].v << 8)) | (std::uint32_t(t.clut) << 16);
         const std::uint32_t w1 = std::uint32_t(t.uv[1].u | (t.uv[1].v << 8)) | (std::uint32_t(t.texture_page) << 16);
         if (ra.tri_words[i * 3] != w0 || ra.tri_words[i * 3 + 1] != w1 || (ra.tri_words[i * 3 + 2] & 0xffff) != std::uint32_t(t.uv[2].u | (t.uv[2].v << 8))) ++diff;
       }
     }
-    if (static const bool d = std::getenv("SF3N_TRIDIAG") != nullptr; d && field_count_ % 10 == 0)
+    if (static const bool d = envC("SF3N_TRIDIAG") != nullptr; d && field_count_ % 10 == 0)
       std::fprintf(log, "TRIS %s@%08x campo %llu dif %d/%zu w %08x %08x %08x file clut %04x tp %04x\n", mission_->models[*mi].name.c_str(), ra.a0, (unsigned long long)field_count_, diff, n, ra.tri_words[0], ra.tri_words[1], ra.tri_words[2], hmd->triangles()[0].clut, hmd->triangles()[0].texture_page);
   }
 
   void onActorBegin(const sf::psx::R3000State& s) {
+    if (static const bool vl = envC("SF3N_VISTALOG") != nullptr; vl && splitActive()) std::fprintf(log, "VISTA actor campo %llu vista %d a0 %08x ra %08x of %d tr %d %d %d\n", (unsigned long long)field_count_, frame_view_, s.gpr[4], s.gpr[31], std::int32_t(s.gte.control[24]) >> 16, std::int32_t(s.gte.control[5]), std::int32_t(s.gte.control[6]), std::int32_t(s.gte.control[7]));
     if (!mission_) return;
     beginPhase(0);
-    pending_actors_.push_back(RawActor{s.gpr[4], {}});
+    { RawActor ra{s.gpr[4], {}}; ra.seg = splitTag('A', s.gpr[4]); pending_actors_.push_back(std::move(ra)); }
     last_part_ctl_ = {};
     in_actor_ = true;
   }
@@ -2260,20 +2519,32 @@ class BootWindow {
     in_actor_ = false;
     Ctl c{};
     for (int i = 0; i < 8; ++i) c[std::size_t(i)] = s.gte.control[std::size_t(i)];
-    if (static const char* orr = std::getenv("SF3N_OBJRA"); orr && mission_) {
+    if (static const char* orr = envC("SF3N_OBJRA"); orr && mission_) {
       if (const auto mi = identifyModel(s.gpr[4]); mi && mission_->models[*mi].name.rfind(orr, 0) == 0) {
         static int nlog = 0;
         if (nlog++ < 40) std::fprintf(log, "OBJRA %s a0 %08x a1 %08x ra %08x s0 %08x s1 %08x s2 %08x s3 %08x s4 %08x s5 %08x s6 %08x s7 %08x fp %08x sp %08x\n", mission_->models[*mi].name.c_str(), s.gpr[4], s.gpr[5], s.gpr[31], s.gpr[16], s.gpr[17], s.gpr[18], s.gpr[19], s.gpr[20], s.gpr[21], s.gpr[22], s.gpr[23], s.gpr[30], s.gpr[29]);
       }
     }
-    if (static const bool bl = std::getenv("SF3N_BANCOLOG") != nullptr; bl && (s.gpr[4] & 0x1fffffffu) - 0x00600000u < 0x00100000u) {
+    if (static const bool bl = envC("SF3N_BANCOLOG") != nullptr; bl && (s.gpr[4] & 0x1fffffffu) - 0x00600000u < 0x00100000u) {
       static int nb = 0;
       if (field_count_ >= 2600 && nb++ < 300) { const auto mi = identifyModel(s.gpr[4]); std::fprintf(log, "BANCO obj campo %llu a0 %08x %s building %d objetos %zu\n", (unsigned long long)field_count_, s.gpr[4], mi ? mission_->models[*mi].name.c_str() : "?", int(building_), pending_objects_.size()); }
     }
-    pending_objects_.push_back(RawObject{s.gpr[4], c, lightFromGte(s.gte.control), s.gpr[5]});
+    pending_objects_.push_back(RawObject{s.gpr[4], c, lightFromGte(s.gte.control), s.gpr[5], splitTagObjeto(s.gpr[4])});
   }
   void setRam(std::span<const std::byte> ram) { ram_ = ram; }
   const std::vector<std::uint16_t>* soft_vram_ = nullptr;
+
+  std::function<void()> soft_flush_;
+  std::function<void(int, int, int, int, std::vector<std::uint16_t>&)> soft_peek_;
+  std::atomic<double> last_native_draw_t_{-1.0};
+  bool wantDeferPs1() const {
+    static const bool on = xrayCfg("imagen_ps1_partida", "SF3N_PS1_PARTIDA", 0) == 0 && !envC("SF3N_SHOTS") && !envC("SF3N_VRAMDUMP") && !envC("SF3N_DUMPVRAM") && !envC("SF3N_GPUBOX") && !envC("SF3N_GPUPIX");
+    static const bool forced = envC("SF3N_APLAZAR") != nullptr;
+#ifdef SF3_MULTIJUGADOR
+    if (on_net_play_.load()) return false;
+#endif
+    return (on || forced) && last_flip_world_ && nowSeconds() - last_native_draw_t_.load() < 0.15;
+  }
   std::atomic<std::uint32_t> cam_struct_{0};
   void setCamStruct(std::uint32_t c) { cam_struct_ = c; }
   std::uint32_t player_ptr_addr_ = 0;
@@ -2293,11 +2564,11 @@ class BootWindow {
     return false;
   }
   void initWeaponBank() {
-    if (!image || std::getenv("SF3N_SIN_BANCO_ARMAS")) return;
+    if (!image || envC("SF3N_SIN_BANCO_ARMAS")) return;
     const auto t0 = std::chrono::steady_clock::now();
     loadWeaponConfig(pakfs::dataPath("armas"), log);
     weapon_bank_ = buildWeaponBank(*image, log, pakfs::dataPath("armas"));
-    if (!std::getenv("SF3N_SIN_SONIDOS_ARMAS")) weapon_sounds_ = buildWeaponSounds(*image, log, std::getenv("SF3N_SIN_WAV_ARMAS") ? std::string() : pakfs::dataPath("armas"));
+    if (!envC("SF3N_SIN_SONIDOS_ARMAS")) weapon_sounds_ = buildWeaponSounds(*image, log, envC("SF3N_SIN_WAV_ARMAS") ? std::string() : pakfs::dataPath("armas"));
     writeWeaponCatalog();
     if (log) std::fprintf(log, "armas: banco %s en %.0f ms\n", weapon_bank_.ok ? "listo" : "NO valido", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
@@ -2335,9 +2606,17 @@ class BootWindow {
     std::vector<std::string> o; for (auto& [a, n] : v) o.push_back(n); return o;
   }
 
+  std::vector<std::string> weaponBankOrderSaved() const {
+    std::vector<std::string> o; std::uint32_t at = WeaponBank::kBase;
+    for (const auto& n : weaponBankOrder()) { const auto& m = weapon_bank_.models[weapon_bank_.by_name.at(n)];
+      if (m.addr > at) o.push_back("HUECO:" + std::to_string(m.addr - at));
+      o.push_back(n); at = (m.addr + std::uint32_t(m.bytes.size()) + 3u) & ~3u; }
+    return o;
+  }
+
   std::vector<std::string> weaponBankOrderV192() const {
     auto o = weaponBankOrder();
-    static const char* nuevas[] = {"CHNGUN.GMD", "TASERH.GMD", "STRYKER.GMD"};
+    static const char* nuevas[] = {"CHNGUN.GMD", "TASERH.GMD", "COMBATSG.GMD", "REVOLVER.GMD", "SUPERG1.GMD"};
     std::vector<std::string> tail;
     for (const char* n : nuevas) if (auto it = std::find(o.begin(), o.end(), n); it != o.end()) { tail.push_back(*it); o.erase(it); }
     if (auto xl = std::find(o.begin(), o.end(), "XLAMETRK.GMD"); xl != o.end()) {
@@ -2353,7 +2632,9 @@ class BootWindow {
     std::vector<std::string> all = order;
     for (const auto& n : weaponBankOrder()) if (std::find(all.begin(), all.end(), n) == all.end()) all.push_back(n);
     for (const auto& n : all) {
-      auto it = weapon_bank_.by_name.find(n); if (it == weapon_bank_.by_name.end()) continue;
+      auto it = weapon_bank_.by_name.find(n);
+      if (n.rfind("HUECO:", 0) == 0) { off += std::uint32_t(std::clamp(std::atoi(n.c_str() + 6), 0, 0x10000)); continue; }
+      if (it == weapon_bank_.by_name.end()) { if (n == "STRYKER.GMD" || n == "XTRYKER.GMD") off += 2060u; continue; }
       const auto sz = weapon_bank_.models[it->second].bytes.size();
       if (off + sz > 0x70000u) continue;
       d[n] = WeaponBank::kBase + off; off = (off + std::uint32_t(sz) + 3u) & ~3u;
@@ -2370,7 +2651,7 @@ class BootWindow {
     for (std::size_t i = 0; i < weapon_bank_.models.size(); ++i) if (weapon_bank_.models[i].addr) weapon_bank_.by_addr[weapon_bank_.models[i].addr] = i;
     bank_model_index_.clear();
     if (mission_) for (std::size_t i = 0; i < mission_->models.size(); ++i)
-      if (const int bk = mission_->models[i].bank; bk >= 0 && std::size_t(bk) < weapon_bank_.models.size()) bank_model_index_[weapon_bank_.models[std::size_t(bk)].addr] = i;
+      if (const int bk = mission_->models[i].bank; bk >= 0 && std::size_t(bk) < weapon_bank_.models.size() && weapon_bank_.models[std::size_t(bk)].addr) bank_model_index_[weapon_bank_.models[std::size_t(bk)].addr] = i;
     model_cache_.clear();
     return true;
   }
@@ -2381,7 +2662,7 @@ class BootWindow {
       const auto& bm = weapon_bank_.models[i];
       try {
         Model md; md.name = bm.gmd; md.geometry = sf::assets::GmdModel::parse(bm.bytes); md.bank = int(i);
-        bank_model_index_[bm.addr] = mission_->models.size();
+        if (bm.addr) bank_model_index_[bm.addr] = mission_->models.size();
         mission_->models.push_back(std::move(md));
       } catch (const std::exception&) {}
     }
@@ -2401,7 +2682,7 @@ class BootWindow {
     RawEffectPoint p;
     p.actor = actor;
 
-    { static const std::uint32_t gra = std::getenv("SF3N_LUZ_RA") ? std::uint32_t(std::stoul(std::getenv("SF3N_LUZ_RA"), nullptr, 16)) : 0x800c1b9cu; p.light = fx_ra_ == gra; p.ra = fx_ra_; p.h = ctl[26] & 0xffffu; }
+    { static const std::uint32_t gra = envC("SF3N_LUZ_RA") ? std::uint32_t(std::stoul(envC("SF3N_LUZ_RA"), nullptr, 16)) : 0x800c1b9cu; p.light = fx_ra_ == gra; p.ra = fx_ra_; p.h = ctl[26] & 0xffffu; }
     for (int i = 0; i < 8; ++i) p.ctl[std::size_t(i)] = ctl[std::size_t(i)];
     p.ofx = double(std::int32_t(ctl[24])) / 65536.0;
     p.ofy = double(std::int32_t(ctl[25])) / 65536.0;
@@ -2430,7 +2711,7 @@ class BootWindow {
     };
     static const double R = envInt("SF3N_LUZ_RADIO", 24);
 
-    const int ix = int(std::lround(cx)), iy = int(std::lround(cy));
+    const int ix = int(sf3_lround(cx)), iy = int(sf3_lround(cy));
     const std::uint32_t key = (std::uint32_t(ix) & 0x7ffu) | ((std::uint32_t(iy) & 0x7ffu) << 16);
     if (light_vote_field_ != field_count_) { light_vote_field_ = field_count_; light_voted_px_.clear(); }
     if (std::find(light_voted_px_.begin(), light_voted_px_.end(), key) == light_voted_px_.end()) {
@@ -2507,7 +2788,16 @@ class BootWindow {
     return out;
   }
   void onWorldList(const std::vector<std::vector<std::uint32_t>>& seg) {
-    if (static const char* wd2 = std::getenv("SF3N_WLDUMP2"); wd2) {
+    fx_p2_ = false;
+    if (splitActive()) {
+      int ax = -1; for (const auto& p : seg) if ((p[0] >> 24) == 0xe3) { ax = int(p[0] & 0x3ff); break; }
+      if (splitDual()) fx_p2_ = ax >= 160;
+      else if (ax >= 0 && (ax >= 160) != (split_want_ == 1)) return;
+    }
+
+    struct BankGuard { BootWindow* w; int prev; ~BankGuard() { w->selectEmuBank(prev); } } bankGuard{this, emu_bank_};
+    if (splitDual()) selectEmuBank(fx_p2_ ? 0 : 1);
+    if (static const char* wd2 = envC("SF3N_WLDUMP2"); wd2) {
       static long a = -1, b = -1; if (a < 0) std::sscanf(wd2, "%ld:%ld", &a, &b);
       const long gf = long(game_field_.load());
       if (gf >= a && gf <= b) { char nm[64]; std::snprintf(nm, sizeof nm, "wl2_%ld_%zu.txt", gf, seg.size()); if (FILE* f = std::fopen(nm, "w")) { for (const auto& pk : seg) { for (auto w : pk) std::fprintf(f, "%08x ", w); std::fprintf(f, "\n"); } std::fclose(f); } }
@@ -2521,7 +2811,7 @@ class BootWindow {
       if (auto it = m.find(xy & 0x07ff07ffu); it != m.end()) return &it->second.first;
       if (!fuzzy) return nullptr;
 
-      if (static const bool ex = std::getenv("SF3N_FX_EXACTO") != nullptr; ex) return nullptr;
+      if (static const bool ex = envC("SF3N_FX_EXACTO") != nullptr; ex) return nullptr;
       const int x = int(std::int16_t(std::uint16_t(xy << 5)) >> 5), y = int(std::int16_t(std::uint16_t((xy >> 16) << 5)) >> 5);
       for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
@@ -2531,7 +2821,7 @@ class BootWindow {
         }
       return nullptr;
     };
-    static const bool fxlog = std::getenv("SF3N_FXLOG") != nullptr;
+    static const bool fxlog = envC("SF3N_FXLOG") != nullptr;
     std::map<int, int> partial, allcmd;
 
     auto triTex = std::make_shared<TriTexMap>();
@@ -2580,7 +2870,7 @@ class BootWindow {
       add(0, 1, 2);
       if (gt4) { add(1, 2, 3); add(0, 1, 3); add(0, 2, 3); }
     }
-    static int diagSkip = std::getenv("SF3N_WOUNDDIAG") ? std::atoi(std::getenv("SF3N_WOUNDDIAG")) : 0;
+    static int diagSkip = envC("SF3N_WOUNDDIAG") ? std::atoi(envC("SF3N_WOUNDDIAG")) : 0;
     if (wound_diag_ && !eff_maps_.empty() && diag_logs_ < 1500 && diagSkip-- <= 0) {
 
       std::uint16_t tp = 0;
@@ -2625,7 +2915,7 @@ class BootWindow {
       std::fprintf(log, "diag: normales %d extra %d\n", normal, extra);
       diag_tris_.clear();
     }
-    if (static const bool cl = std::getenv("SF3N_COLLOG") != nullptr; cl) {
+    if (static const bool cl = envC("SF3N_COLLOG") != nullptr; cl) {
       double sum = 0; int n = 0; int semi = 0; std::map<int,int> h;
       for (const auto& pk : seg) {
         if (pk.empty()) continue;
@@ -2636,7 +2926,7 @@ class BootWindow {
       for (auto [c, k] : h) if (!(c >= 0x20 && c < 0x40)) std::fprintf(log, " %02x:%d", c, k);
       std::fprintf(log, "\n");
     }
-    if (static const long long wd = std::getenv("SF3N_WLDUMP") ? std::atoll(std::getenv("SF3N_WLDUMP")) : -1; wd >= 0 && (long long)field_count_ >= wd && (long long)field_count_ < wd + 40) {
+    if (static const long long wd = envC("SF3N_WLDUMP") ? std::atoll(envC("SF3N_WLDUMP")) : -1; wd >= 0 && (long long)field_count_ >= wd && (long long)field_count_ < wd + 40) {
       char nm[64]; std::snprintf(nm, sizeof nm, "wl_%llu.txt", (unsigned long long)field_count_);
       if (FILE* f = std::fopen(nm, "w")) {
         for (const auto& pk : seg) { for (auto w : pk) std::fprintf(f, "%08x ", w); std::fprintf(f, "\n"); }
@@ -2645,10 +2935,14 @@ class BootWindow {
     }
     std::vector<std::vector<std::uint32_t>> overlay;
     std::uint32_t overlayTpage = 0xffffffffu;
-    int areaX = 0, areaY = 0, offX = 0, offY = 0;
+    int offX = 0, offY = 0;
 
     auto shownOnPs1 = [&](const std::array<std::uint32_t, 4>& xyv, const std::array<std::uint32_t, 4>& colv, int nv) {
-      if (!soft_vram_ || soft_vram_->size() < 1024 * 512 || std::getenv("SF3N_MARCAS_SIEMPRE")) return true;
+      if (!soft_vram_ || soft_vram_->size() < 1024 * 512 || envC("SF3N_MARCAS_SIEMPRE")) return true;
+
+      static const bool usePeek = envInt("SF3N_PORT_PEEK", 1) != 0 && soft_peek_ != nullptr;
+      static const bool checkPeek = envC("SF3N_PORT_PEEK_COMPROBAR") != nullptr;
+      if (!usePeek && soft_flush_) soft_flush_();
       double cx = 0, cy = 0; int r = 0, g = 0, b = 0;
       for (int k = 0; k < nv; ++k) {
         cx += double(std::int16_t(std::uint16_t(xyv[std::size_t(k)] << 5)) >> 5) / nv;
@@ -2657,10 +2951,25 @@ class BootWindow {
       }
       r /= nv; g /= nv; b /= nv;
       int hits = 0, tests = 0;
+      const int pcx = offX + int(sf3_lround(cx)), pcy = offY + int(sf3_lround(cy));
+      std::vector<std::uint16_t> peek;
+      int px0 = std::clamp(pcx - 1, 0, 1023), py0 = std::clamp(pcy - 1, 0, 511), pw = std::clamp(pcx + 1, 0, 1023) - px0 + 1;
+      if (usePeek) {
+        soft_peek_(pcx - 1, pcy - 1, pcx + 1, pcy + 1, peek);
+        if (checkPeek && soft_flush_) {
+          soft_flush_();
+          static int malos = 0, total = 0;
+          for (std::size_t q = 0; q < peek.size(); ++q) {
+            const int qx = px0 + int(q) % pw, qy = py0 + int(q) / pw; ++total;
+            if ((*soft_vram_)[std::size_t(qy) * 1024 + std::size_t(qx)] != peek[q]) ++malos;
+          }
+          if (static int nl = 0; nl++ % 200 == 0) std::fprintf(log, "port comprobar lectura parcial: %d pixeles distintos de %d\n", malos, total);
+        }
+      }
       for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
-        const int px = offX + int(std::lround(cx)) + dx, py = offY + int(std::lround(cy)) + dy;
+        const int px = pcx + dx, py = pcy + dy;
         if (px < 0 || px >= 1024 || py < 0 || py >= 512) continue;
-        const auto v = (*soft_vram_)[std::size_t(py) * 1024 + std::size_t(px)];
+        const auto v = usePeek ? peek[std::size_t(py - py0) * std::size_t(pw) + std::size_t(px - px0)] : (*soft_vram_)[std::size_t(py) * 1024 + std::size_t(px)];
         ++tests;
         const int pr = (v & 31) << 3, pg = ((v >> 5) & 31) << 3, pb = ((v >> 10) & 31) << 3;
         if (std::abs(pr - std::min(r, 255)) <= 40 && std::abs(pg - std::min(g, 255)) <= 40 && std::abs(pb - std::min(b, 255)) <= 40) ++hits;
@@ -2677,7 +2986,6 @@ class BootWindow {
       const std::uint32_t cmd = pk[0] >> 24;
       if (fxlog) allcmd[int(cmd)]++;
       if (cmd == 0xe1) { drawTpage = std::uint16_t(pk[0] & 0x1ff); continue; }
-      if (cmd == 0xe3) { areaX = int(pk[0] & 0x3ff); areaY = int((pk[0] >> 10) & 0x1ff); }
       if (cmd == 0xe5) { offX = int(std::int32_t(pk[0] << 21) >> 21); offY = int(std::int32_t((pk[0] >> 11) << 21) >> 21); }
       if (cmd == 0xe3 || cmd == 0xe5) { overlay.push_back(pk); continue; }
       if (cmd >= 0x20 && cmd < 0x40) {
@@ -2705,7 +3013,7 @@ class BootWindow {
           if (x1 - x0 >= 320 && y1 - y0 >= 220 && n == 4) {
             if (overlayTpage != drawTpage) { overlay.push_back({0xe1000000u | drawTpage}); overlayTpage = drawTpage; }
             overlay.push_back(pk);
-            if (static const bool fl = std::getenv("SF3N_FLASHLOG") != nullptr; fl) std::fprintf(log, "destello cmd %02x col %06x %gx%g tp %03x campo %llu\n", cmd, col[0], x1 - x0, y1 - y0, drawTpage, (unsigned long long)field_count_);
+            if (static const bool fl = envC("SF3N_FLASHLOG") != nullptr; fl) std::fprintf(log, "destello cmd %02x col %06x %gx%g tp %03x campo %llu\n", cmd, col[0], x1 - x0, y1 - y0, drawTpage, (unsigned long long)field_count_);
             continue;
           }
         }
@@ -2717,7 +3025,7 @@ class BootWindow {
 
         if (!tex && night_vision_.load() && (cmd & 0xfc) == 0x20) {
           const std::uint32_t c0 = col[0] & 0xffffffu;
-          static const bool keepNv = std::getenv("SF3N_NOCTURNA_JUEGO") != nullptr;
+          static const bool keepNv = envC("SF3N_NOCTURNA_JUEGO") != nullptr;
           if (!keepNv && (c0 == 0x621a05u || c0 == 0x956807u || c0 == 0xaba500u || c0 == 0x00ff48u)) continue;
         }
         bool polyMatched = false;
@@ -2735,7 +3043,7 @@ class BootWindow {
         const bool fuzzy = (cmd & 2) && ((((tex ? (uvw[1] >> 16) : drawTpage) >> 5) & 3) == 2);
 
         bool actorPoly = false;
-        if (static const bool keep = std::getenv("SF3N_FX_ACTOR") != nullptr; !keep) {
+        if (static const bool keep = envC("SF3N_FX_ACTOR") != nullptr; !keep) {
           actorPoly = true;
           for (int k = 0; k < n && actorPoly; ++k) {
             bool a = false;
@@ -2781,7 +3089,7 @@ class BootWindow {
           }
           e.clut = tex ? std::uint16_t(uvw[0] >> 16) : 0;
           e.tpage = tex ? std::uint16_t((uvw[1] >> 16) & 0x1ffu) : drawTpage;
-          if (static const char* fs = std::getenv("SF3N_FXSTAT"); fs && (cmd & 2) && ((e.tpage >> 5) & 3) == 2) {
+          if (static const char* fs = envC("SF3N_FXSTAT"); fs && (cmd & 2) && ((e.tpage >> 5) & 3) == 2) {
             static long a = -1, b = -1; if (a < 0) std::sscanf(fs, "%ld:%ld", &a, &b);
             if (long(field_count_) >= a && long(field_count_) <= b) {
               std::fprintf(log, "FXPK campo %llu cmd %02x n %d col %06x uv", (unsigned long long)field_count_, cmd, n, col[0]);
@@ -2794,10 +3102,10 @@ class BootWindow {
             }
           }
 
-          if (static const bool keepRoomFx = std::getenv("SF3N_FX_SALA") != nullptr; !keepRoomFx && tex && isRoomTexture(e.tpage, e.clut)) {
+          if (static const bool keepRoomFx = envC("SF3N_FX_SALA") != nullptr; !keepRoomFx && tex && isRoomTexture(e.tpage, e.clut)) {
             bool allRoom = true;
             for (int k = 0; k < n && allRoom; ++k) allRoom = isRoomVertex(e.w[std::size_t(k)]);
-            if (static const bool rl = std::getenv("SF3N_ROOMFXLOG") != nullptr; rl) {
+            if (static const bool rl = envC("SF3N_ROOMFXLOG") != nullptr; rl) {
               std::fprintf(log, "ROOMFX campo %llu cmd %02x tp %04x clut %04x sala %d:", (unsigned long long)field_count_, cmd, e.tpage, e.clut, int(allRoom));
               for (int k = 0; k < n; ++k) std::fprintf(log, " (%.1f,%.1f,%.1f) d%.1f", e.w[std::size_t(k)][0], e.w[std::size_t(k)][1], e.w[std::size_t(k)][2], nearestRoomVertex(e.w[std::size_t(k)]));
               std::fprintf(log, "\n");
@@ -2812,7 +3120,7 @@ class BootWindow {
           break;
         }
 
-        if (static const bool sinPart = std::getenv("SF3N_SIN_PARTICULAS") != nullptr; !polyMatched && !tex && !sinPart) {
+        if (static const bool sinPart = envC("SF3N_SIN_PARTICULAS") != nullptr; !polyMatched && !tex && !sinPart) {
           double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
           std::array<double, 4> px{}, py{};
           for (int k = 0; k < n; ++k) { px[std::size_t(k)] = double(std::int16_t(std::uint16_t(xy[std::size_t(k)] << 5)) >> 5); py[std::size_t(k)] = double(std::int16_t(std::uint16_t((xy[std::size_t(k)] >> 16) << 5)) >> 5); x0 = std::min(x0, px[std::size_t(k)]); x1 = std::max(x1, px[std::size_t(k)]); y0 = std::min(y0, py[std::size_t(k)]); y1 = std::max(y1, py[std::size_t(k)]); }
@@ -2830,12 +3138,12 @@ class BootWindow {
               double cx = 0, cy = 0; for (int k = 0; k < n; ++k) { cx += px[std::size_t(k)]; cy += py[std::size_t(k)]; } cx /= n; cy /= n;
               double bd = 6.0 * 6.0;
               for (int dy = -6; dy <= 6; ++dy) for (int dx = -6; dx <= 6; ++dx) {
-                const int qx = int(std::lround(cx)) + dx, qy = int(std::lround(cy)) + dy;
+                const int qx = int(sf3_lround(cx)) + dx, qy = int(sf3_lround(cy)) + dy;
                 const double d = double(dx * dx + dy * dy); if (d > bd) continue;
                 if (auto it = mp.pts.find((std::uint32_t(qx) & 0x7ffu) | ((std::uint32_t(qy) & 0x7ffu) << 16)); it != mp.pts.end()) { bd = d; ap = &it->second; ax = qx; ay = qy; }
               }
             }
-            if (static const bool pl = std::getenv("SF3N_PARTLOG") != nullptr; pl && !ap) std::fprintf(log, "PARTICULA SIN ANCLA campo %llu cmd %02x col %06x\n", (unsigned long long)field_count_, cmd, col[0]);
+            if (static const bool pl = envC("SF3N_PARTLOG") != nullptr; pl && !ap) std::fprintf(log, "PARTICULA SIN ANCLA campo %llu cmd %02x col %06x\n", (unsigned long long)field_count_, cmd, col[0]);
             if (ap && mp.cam.valid) {
               const auto& cam = mp.cam; double z = 0;
               for (int i = 0; i < 3; ++i) z += cam.rot[std::size_t(6 + i)] * (ap->first[std::size_t(i)] - cam.eye[std::size_t(i)]);
@@ -2847,13 +3155,13 @@ class BootWindow {
                 e.size_w = z / cam.fx; e.size_h = z / cam.fy;
                 e.tpage = drawTpage;
                 out.push_back(e);
-                if (static const bool pl = std::getenv("SF3N_PARTLOG") != nullptr; pl) std::fprintf(log, "PARTICULA campo %llu cmd %02x col %06x n %d z %.0f ancla %d\n", (unsigned long long)field_count_, cmd, col[0], n, z, ak);
+                if (static const bool pl = envC("SF3N_PARTLOG") != nullptr; pl) std::fprintf(log, "PARTICULA campo %llu cmd %02x col %06x n %d z %.0f ancla %d\n", (unsigned long long)field_count_, cmd, col[0], n, z, ak);
                 continue;
               }
             }
           }
         }
-        if (static const bool fp = std::getenv("SF3N_LUZPC") != nullptr && std::getenv("SF3N_FXPC") != nullptr; fp && !polyMatched) {
+        if (static const bool fp = envC("SF3N_LUZPC") != nullptr && envC("SF3N_FXPC") != nullptr; fp && !polyMatched) {
 
           static std::map<std::uint32_t, std::unordered_set<std::uint32_t>> byXY; static std::uint64_t built = ~0ull;
           if (built != field_count_) { built = field_count_; byXY.clear(); for (const auto& [pc, sxy] : dbg_proj_frame_) byXY[sxy].insert(pc); }
@@ -2898,7 +3206,7 @@ class BootWindow {
           }
         }
 
-        else if (!polyMatched && tex && (cmd & 2) && (!(cmd & 0x10) || std::getenv("SF3N_BRILLOS_DEGRADADO")) && ((((uvw[1] >> 16) & 0x1ff) >> 5) & 3) == 1 && !std::getenv("SF3N_SIN_DESTELLOS")) {
+        else if (!polyMatched && tex && (cmd & 2) && (!(cmd & 0x10) || envC("SF3N_BRILLOS_DEGRADADO")) && ((((uvw[1] >> 16) & 0x1ff) >> 5) & 3) == 1 && !envC("SF3N_SIN_DESTELLOS")) {
 
           std::array<double, 4> px{}, py{};
           for (int k = 0; k < n; ++k) { px[std::size_t(k)] = double(std::int16_t(std::uint16_t(xy[std::size_t(k)] << 5)) >> 5); py[std::size_t(k)] = double(std::int16_t(std::uint16_t((xy[std::size_t(k)] >> 16) << 5)) >> 5); }
@@ -2947,7 +3255,7 @@ class BootWindow {
 
         if (overlayTpage != drawTpage) { overlay.push_back({0xe1000000u | drawTpage}); overlayTpage = drawTpage; }
         overlay.push_back(pk);
-        if (static const bool fl = std::getenv("SF3N_FLASHLOG") != nullptr; fl) std::fprintf(log, "destello rect col %06x campo %llu\n", pk[0] & 0xffffff, (unsigned long long)field_count_);
+        if (static const bool fl = envC("SF3N_FLASHLOG") != nullptr; fl) std::fprintf(log, "destello rect col %06x campo %llu\n", pk[0] & 0xffffff, (unsigned long long)field_count_);
         continue;
       }
       if (cmd >= 0x60 && cmd < 0x80) {
@@ -2962,6 +3270,8 @@ class BootWindow {
           case 2: w = h = 8; break;
           default: w = h = 16; break;
         }
+
+        if (!tex && !(cmd & 2) && (w > 24 || h > 24) && !envC("SF3N_RECT_LISO_VIEJO")) continue;
         const double cx = double(std::int16_t(std::uint16_t(xy << 5)) >> 5) + w / 2, cy = double(std::int16_t(std::uint16_t((xy >> 16) << 5)) >> 5) + h / 2;
         const auto& mp = eff_maps_.back();
         double best = 2.6 * 2.6;
@@ -2987,10 +3297,10 @@ class BootWindow {
         continue;
       }
     }
-    static const std::string fxdT = std::getenv("SF3N_FXDUMP_T") ? std::getenv("SF3N_FXDUMP_T") : "";
+    static const std::string fxdT = envC("SF3N_FXDUMP_T") ? envC("SF3N_FXDUMP_T") : "";
     bool fxdNow = false;
     if (!fxdT.empty()) { std::size_t p0 = 0; while (p0 < fxdT.size()) { auto q = fxdT.find(',', p0); if (q == std::string::npos) q = fxdT.size(); if (game_field_.load() == std::uint64_t(std::atof(fxdT.substr(p0, q - p0).c_str()) * 50 + 0.5)) fxdNow = true; p0 = q + 1; } }
-    if (static int dumpN = std::getenv("SF3N_FXDUMP") ? std::atoi(std::getenv("SF3N_FXDUMP")) : -1; fxdNow || (dumpN >= 0 && dumpN-- == 0)) {
+    if (static int dumpN = envC("SF3N_FXDUMP") ? std::atoi(envC("SF3N_FXDUMP")) : -1; fxdNow || (dumpN >= 0 && dumpN-- == 0)) {
       std::fprintf(log, "FXDUMP puntos:");
       for (const auto& [k, v] : eff_maps_.back().pts) std::fprintf(log, " (%d,%d z%.0f)", int(std::int16_t(k & 0xffff)), int(std::int16_t(k >> 16)), v.second);
       std::fprintf(log, "\nFXDUMP 2e/20/36/34-semi:");
@@ -3008,7 +3318,7 @@ class BootWindow {
       }
       std::fprintf(log, "\n");
     }
-    if (std::getenv("SF3N_FXLOG") && !out.empty()) {
+    if (envC("SF3N_FXLOG") && !out.empty()) {
       std::map<int, int> hist;
       for (const auto& e : out) hist[e.cmd]++;
       std::fprintf(log, "efectos: %zu (puntos %zu, exactos %llu, desproyectados %llu):", out.size(), eff_maps_.back().pts.size(), (unsigned long long)eff_exact_, (unsigned long long)eff_unprojected_);
@@ -3022,9 +3332,10 @@ class BootWindow {
       std::fprintf(log, "\n");
     }
     std::lock_guard lk(mtx_);
-    pub_tritex_.push_back(triTex);
-    if (pub_tritex_.size() > 8) pub_tritex_.erase(pub_tritex_.begin());
-    if (static const char* fs = std::getenv("SF3N_FXSTAT"); fs) {
+    auto& pubTri = fx_p2_ ? pub_tritex2_ : pub_tritex_;
+    pubTri.push_back(triTex);
+    if (pubTri.size() > 8) pubTri.erase(pubTri.begin());
+    if (static const char* fs = envC("SF3N_FXSTAT"); fs) {
       static long a = -1, b = -1; if (a < 0) std::sscanf(fs, "%ld:%ld", &a, &b);
       if (long(field_count_) >= a && long(field_count_) <= b)
         for (const auto& e : out) {
@@ -3033,8 +3344,10 @@ class BootWindow {
           std::fprintf(log, "FXSTAT campo %llu k%d cmd %02x col %06x %06x tp %04x abr %d clut %04x uv %04x w0 %.0f %.0f %.0f ext %.0f sz %.0fx%.0f\n", (unsigned long long)field_count_, e.kind, e.cmd, e.col[0], e.col[1], e.tpage, (e.tpage >> 5) & 3, e.clut, e.uv[0], e.w[0][0], e.w[0][1], e.w[0][2], ext, e.size_w, e.size_h);
         }
     }
-    pub_effects_.swap(out);
-    if (static const bool ol = std::getenv("SF3N_MIRALOG") != nullptr; ol && !overlay.empty() && field_count_ % 10 == 0) {
+    if (static const bool fl = envC("SF3N_PORT_FXVISTAS") != nullptr; fl && splitDual() && field_count_ % 50 < 2)
+      std::fprintf(log, "port efectos campo %llu %s: %zu efectos, %zu brillos, %zu triangulos con textura\n", (unsigned long long)field_count_, fx_p2_ ? "jugador 2" : "jugador 1", out.size(), glows_now_.size(), triTex->size());
+    (fx_p2_ ? pub_effects2_ : pub_effects_).swap(out);
+    if (static const bool ol = envC("SF3N_MIRALOG") != nullptr; ol && !overlay.empty() && field_count_ % 10 == 0) {
       std::fprintf(log, "MIRA campo %llu:", (unsigned long long)field_count_);
       for (const auto& o : overlay) { std::fprintf(log, " ["); for (auto w : o) std::fprintf(log, "%08x ", w); std::fprintf(log, "]"); }
       std::fprintf(log, "\n");
@@ -3082,14 +3395,14 @@ class BootWindow {
         }
         if (covered) { ++hidden; continue; }
         ++shown;
-        if (static const bool gl2 = std::getenv("SF3N_GLARELOG") != nullptr; gl2) {
+        if (static const bool gl2 = envC("SF3N_GLARELOG") != nullptr; gl2) {
           double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
           for (auto c : g.corners) { const double x = double(std::int16_t(std::uint16_t(c << 5)) >> 5), y = double(std::int16_t(std::uint16_t((c >> 16) << 5)) >> 5); x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
           const auto& q = seg[g.idx];
           std::fprintf(log, "  brillo %.0fx%.0f en %.0f,%.0f cmd %02x color %06x uv0 %08x uv1 %08x\n", x1 - x0, y1 - y0, x0, y0, q[0] >> 24, q[0] & 0xffffff, q.size() > 2 ? q[2] : 0, q.size() > 5 ? q[5] : 0); if (static int once = 0; !once++) std::fprintf(log, "  (alias del mundo %d)\n", int(world_alias_));
         }
 
-        if (static const bool en2d = std::getenv("SF3N_BRILLOS_2D") != nullptr; !en2d) {
+        if (static const bool en2d = envC("SF3N_BRILLOS_2D") != nullptr; !en2d) {
           const auto& q = seg[g.idx];
           const std::uint32_t c = q[0] >> 24;
           const bool gr = c & 0x10;
@@ -3107,19 +3420,19 @@ class BootWindow {
             double ghost = 1.0, ghostY = 1.0;
             const LightHistPt* dbgL = nullptr; bool dbgNeg = false; int dbgAge = -1;
             {
-              const int ix = int(std::lround(g.cx)), iy = int(std::lround(g.cy));
+              const int ix = int(sf3_lround(g.cx)), iy = int(sf3_lround(g.cy));
               auto near1 = [&](std::uint32_t k) { const int kx = int(std::int16_t(std::uint16_t(k << 5)) >> 5), ky = int(std::int16_t(std::uint16_t((k >> 16) << 5)) >> 5); return std::abs(kx - ix) <= 1 && std::abs(ky - iy) <= 1; };
               for (std::size_t mi = light_hist_.size(); mi-- > 0 && !exact;)
                 for (const auto& L : light_hist_[mi]) {
                   if (near1(L.key)) { exact = &L.w; ghost = L.s; ghostY = L.scy; dbgL = &L; dbgNeg = false; dbgAge = int(light_hist_.size() - 1 - mi); break; }
                   if (near1(L.keyNeg)) { exact = &L.w; ghost = -L.s; ghostY = -L.scy; dbgL = &L; dbgNeg = true; dbgAge = int(light_hist_.size() - 1 - mi); break; }
                 }
-              if (static const bool lm = std::getenv("SF3N_LUZMED") != nullptr; lm) {
+              if (static const bool lm = envC("SF3N_LUZMED") != nullptr; lm) {
                 const auto& q = seg[g.idx];
                 if (dbgL) std::fprintf(log, "MED campo %llu brillo %d,%d col %06x uv %08x luz %s edad %d escala %.3f H %u/%u real %.1f,%.1f proy %.1f,%.1f mundo %.0f %.0f %.0f\n", (unsigned long long)field_count_, ix, iy, q[0] & 0xffffff, q.size() > 2 ? q[2] : 0, dbgNeg ? "NEG" : "POS", dbgAge, dbgL->s, dbgL->h, dbgL->wh, dbgL->sx, dbgL->sy, dbgL->px, dbgL->py, dbgL->w[0], dbgL->w[1], dbgL->w[2]);
                 else std::fprintf(log, "MED campo %llu brillo %d,%d col %06x uv %08x SIN LUZ\n", (unsigned long long)field_count_, ix, iy, q[0] & 0xffffff, q.size() > 2 ? q[2] : 0);
               }
-              if (static const bool ld = std::getenv("SF3N_LUZDIF") != nullptr; ld && !exact) {
+              if (static const bool ld = envC("SF3N_LUZDIF") != nullptr; ld && !exact) {
                 double bd = 1e9; int bx = 0, by = 0;
                 if (!light_hist_.empty()) for (const auto& L : light_hist_.back()) { const auto k = L.key; const int kx = int(std::int16_t(std::uint16_t(k << 5)) >> 5), ky = int(std::int16_t(std::uint16_t((k >> 16) << 5)) >> 5); const double d = double((kx - ix) * (kx - ix) + (ky - iy) * (ky - iy)); if (d < bd) { bd = d; bx = ix - kx; by = iy - ky; } }
                 const auto& q = seg[g.idx];
@@ -3127,7 +3440,7 @@ class BootWindow {
                   std::fprintf(log, "LUZRA"); for (auto& [ra, n] : ras) std::fprintf(log, " %08x=%d", ra, n); std::fprintf(log, "\n"); }
                 std::fprintf(log, "LUZDIF campo %llu centro %d,%d luces %zu dif %d,%d col %06x uv %08x %08x\n", (unsigned long long)field_count_, ix, iy, light_hist_.size(), bx, by, q[0] & 0xffffff, q.size() > 2 ? q[2] : 0, q.size() > 4 ? q[4] : 0);
               }
-              if (static const bool ll = std::getenv("SF3N_LUZLOG") != nullptr; ll) { static long a = 0, b = 0; (exact ? a : b)++; if ((a + b) % 1000 == 0) std::fprintf(log, "luz exacta %ld, sin ella %ld\n", a, b); }
+              if (static const bool ll = envC("SF3N_LUZLOG") != nullptr; ll) { static long a = 0, b = 0; (exact ? a : b)++; if ((a + b) % 1000 == 0) std::fprintf(log, "luz exacta %ld, sin ella %ld\n", a, b); }
             }
             if (exact && mp.cam.valid) {
               const auto& cam = mp.cam; double z = 0;
@@ -3159,13 +3472,13 @@ class BootWindow {
               regPick = {w, pz}; bp = &regPick;
             }
           }
-          if (static const bool ld = std::getenv("SF3N_LUZDUMP") != nullptr; ld && field_count_ % 100 == 0) {
+          if (static const bool ld = envC("SF3N_LUZDUMP") != nullptr; ld && field_count_ % 100 == 0) {
             double bd = 1e9; std::array<double,3> bw{};
             for (const auto& [k, w] : mp.all) { const double dx = double(std::int16_t(k & 0xffff)) - g.cx, dy = double(std::int16_t(k >> 16)) - g.cy; if (dx*dx+dy*dy < bd) { bd = dx*dx+dy*dy; bw = w; } }
             std::fprintf(log, "LUZ campo %llu centro %.0f,%.0f %s punto mas cerca %.1f px (%.0f %.0f %.0f) puntos %zu\n", (unsigned long long)field_count_, g.cx, g.cy, bp ? "ANCLADA" : "2D", std::sqrt(bd), bw[0], bw[1], bw[2], mp.all.size());
           }
-          if (static const bool lp = std::getenv("SF3N_LUZPC") != nullptr; lp) {
-            const std::uint32_t key = (std::uint32_t(std::lround(g.cx)) & 0x7ffu) | ((std::uint32_t(std::lround(g.cy)) & 0x7ffu) << 16);
+          if (static const bool lp = envC("SF3N_LUZPC") != nullptr; lp) {
+            const std::uint32_t key = (std::uint32_t(sf3_lround(g.cx)) & 0x7ffu) | ((std::uint32_t(sf3_lround(g.cy)) & 0x7ffu) << 16);
             std::set<std::uint32_t> pcs; for (const auto& [pc, sxy] : dbg_proj_frame_) if (sxy == key) pcs.insert(pc);
             if (pcs.empty()) { double bd = 1e9; std::uint32_t bpc = 0; for (const auto& [pc, sxy] : dbg_proj_frame_) { const double dx = double(std::int16_t(sxy & 0xffff)) - g.cx, dy = double(std::int16_t(sxy >> 16)) - g.cy; if (dx*dx+dy*dy < bd) { bd = dx*dx+dy*dy; bpc = pc; } }
               static std::map<int, long> hist; ++hist[std::min(20, int(std::sqrt(bd)))]; static std::map<std::uint32_t, long> np; if (bd < 64) ++np[bpc];
@@ -3173,7 +3486,7 @@ class BootWindow {
             ++dbg_luz_n_; if (pcs.empty()) ++dbg_luz_none_; for (auto pc : pcs) ++dbg_luz_pc_[pc];
             if (dbg_luz_n_ % 3000 == 0) { std::fprintf(log, "LUZPC %ld brillos, %ld sin proyeccion, proyecciones/cuadro %zu:", dbg_luz_n_, dbg_luz_none_, dbg_proj_frame_.size()); for (auto& [pc, n] : dbg_luz_pc_) if (n * 50 > dbg_luz_n_) std::fprintf(log, " %08x=%ld", pc, n); std::fprintf(log, "\n"); }
           }
-          if (static const bool ll = std::getenv("SF3N_LUZLOG") != nullptr; ll) { static long ok = 0, no = 0; (bp ? ok : no)++; if ((ok + no) % 2000 == 0) std::fprintf(log, "luces: %ld ancladas, %ld en 2D, registro %zu\n", ok, no, light_reg_.size()); }
+          if (static const bool ll = envC("SF3N_LUZLOG") != nullptr; ll) { static long ok = 0, no = 0; (bp ? ok : no)++; if ((ok + no) % 2000 == 0) std::fprintf(log, "luces: %ld ancladas, %ld en 2D, registro %zu\n", ok, no, light_reg_.size()); }
           if (bp && bp->second > 0 && mp.fx > 0 && mp.fy > 0) {
             EffectPrim e;
             e.kind = 4; e.cmd = std::uint8_t(c); e.n = 4;
@@ -3200,24 +3513,27 @@ class BootWindow {
         }
         overlay.push_back(seg[g.idx]);
       }
-      if (static const bool gl = std::getenv("SF3N_GLARELOG") != nullptr; gl) std::fprintf(log, "brillos campo %llu: %d se ven, %d tapados\n", (unsigned long long)field_count_, shown, hidden);
+      if (static const bool gl = envC("SF3N_GLARELOG") != nullptr; gl) std::fprintf(log, "brillos campo %llu: %d se ven, %d tapados\n", (unsigned long long)field_count_, shown, hidden);
     }
-    pub_overlay_.swap(overlay);
-    pub_glow_hist_.push_back({eff_maps_.back().cam, std::move(glows_now_)});
+    auto& pubGlow = fx_p2_ ? pub_glow_hist2_ : pub_glow_hist_;
+    pubGlow.push_back({eff_maps_.back().cam, std::move(glows_now_)});
     glows_now_.clear();
-    if (pub_glow_hist_.size() > 16) pub_glow_hist_.erase(pub_glow_hist_.begin());
+    if (pubGlow.size() > 16) pubGlow.erase(pubGlow.begin());
+    if (fx_p2_) return;
+    pub_overlay_.swap(overlay);
     pub_effects_time_ = nowSeconds();
     pub_snow_count_ = snow_idx;
   }
 
   const std::vector<std::vector<std::uint32_t>>* hud_source = nullptr;
+  std::function<void(std::vector<std::vector<std::uint32_t>>&)> hud_traduce_;
   const std::vector<std::vector<std::uint32_t>>* frame_source = nullptr;
   const std::uint64_t* frame_seq = nullptr;
   const bool* hud_valid = nullptr;
 
   void queueAudio(const std::int16_t* lr, std::size_t frames) {
-    if (static const char* wv = std::getenv("SF3N_WAV"); wv) {
-      static FILE* wf = nullptr; static const double desde = std::getenv("SF3N_WAV_DESDE") ? std::atof(std::getenv("SF3N_WAV_DESDE")) : 0.0;
+    if (static const char* wv = envC("SF3N_WAV"); wv) {
+      static FILE* wf = nullptr; static const double desde = envC("SF3N_WAV_DESDE") ? std::atof(envC("SF3N_WAV_DESDE")) : 0.0;
       if (double(game_field_.load()) / 50.0 >= desde) {
         if (!wf) { wf = std::fopen(wv, "wb"); if (log) std::fprintf(log, "WAV desde campo %llu\n", (unsigned long long)game_field_.load()); }
         if (wf) { std::fwrite(lr, 4, frames, wf); std::fflush(wf); }
@@ -3230,13 +3546,24 @@ class BootWindow {
     if (fast || SDL_GetQueuedAudioSize(audio_) / 4 > 44100 / 4) return;
     {
       std::lock_guard lk(sfx_mtx_);
-      if (!sfx_mix_.empty()) {
+#ifdef SF3_MULTIJUGADOR
+      const bool girSuena = gir_son_.activo() || gir_mus_.activo();
+#else
+      constexpr bool girSuena = false;
+#endif
+      const bool lanzaSuena = lanza_son_.activo();
+      if (!sfx_mix_.empty() || girSuena || lanzaSuena) {
         mixed.assign(lr, lr + frames * 2);
+        if (lanzaSuena) lanza_son_.mezcla(mixed.data(), frames, vol_spu_ / 10.0);
+#ifdef SF3_MULTIJUGADOR
+        if (girSuena) { gir_mus_.mezcla(mixed.data(), frames, vol_spu_ / 10.0); gir_son_.mezcla(mixed.data(), frames, vol_spu_ / 10.0); }
+#endif
         const std::size_t n = std::min(sfx_mix_.size(), mixed.size());
         for (std::size_t i = 0; i < n; ++i) mixed[i] = std::int16_t(std::clamp(int(mixed[i]) + int(sfx_mix_[i]), -32768, 32767));
         sfx_mix_.erase(sfx_mix_.begin(), sfx_mix_.begin() + std::ptrdiff_t(n));
         lr = mixed.data();
       }
+      if (static const char* wv = envC("SF3N_WAV_MEZCLA"); wv) { static FILE* wf = std::fopen(wv, "wb"); if (wf) { std::fwrite(lr, 4, frames, wf); std::fflush(wf); } }
     }
     const auto queued = SDL_GetQueuedAudioSize(audio_) / 4;
     if (fast || queued > 44100 / 4) return;
@@ -3246,12 +3573,17 @@ class BootWindow {
       static const std::vector<std::int16_t> silence((2048 + delayFrames) * 2, 0);
       SDL_QueueAudio(audio_, silence.data(), Uint32(silence.size() * 2));
     }
-    if (vol_master_ != 10 || mono_ || exit_fade_vol_.load() < 256) {
+#ifdef SF3_MULTIJUGADOR
+    const bool callada = !demoActiva();
+#else
+    const bool callada = false;
+#endif
+    if (vol_master_ != 10 || mono_ || exit_fade_vol_.load() < 256 || callada) {
 
       static std::vector<std::int16_t> buf;
       buf.assign(lr, lr + frames * 2);
       for (std::size_t i = 0; i < frames; ++i) {
-        const int fv = exit_fade_vol_.load(); int l = buf[2 * i] * vol_master_ / 10 * fv / 256, r = buf[2 * i + 1] * vol_master_ / 10 * fv / 256;
+        const int fv = callada ? 0 : exit_fade_vol_.load(); int l = buf[2 * i] * vol_master_ / 10 * fv / 256, r = buf[2 * i + 1] * vol_master_ / 10 * fv / 256;
         if (mono_) l = r = (l + r) / 2;
         buf[2 * i] = std::int16_t(l); buf[2 * i + 1] = std::int16_t(r);
       }
@@ -3263,19 +3595,59 @@ class BootWindow {
 
   void field(const SoftGpu& g) {
     ++field_count_;
+#ifdef SF3_MULTIJUGADOR
+    onlineField();
+#endif
     const bool tab = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB] != 0;
 
     const bool worldNow = field_count_ - last_snapshot_field_ <= 3;
     const bool quiet = quiet_fields_ >= 12;
     const bool mdecIdle = field_count_ - last_mdec_field_ > 25;
     const bool turbo = turbo_enabled_ && !worldNow && quiet && mdecIdle && buttons() == 0 && field_count_ > 50;
-    if (turbo != turbo_on_) { turbo_on_ = turbo; if (std::getenv("SF3N_TURBOLOG")) std::fprintf(log, "turbo %s campo %llu\n", turbo ? "si" : "no", (unsigned long long)field_count_); }
-    static const bool fastEnv = std::getenv("SF3N_SIN_ESPERA") != nullptr;
+    if (turbo != turbo_on_) { turbo_on_ = turbo; if (envC("SF3N_TURBOLOG")) std::fprintf(log, "turbo %s campo %llu\n", turbo ? "si" : "no", (unsigned long long)field_count_); }
+    static const bool fastEnv = envC("SF3N_SIN_ESPERA") != nullptr;
+#ifdef SF3_MULTIJUGADOR
+    fast = (tab && !partidaOnlineSinMenus()) || fastEnv;
+#else
     fast = tab || fastEnv;
+#endif
+    const auto portPub0 = Clock::now();
     publishField(g);
     const auto now = Clock::now();
     const auto t_emu = now - field_start_;
+    {
+      const double tot = std::chrono::duration<double, std::milli>(t_emu).count(), pub = std::chrono::duration<double, std::milli>(now - portPub0).count();
+      port_sum_[0] += tot; port_sum_[1] += port_fin_ms_; port_sum_[2] += pub; ++port_n_;
+      if (port_fin_ms_ > port_fin_max_) port_fin_max_ = port_fin_ms_;
+      static const int maxLines = envInt("SF3N_LARGOS_LINEAS", 40);
+      if (tot > std::chrono::duration<double, std::milli>(field_period_).count() && !fast && field_count_ > 120 && port_largos_lines_ < maxLines) {
+        ++port_largos_lines_;
+        std::fprintf(log, "campo largo %llu: %.1f ms = captura del mundo %.1f + publicar %.1f + emulacion/enganches %.1f%s; de ello pintar imagen PS1 %.1f ms (%d veces, %s)\n", (unsigned long long)field_count_, tot, port_fin_ms_, pub, tot - port_fin_ms_ - pub, last_flip_world_ ? " (cuadro del mundo)" : "", g.port_flush_ms, g.port_flush_n, g.port_flush_n ? g.port_flush_last : "-");
+      }
+      port_ps1_ms_ += g.port_flush_ms; port_ps1_n_ += g.port_flush_n; g.port_flush_ms = 0; g.port_flush_n = 0;
+      {
+        static double vs = 0, vmax = 0; static int vn = 0, vlargos = 0;
+        if (g.rgb24) { vs += tot; vmax = std::max(vmax, tot); ++vn; if (tot > std::chrono::duration<double, std::milli>(field_period_).count()) ++vlargos; }
+        else if (vn > 30) { std::fprintf(log, "port video: emulacion durante el video: media %.2f ms por campo, peor %.1f ms, %d campos largos de %d\n", vs / vn, vmax, vlargos, vn); vs = vmax = 0; vn = vlargos = 0; }
+        else if (vn) { vs = vmax = 0; vn = vlargos = 0; }
+      }
+      if (port_n_ >= 500) {
+        std::fprintf(log, "reparto emulacion (media por campo): total %.2f ms, captura del mundo %.2f (peor %.1f), publicar %.2f, emulacion/enganches %.2f (pintar imagen PS1 %.2f, %d veces en 500 campos)\n", port_sum_[0] / port_n_, port_sum_[1] / port_n_, port_fin_max_, port_sum_[2] / port_n_, (port_sum_[0] - port_sum_[1] - port_sum_[2]) / port_n_, port_ps1_ms_ / port_n_, port_ps1_n_);
+        port_sum_[0] = port_sum_[1] = port_sum_[2] = 0; port_n_ = 0; port_fin_max_ = 0; port_ps1_ms_ = 0; port_ps1_n_ = 0;
+      }
+      port_fin_ms_ = 0;
+    }
     emu_busy_ += t_emu;
+
+    if (t_emu > emu_max_) emu_max_ = t_emu;
+    if (t_emu > field_period_) ++emu_over_;
+#ifdef _WIN32
+    if (rendimiento_pc::hibrido()) { ++core_samples_; if (rendimiento_pc::claseActual() != rendimiento_pc::claseMax()) ++core_e_; }
+#endif
+    if (t_emu > std::chrono::milliseconds(40) && !fast && field_count_ > 120 && emu_spike_lines_ < 6) { ++emu_spike_lines_; std::fprintf(log, "tiron emulacion: campo %llu de %.0f ms\n", (unsigned long long)field_count_, std::chrono::duration<double, std::milli>(t_emu).count()); }
+#ifndef _WIN32
+    { timespec ts{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); const double c = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; if (c - field_cpu0_ > field_cpu_max_) field_cpu_max_ = c - field_cpu0_; field_cpu0_ = c; }
+#endif
     if (fast) {
       sched_ = now;
     } else if (turbo) {
@@ -3293,6 +3665,17 @@ class BootWindow {
     if (inject_start_ > 0) --inject_start_;
     if (inject_back_ > 0) --inject_back_;
     if (!pad_seq_.empty() && --pad_seq_.front().second <= 0) pad_seq_.pop_front();
+    if (!pad2_seq_.empty() && --pad2_seq_.front().second <= 0) pad2_seq_.pop_front();
+
+    if (static const char* gu = envC("SF3N_PORT_GUION"); gu) {
+      struct Paso { double s; unsigned b; int n; };
+      static std::vector<Paso> pasos = [](const char* g) { std::vector<Paso> v; for (const char* p = g; p && *p;) { Paso x{}; if (std::sscanf(p, "%lf:%x:%d", &x.s, &x.b, &x.n) == 3) v.push_back(x); p = std::strchr(p, ';'); if (p) ++p; } return v; }(gu);
+      static std::size_t k = 0; static const std::uint64_t f0 = field_count_;
+
+      if (k < pasos.size() && double(field_count_ - f0) >= pasos[k].s * 60.0 && pasos[k].b >= 0x10000u && !(pasos[k].b & 0x100000u)) { if (pasos[k].b == 0x10000u) title_go_ = 0; else sub_go_ = 0; std::fprintf(log, "port guion: %.1f s menu del port %x\n", pasos[k].s, pasos[k].b); ++k; }
+      if (k < pasos.size() && double(field_count_ - f0) >= pasos[k].s * 60.0 && (pasos[k].b & 0x100000u)) { pad2_seq_.assign({{std::uint16_t(pasos[k].b), pasos[k].n}, {0, 4}}); std::fprintf(log, "port guion: %.1f s botones del jugador 2 %04x\n", pasos[k].s, pasos[k].b & 0xffffu); ++k; }
+      if (k < pasos.size() && double(field_count_ - f0) >= pasos[k].s * 60.0) { pad_seq_.assign({{std::uint16_t(pasos[k].b), pasos[k].n}, {0, 4}}); std::fprintf(log, "port guion: %.1f s botones %04x (campo %llu)\n", pasos[k].s, pasos[k].b, (unsigned long long)field_count_); ++k; }
+    }
     if (title_pulse_n_.load() > 0) --title_pulse_n_;
 
     if (worldNow && !menu_open_ && (rawButtons() & ~0x0009u)) {
@@ -3301,7 +3684,7 @@ class BootWindow {
       if (!fog.empty()) { requestSave(missionPath(fog)); addProgress(fog); }
     }
     wheelTick();
-    if (static const char* dm = std::getenv("SF3N_DEBUGMISION"); dm) {
+    if (static const char* dm = envC("SF3N_DEBUGMISION"); dm) {
       double t = 0; int n = -1;
       if (std::sscanf(dm, "%lf:%d", &t, &n) == 2 && field_count_ == std::uint64_t(t * 50 + 0.5)) { debug_mission_req_ = n; std::fprintf(log, "depuracion (prueba): pedir mision %d\n", n); }
     }
@@ -3315,20 +3698,35 @@ class BootWindow {
     if (menu_open_) {
 
       while (menu_open_ && !quit) {
+#ifdef SF3_MULTIJUGADOR
+        onlineNet();
+#endif
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
       }
       sched_ = Clock::now();
     }
 
-    if (static const char* pt = std::getenv("SF3N_PRUEBA_TIRON"); pt) {
+    if (static const char* pt = envC("SF3N_PRUEBA_TIRON"); pt) {
       unsigned long long fc = 0; int ms = 0;
       if (std::sscanf(pt, "%llu:%d", &fc, &ms) == 2 && field_count_ == fc) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     }
     field_start_ = Clock::now();
     if (field_count_ % 500 == 0) {
-      std::fprintf(log, "ritmo: emulacion %.1f ms/campo (de %.1f), %llu resincronizaciones, dibujo %.0f cuadros/s\n",
-                   std::chrono::duration<double, std::milli>(emu_busy_).count() / 500.0, std::chrono::duration<double, std::milli>(field_period_).count(), (unsigned long long)emu_resyncs_,
-                   double(frames_drawn_.exchange(0)) / 10.0);
+      const double secs = std::max(0.001, std::chrono::duration<double>(field_start_ - ritmo_t0_).count());
+      double cpu_ms = -1;
+#ifndef _WIN32
+      { timespec ts{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); const double c = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; cpu_ms = (c - ritmo_cpu0_) / 500.0; ritmo_cpu0_ = c; }
+#endif
+      std::fprintf(log, "ritmo: emulacion %.1f ms/campo (de %.1f; peor %.1f, %d campos largos; cpu %.1f peor %.1f), %llu resincronizaciones, juego %.1f cuadros/s (hueco mayor %d campos), dibujo %.0f cuadros/s (peor %.0f ms)\n",
+                   std::chrono::duration<double, std::milli>(emu_busy_).count() / 500.0, std::chrono::duration<double, std::milli>(field_period_).count(),
+                   std::chrono::duration<double, std::milli>(emu_max_).count(), emu_over_, cpu_ms, field_cpu_max_, (unsigned long long)emu_resyncs_,
+                   double(snaps_n_) / secs, snap_gap_max_, double(frames_drawn_.exchange(0)) / secs, double(draw_gap_max_us_.exchange(0)) / 1000.0);
+#ifdef _WIN32
+      if (core_samples_) std::fprintf(log, "ritmo: emulacion en nucleos E %d%% de los campos; %s\n", core_e_ * 100 / core_samples_, rendimiento_pc::energia().c_str());
+      else { static int k = 0; if (k++ % 6 == 0) std::fprintf(log, "ritmo: %s\n", rendimiento_pc::energia().c_str()); }
+      core_samples_ = core_e_ = 0;
+#endif
+      ritmo_t0_ = field_start_; emu_spike_lines_ = 0; field_cpu_max_ = 0; emu_max_ = {}; emu_over_ = 0; snaps_n_ = 0; snap_gap_max_ = 0;
       emu_busy_ = {};
       emu_resyncs_ = 0;
     }
@@ -3336,11 +3734,32 @@ class BootWindow {
 
   void runRenderLoop(const std::atomic<bool>& emu_done) {
 
+    if (xrayCfg("teselas_gpu", "SF3N_TESELAS_GPU", 2) != 0) {
+      bool sin = false;
+      if (FILE* cf = std::fopen((BootWindow::dataDir() + "rendimiento_tarjeta.txt").c_str(), "r")) {
+        const char* r = reinterpret_cast<const char*>(glGetString(GL_RENDERER)); const char* v = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        const std::string tarjeta = std::string(r ? r : "?") + " | " + (v ? v : "?");
+        char line[512]; bool misma = false;
+        while (std::fgets(line, sizeof line, cf)) {
+          std::string l(line); while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+          if (l.rfind("tarjeta=", 0) == 0) misma = l.substr(8) == tarjeta;
+          else if (l == "teselas=0" && misma) sin = true;
+        }
+        std::fclose(cf);
+      }
+      if (!sin) { const auto t0 = Clock::now(); GR_TileWarm(); std::fprintf(log, "teselas: textura creada al arrancar (%.1f ms)\n", std::chrono::duration<double, std::milli>(Clock::now() - t0).count()); }
+    }
+
     auto next = Clock::now();
     while (!quit && !emu_done) {
       renderFrame();
       ++frames_drawn_;
+      { static auto prev = Clock::now(); const auto n2 = Clock::now(); const long long us = std::chrono::duration_cast<std::chrono::microseconds>(n2 - prev).count(); prev = n2; if (us > draw_gap_max_us_.load()) draw_gap_max_us_ = us; }
+#ifdef SF3_MULTIJUGADOR
+      const int cap = demoActiva() ? fps_cap_.load() : 12;
+#else
       const int cap = fps_cap_.load();
+#endif
       if (cap <= 0) { next = Clock::now(); continue; }
       const auto period = std::chrono::nanoseconds(1000000000LL / cap);
       next += period;
@@ -3368,11 +3787,11 @@ class BootWindow {
       path.swap(s_self->shot_path_);
     }
     if (!path.empty()) {
-      if (std::getenv("SF3N_LUZMED")) std::fprintf(s_self->log, "FOTO %s\n", path.c_str());
+      if (envC("SF3N_LUZMED")) std::fprintf(s_self->log, "FOTO %s\n", path.c_str());
       s_self->takeShot(path.c_str());
-      if (std::getenv("SF3N_PRIMDUMP")) {
+      if (envC("SF3N_PRIMDUMP")) {
         auto* S = s_self; std::fprintf(S->log, "PRIMDUMP %s\n", path.c_str());
-        static const bool allz = std::getenv("SF3N_PRIMDUMP")[0] == '2';
+        static const bool allz = envC("SF3N_PRIMDUMP")[0] == '2';
         auto inz = [](int x, int y) { return allz || (x > 170 && x < 220 && y > 160 && y < 240); };
         for (const auto& t : S->tris_) if (!(t.code & 2) && (inz(int(float(t.x0)), int(float(t.y0))) || inz(int(float(t.x1)), int(float(t.y1))) || inz(int(float(t.x2)), int(float(t.y2)))) && true)
           std::fprintf(S->log, "  GT3 claro tp %04x clut %04x rgb %02x%02x%02x %02x%02x%02x %02x%02x%02x (%d,%d) (%d,%d) (%d,%d) idx %zu\n", unsigned(t.tpage), unsigned(t.clut), t.r0, t.g0, t.b0, t.r1, t.g1, t.b1, t.r2, t.g2, t.b2, int(float(t.x0)), int(float(t.y0)), int(float(t.x1)), int(float(t.y1)), int(float(t.x2)), int(float(t.y2)), std::size_t(&t - S->tris_.data()));
@@ -3383,7 +3802,7 @@ class BootWindow {
         for (const auto& t : S->fx_g3_) if (t.code & 2) std::fprintf(S->log, "  G3 semi rgb %02x%02x%02x (%d,%d) (%d,%d) (%d,%d)\n", t.r0, t.g0, t.b0, int(float(t.x0)), int(float(t.y0)), int(float(t.x1)), int(float(t.y1)), int(float(t.x2)), int(float(t.y2)));
         for (const auto& t : S->shadow_prims_) if (t.code & 2) std::fprintf(S->log, "  F3 semi rgb %02x%02x%02x (%d,%d) (%d,%d) (%d,%d)\n", t.r0, t.g0, t.b0, int(float(t.x0)), int(float(t.y0)), int(float(t.x1)), int(float(t.y1)), int(float(t.x2)), int(float(t.y2)));
       }
-      if (std::getenv("SF3N_SHOTSTAT")) std::fprintf(s_self->log, "FOTO %s cuadro %llu tris %zu quads %zu pgxp %u salas %zu seq %llu\n", path.c_str(), (unsigned long long)s_self->render_frame_, s_self->tris_.size(), s_self->quads_.size(), s_self->last_pgxp_, s_self->rcur_ ? s_self->rcur_->rooms.size() : 0, (unsigned long long)(s_self->rcur_ ? s_self->rcur_->sequence : 0));
+      if (envC("SF3N_SHOTSTAT")) std::fprintf(s_self->log, "FOTO %s cuadro %llu tris %zu quads %zu pgxp %u salas %zu seq %llu\n", path.c_str(), (unsigned long long)s_self->render_frame_, s_self->tris_.size(), s_self->quads_.size(), s_self->last_pgxp_, s_self->rcur_ ? s_self->rcur_->rooms.size() : 0, (unsigned long long)(s_self->rcur_ ? s_self->rcur_->sequence : 0));
     }
   }
   std::string shot_path_;
@@ -3404,10 +3823,31 @@ class BootWindow {
     return true;
   }
 
-  inline static const bool kOldStall = std::getenv("SF3N_TIRON_PS1") != nullptr;
+  inline static const bool kOldStall = envC("SF3N_TIRON_PS1") != nullptr;
+
+  void msaaAuto(double gpuMs) {
+    static const bool on = envInt("SF3N_MSAA_AUTO", 0) != 0;
+    static int user = -1, applied = -1, n = 0, blockUp = 0, sinceUp = 1 << 30; static double sum = 0;
+    ++sinceUp;
+    if (!on || g_cfg_smaa) return;
+    if (user < 0 || g_cfg_msaaSamples != applied) { user = g_cfg_msaaSamples; applied = g_cfg_msaaSamples; n = 0; sum = 0; }
+    if (user <= 2 || !nativeActive()) { n = 0; sum = 0; return; }
+    sum += gpuMs; ++n;
+    if (blockUp > 0) --blockUp;
+    const int cur = g_cfg_msaaSamples;
+    if (n >= 90 && cur > 2 && sum / n > 15.5) {
+      const int next = cur / 2;
+      std::fprintf(log, "msaa automatico: %d -> %d (tarjeta grafica %.1f ms por cuadro)\n", cur, next, sum / n);
+      g_cfg_msaaSamples = applied = next; n = 0; sum = 0; blockUp = std::max(blockUp, sinceUp < 1200 ? 7200 : 600);
+    } else if (n >= 600 && cur < user && sum / n < 9.5 && blockUp == 0) {
+      const int next = std::min(user, cur * 2);
+      std::fprintf(log, "msaa automatico: %d -> %d (tarjeta grafica %.1f ms por cuadro)\n", cur, next, sum / n);
+      g_cfg_msaaSamples = applied = next; n = 0; sum = 0; blockUp = 1200; sinceUp = 0;
+    } else if (n >= 600) { n = 0; sum = 0; }
+  }
   bool nativeActive() const {
 
-    if (two_player_ && rcur_ && rcur_->mission && rcur_->mission->name.find("FOG2") != std::string::npos) return false;
+    if (split_want_ < 0 && two_player_ && rcur_ && rcur_->mission && rcur_->mission->name.find("FOG2") != std::string::npos && !splitDualDraw()) return false;
 
     const bool stalled = !rhist_.empty() && field_no_ < rhist_.back()->field + 6 && !kOldStall;
     if (!(native_mode_ && rcur_ && rcur_->mission && rcur_->camera.valid && (menu_frozen_native_ || game_frozen_ || nowSeconds() - rcur_->time < 0.5 || stalled))) return false;
@@ -3467,6 +3907,16 @@ class BootWindow {
   void loadBindings() {
     binds2_ = ctl::defaultsP2();
     if (auto it = ini().find("jugador2"); it != ini().end()) p2_source_ = it->second == "teclado" ? 1 : 0;
+    if (const char* j2 = envC("SF3N_JUGADOR2")) p2_source_ = std::string(j2) == "teclado" ? 1 : 0;
+#ifndef SF3_MULTIJUGADOR
+    {
+      std::string pp = "1";
+      if (auto it = ini().find("pantalla_partida"); it != ini().end()) pp = it->second;
+      if (const char* e = envC("SF3N_PANTALLA_PARTIDA")) pp = e;
+      split_layout_ = pp == "2" || pp == "arriba" ? 2 : pp == "0" || pp == "ps1" ? 0 : 1;
+      if (!envC("SF3N_VISTA_JUGADOR")) split_want_ = split_layout_ ? -2 : -1;
+    }
+#endif
     for (int a = 0; a < ctl::kCount; ++a)
       if (auto it = ini().find(std::string("j2_teclas_") + ctl::kActions[a].id); it != ini().end()) {
         auto& row = binds2_.keys[std::size_t(a)];
@@ -3540,10 +3990,11 @@ class BootWindow {
   static int envInt(const char* n, int d) {
     if (const char* e = std::getenv(n)) return std::atoi(e);
     static const std::map<std::string, std::string> names = {
-        {"SF3N_W", "resolucion_ancho"}, {"SF3N_H", "resolucion_alto"}, {"SF3N_MSAA", "msaa"},
+        {"SF3N_W", "resolucion_ancho"}, {"SF3N_H", "resolucion_alto"}, {"SF3N_MSAA", "msaa"}, {"SF3N_MSAA_AUTO", "msaa_automatico"},
         {"SF3N_BILINEAR", "filtrado"}, {"SF3N_43", "solo_4_3"}, {"SF3N_VSYNC", "vsync"},
         {"SF3N_WINW", "ventana_ancho"}, {"SF3N_WINH", "ventana_alto"}, {"SF3N_FULL", "pantalla_completa"},
-        {"SF3N_MOUSE", "raton"}, {"SF3N_MOUSE_SENS", "raton_sensibilidad"}, {"SF3N_MOUSE_INV", "raton_invertir_y"}, {"SF3N_DELAY_MS", "retraso_ms"}, {"SF3N_AUDIO_DELAY_MS", "retraso_sonido_ms"}, {"SF3N_MOUSE_TURN", "raton_giro_directo"}, {"SF3N_FPS", "fps_max"}, {"SF3N_SOMBRAS", "sombras"}, {"SF3N_TURBO", "turbo_cargas"}, {"SF3N_CD_RAPIDO", "cd_rapido"}, {"SF3N_VIBRACION", "vibracion"}, {"SF3N_VIDEOS_AMPLIADOS", "videos_ampliados"}, {"SF3N_TRILINEAL", "trilineal"}, {"SF3N_ANISO", "anisotropico"}, {"SF3N_SMAA", "smaa"}, {"SF3N_HUD_TAMANO", "hud_tamano"}, {"SF3N_HUD_BORDES", "hud_bordes"}, {"SF3N_BOTONES_REDONDOS", "botones_redondos"}, {"SF3N_NIEVE", "nieve"}, {"SF3N_VAHO", "vaho"}};
+        {"SF3N_NUCLEOS_P", "nucleos_rendimiento"},
+        {"SF3N_MOUSE", "raton"}, {"SF3N_MOUSE_SENS", "raton_sensibilidad"}, {"SF3N_MOUSE_INV", "raton_invertir_y"}, {"SF3N_DELAY_MS", "retraso_ms"}, {"SF3N_AUDIO_DELAY_MS", "retraso_sonido_ms"}, {"SF3N_MOUSE_TURN", "raton_giro_directo"}, {"SF3N_FPS", "fps_max"}, {"SF3N_SOMBRAS", "sombras"}, {"SF3N_TURBO", "turbo_cargas"}, {"SF3N_CD_RAPIDO", "cd_rapido"}, {"SF3N_VIBRACION", "vibracion"}, {"SF3N_VIDEOS_AMPLIADOS", "videos_ampliados"}, {"SF3N_TRILINEAL", "trilineal"}, {"SF3N_ANISO", "anisotropico"}, {"SF3N_SMAA", "smaa"}, {"SF3N_CRT", "filtro_crt"}, {"SF3N_HUD_TAMANO", "hud_tamano"}, {"SF3N_HUD_BORDES", "hud_bordes"}, {"SF3N_BOTONES_REDONDOS", "botones_redondos"}, {"SF3N_NIEVE", "nieve"}, {"SF3N_VAHO", "vaho"}};
     if (auto it = names.find(n); it != names.end())
       if (auto v = ini().find(it->second); v != ini().end()) return std::atoi(v->second.c_str());
     return d;
@@ -3589,7 +4040,7 @@ class BootWindow {
       if (r >= mission_->sig_ties.size() || mission_->sig_ties[r].empty()) return r;
       std::size_t best = r; double bs = fullScore(r);
       for (auto t : mission_->sig_ties[r]) { const double sc = fullScore(t); if (sc > bs) { bs = sc; best = t; } }
-      if (static const bool rl = std::getenv("SF3N_SALALOG") != nullptr; rl && best != r) std::fprintf(log, "SALA %08x: firma igual %zu -> %zu (%.2f)\n", a0, r, best, bs);
+      if (static const bool rl = envC("SF3N_SALALOG") != nullptr; rl && best != r) std::fprintf(log, "SALA %08x: firma igual %zu -> %zu (%.2f)\n", a0, r, best, bs);
       return best;
     };
     double cachedScore = -1.0;
@@ -3605,12 +4056,12 @@ class BootWindow {
       if (sc > best) { best = sc; bestRoom = r; }
     }
     if (best < 0.35) {
-      if (static const bool al = std::getenv("SF3N_SALA_AUDIT") != nullptr; al) std::fprintf(log, "SALA_AUDIT %s %08x -> SIN SALA (mejor %s %.2f)  <-- NO SE DIBUJA\n", mission_->name.c_str(), a0, mission_->room_names[bestRoom].c_str(), best);
+      if (static const bool al = envC("SF3N_SALA_AUDIT") != nullptr; al) std::fprintf(log, "SALA_AUDIT %s %08x -> SIN SALA (mejor %s %.2f)  <-- NO SE DIBUJA\n", mission_->name.c_str(), a0, mission_->room_names[bestRoom].c_str(), best);
       return std::nullopt;
     }
-    if (static const bool rl = std::getenv("SF3N_SALALOG") != nullptr; rl && cachedScore >= 0) std::fprintf(log, "SALA %08x: cache %.2f -> sala %zu (%.2f)\n", a0, cachedScore, bestRoom, best);
+    if (static const bool rl = envC("SF3N_SALALOG") != nullptr; rl && cachedScore >= 0) std::fprintf(log, "SALA %08x: cache %.2f -> sala %zu (%.2f)\n", a0, cachedScore, bestRoom, best);
     bestRoom = untie(bestRoom);
-    if (static const bool al = std::getenv("SF3N_SALA_AUDIT") != nullptr; al) {
+    if (static const bool al = envC("SF3N_SALA_AUDIT") != nullptr; al) {
       const double fs = fullScore(bestRoom);
       std::fprintf(log, "SALA_AUDIT %s %08x -> %s firma %.2f entera %.2f%s\n", mission_->name.c_str(), a0, mission_->room_names[bestRoom].c_str(), best, fs, fs < 0.98 ? "  <-- NO CASA" : "");
     }
@@ -3618,7 +4069,13 @@ class BootWindow {
     return std::uint16_t(bestRoom);
   }
 
+  std::mutex mp_cargados_mtx_; std::vector<std::string> mp_cargados_;
+ public:
+  void noteMpCargado(const std::string& modelo) { std::lock_guard<std::mutex> g(mp_cargados_mtx_); std::erase(mp_cargados_, modelo); mp_cargados_.push_back(modelo); if (mp_cargados_.size() > 8) mp_cargados_.erase(mp_cargados_.begin()); model_cache_clear_ = true; }
+ private:
+  std::atomic<bool> model_cache_clear_{false};
   std::optional<std::size_t> identifyModel(std::uint32_t a0) {
+    if (model_cache_clear_.exchange(false)) model_cache_.clear();
     if ((a0 & 0x1fffffffu) - 0x00600000u < 0x00100000u) {
       if (auto it = bank_model_index_.find(a0 | 0x80000000u); it != bank_model_index_.end()) return it->second;
       return std::nullopt;
@@ -3628,19 +4085,52 @@ class BootWindow {
       if (it->second < 0 && (field_count_ & 15) != 0) return std::nullopt;
       if (it->second < 0) { model_cache_.erase(it); return identifyModel(a0); }
       if (scoreSig(mission_->models[std::size_t(it->second)].signature, a0) >= 0.6) return std::size_t(it->second);
+      if ((field_count_ & 15) != 0) return std::size_t(it->second);
       model_cache_.erase(it);
     }
     double best = 0.0;
     int bestModel = -1;
+
+    if (static const bool firma = envC("SF3N_FIRMA_PRIMERO") != nullptr; !firma) {
+      const std::uint32_t base = a0 & 0x1fffffu;
+      if (base + 0x24 <= ram_.size() && std::to_integer<unsigned>(ram_[base + 3]) == 0x48u) {
+        std::string nm;
+        for (std::uint32_t k = 0; k < 8; ++k) { const char c = char(std::to_integer<unsigned>(ram_[base + 0x1c + k])); if (!c) break; nm += char(std::toupper(static_cast<unsigned char>(c))); }
+
+        { std::lock_guard<std::mutex> g(mp_cargados_mtx_);
+          for (auto it = mp_cargados_.rbegin(); it != mp_cargados_.rend() && bestModel < 0; ++it)
+            for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == *it && (mission_->models[i].hmd_name == nm || mission_->models[i].name == "MP" + nm + ".HMD")) { bestModel = int(i); break; } }
+        if (bestModel < 0 && nm.size() >= 4) for (const std::string& cand : {nm + ".HMD", "MP" + nm + ".HMD"}) {
+          for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == cand) { bestModel = int(i); break; }
+          if (bestModel >= 0) break; }
+        if (bestModel >= 0) { model_cache_[a0] = bestModel; if (static const bool vl = envC("SF3N_VISTALOG") != nullptr; vl) std::fprintf(log, "modelo por nombre (primero) %08x \"%s\" -> %s\n", a0, nm.c_str(), mission_->models[std::size_t(bestModel)].name.c_str()); return std::size_t(bestModel); }
+      }
+    }
     for (std::size_t i = 0; i < mission_->models.size(); ++i) {
       const double sc = scoreSig(mission_->models[i].signature, a0);
       if (sc > best) { best = sc; bestModel = int(i); }
     }
-    if (static const bool al = std::getenv("SF3N_SALA_AUDIT") != nullptr; al && best < 0.6) {
+    if (static const bool al = envC("SF3N_SALA_AUDIT") != nullptr; al && best < 0.6) {
       int bi = 0; double bb = 0; for (std::size_t i = 0; i < mission_->models.size(); ++i) { const double sc = scoreSig(mission_->models[i].signature, a0); if (sc > bb) { bb = sc; bi = int(i); } }
       std::fprintf(log, "OBJ_AUDIT %08x sin modelo (mejor %s %.2f)\n", a0, mission_->models.empty() ? "?" : mission_->models[std::size_t(bi)].name.c_str(), bb);
     }
     if (best < 0.6) bestModel = -1;
+
+    if (bestModel < 0) {
+      const std::uint32_t base = a0 & 0x1fffffu;
+      if (base + 0x24 <= ram_.size() && std::to_integer<unsigned>(ram_[base + 3]) == 0x48u) {
+        std::string nm;
+        for (std::uint32_t k = 0; k < 8; ++k) { const char c = char(std::to_integer<unsigned>(ram_[base + 0x1c + k])); if (!c) break; nm += char(std::toupper(static_cast<unsigned char>(c))); }
+
+        if (nm.size() >= 3) for (const std::string& cand : {nm + ".HMD", "MP" + nm + ".HMD", "MG" + nm + ".HMD"}) {
+          for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == cand) { bestModel = int(i); break; }
+          if (bestModel >= 0) break; }
+        for (int pasada = 0; pasada < 2 && bestModel < 0 && nm.size() >= 3; ++pasada)
+          for (std::size_t i = 0; i < mission_->models.size(); ++i) { const auto& md = mission_->models[i];
+            if (md.hmd_name == nm && md.name.find("X.HMD") == std::string::npos && (pasada == 1 || md.name.rfind("MP", 0) == 0)) { bestModel = int(i); break; } }
+        if (static const bool vl = envC("SF3N_VISTALOG") != nullptr; vl) std::fprintf(log, "modelo por nombre %08x \"%s\" -> %d\n", a0, nm.c_str(), bestModel);
+      }
+    }
     model_cache_[a0] = bestModel;
     if (bestModel < 0) return std::nullopt;
     return std::size_t(bestModel);
@@ -3656,10 +4146,32 @@ class BootWindow {
   }
 
   void finalize() {
+    if (splitDual()) {
+      const auto acts = pending_actors_; const auto objs = pending_objects_;
+      for (int v : {0, 1}) { selectEmuBank(v); dual_view_ = v; pending_actors_ = acts; pending_objects_ = objs; finalizeOne(); }
+      selectEmuBank(0); dual_view_ = 0;
+      return;
+    }
+    finalizeOne();
+  }
+  void finalizeOne() {
     building_ = false;
     if (!have_camera_) { eff_raw_.clear(); return; }
+    if (static const bool vl = envC("SF3N_VISTALOG") != nullptr; vl && splitActive()) {
+      std::fprintf(log, "VISTA final campo %llu tramos", (unsigned long long)field_count_); for (int v : seg_view_) std::fprintf(log, " %d", v);
+      for (const auto& a : pending_actors_) { const auto mi = identifyModel(a.a0); std::fprintf(log, " | actor %08x tramo %d piezas %zu %s", a.a0, a.seg, a.parts.size(), mi ? mission_->models[*mi].name.c_str() : "(sin modelo)"); }
+      std::fprintf(log, "\n");
+    }
 
-    if (player_ptr_addr_ && !ram_.empty()) {
+    if (pass_view_mode_ && mission_ && mission_->name.find("FOG2") != std::string::npos && !envC("SF3N_SALAS_JUEGO"))
+      for (std::size_t r = 0; r < mission_->rooms.size() && r < 64; ++r)
+        if (std::find(pending_.rooms.begin(), pending_.rooms.end(), decltype(pending_.rooms)::value_type(r)) == pending_.rooms.end()) pending_.rooms.push_back(decltype(pending_.rooms)::value_type(r));
+    if (splitActive()) {
+      std::erase_if(pending_actors_, [&](const RawActor& a) { return !splitKeepSeg(a.seg); });
+      std::erase_if(pending_objects_, [&](const RawObject& o) { return !splitKeepObj(o.seg); });
+    }
+
+    if (player_ptr_addr_ && !ram_.empty() && !(splitDual() && dual_view_ == 0)) {
       auto r32 = [&](std::uint32_t a) { const auto o = a & 0x1fffffu; std::uint32_t v = 0; if (o + 4 <= ram_.size()) std::memcpy(&v, ram_.data() + o, 4); return v; };
       const auto pl = r32(player_ptr_addr_);
       if ((pl >> 24) == 0x80u) { pending_.aim_yaw = double(std::int32_t(r32(pl + 0x220))); pending_.aim_pitch = double(std::int32_t(r32(pl + 0x224))); pending_.aim_valid = true; }
@@ -3736,7 +4248,7 @@ class BootWindow {
               const double qc[3] = {q[0] / n0, q[1] / n1, q[2] / n2};
               std::array<double, 3> w{};
               for (int j = 0; j < 3; ++j) w[std::size_t(j)] = cam.eye[std::size_t(j)] + cam.rot[std::size_t(j)] * qc[0] + cam.rot[std::size_t(3 + j)] * qc[1] + cam.rot[std::size_t(6 + j)] * qc[2];
-              if (static const bool lm = std::getenv("SF3N_LUZMED") != nullptr; lm) {
+              if (static const bool lm = envC("SF3N_LUZMED") != nullptr; lm) {
                 const double psx = double(p.h) * q[0] / q[2] + p.ofx, psy = double(p.h) * q[1] / q[2] + p.ofy;
                 std::fprintf(log, "GTE luz: pixel del juego %d,%d  formula %.1f,%.1f  (H %u)\n", int(std::int16_t(p.sxy & 0xffff)), int(std::int16_t(p.sxy >> 16)), psx, psy, p.h);
               }
@@ -3768,7 +4280,7 @@ class BootWindow {
         bool ok = false;
         if (const auto xf = worldFromGuest(pending_ctl_, p.ctl)) {
           w = xf->apply(p.v[0], p.v[1], p.v[2]);
-          if (static const char* fs = std::getenv("SF3N_FXSCALE"); fs) {
+          if (static const char* fs = envC("SF3N_FXSCALE"); fs) {
             static long a = -1, b = -1; if (a < 0) std::sscanf(fs, "%ld:%ld", &a, &b);
             if (long(field_count_) >= a && long(field_count_) <= b) {
               const auto& A = xf->a;
@@ -3795,7 +4307,7 @@ class BootWindow {
         em.all.emplace(p.sxy & 0x07ff07ffu, w);
         if (!em.of_ok) { em.ofx = p.ofx; em.ofy = p.ofy; em.of_ok = true; }
       }
-      if (static const bool ld = std::getenv("SF3N_LUZDIF") != nullptr; ld) { std::vector<std::pair<std::uint32_t, std::uint32_t>> v; for (const auto& p : eff_raw_) v.push_back({p.sxy & 0x07ff07ffu, p.ra}); dbg_ra_hist_.push_back(std::move(v)); if (dbg_ra_hist_.size() > 24) dbg_ra_hist_.erase(dbg_ra_hist_.begin()); }
+      if (static const bool ld = envC("SF3N_LUZDIF") != nullptr; ld) { std::vector<std::pair<std::uint32_t, std::uint32_t>> v; for (const auto& p : eff_raw_) v.push_back({p.sxy & 0x07ff07ffu, p.ra}); dbg_ra_hist_.push_back(std::move(v)); if (dbg_ra_hist_.size() > 24) dbg_ra_hist_.erase(dbg_ra_hist_.begin()); }
       eff_raw_.clear();
       if (!em.lights.empty()) { std::vector<LightHistPt> v; for (const auto& L : em.lights) v.push_back({L.key, L.keyNeg, L.w, L.s, L.h, L.wh, L.px, L.py, L.sx, L.sy, L.scy}); light_hist_.push_back(std::move(v)); if (light_hist_.size() > 24) light_hist_.erase(light_hist_.begin()); }
       eff_maps_.push_back(std::move(em));
@@ -3815,10 +4327,10 @@ class BootWindow {
         const auto& offs = model->part_vertex_offsets;
         const auto it = std::find(offs.begin(), offs.end(), rp.offset);
         if (it == offs.end()) continue;
-        pose.parts[std::size_t(it - offs.begin())] = worldFromGuest(pending_ctl_, rp.ctl);
+        pose.parts[std::size_t(it - offs.begin())] = worldFromGuest(ctlDeTramo(ra.seg), rp.ctl);
         pose.lights[std::size_t(it - offs.begin())] = rp.light;
       }
-      if (static const bool partlog = std::getenv("SF3N_PARTLOG") != nullptr; partlog) {
+      if (static const bool partlog = envC("SF3N_PARTLOG") != nullptr; partlog) {
         static int pl = 0;
         if (pl++ < 400 && model->full_variant >= 0) {
           std::fprintf(log, "piezas %s: modelo", model->name.c_str());
@@ -3828,7 +4340,7 @@ class BootWindow {
           std::fprintf(log, "\n");
         }
       }
-      if (model->full_variant < 0 || std::getenv("SF3N_NOFULL")) {
+      if (model->full_variant < 0 || envC("SF3N_NOFULL")) {
         if (const auto* hmd = std::get_if<sf::assets::HmdModel>(&model->geometry)) {
 
           pose.vertex_sxy.assign(hmd->vertices().size(), 0u);
@@ -3846,11 +4358,11 @@ class BootWindow {
           }
         }
       }
-      if (static const bool ll = std::getenv("SF3N_LODLOG") != nullptr; ll) {
+      if (static const bool ll = envC("SF3N_LODLOG") != nullptr; ll) {
         const Affine* r0 = !pose.parts.empty() && pose.parts[0] ? &*pose.parts[0] : nullptr;
         std::fprintf(log, "LOD %llu a0 %08x %s raiz %.0f %.0f %.0f\n", (unsigned long long)field_count_, ra.a0, model->name.c_str(), r0 ? r0->b[0] : 0.0, r0 ? r0->b[1] : 0.0, r0 ? r0->b[2] : 0.0);
       }
-      if (model->full_variant >= 0 && !std::getenv("SF3N_NOFULL")) pose.model = std::size_t(model->full_variant);
+      if (model->full_variant >= 0 && !envC("SF3N_NOFULL")) pose.model = std::size_t(model->full_variant);
       if (wound_diag_ && !pose.vertex_sxy.empty())
         if (const auto* hmd = std::get_if<sf::assets::HmdModel>(&mission_->models[*mi].geometry))
           for (const auto& tri : hmd->triangles()) {
@@ -3859,9 +4371,41 @@ class BootWindow {
           }
       pending_.actors.push_back(std::move(pose));
     }
+#ifdef SF3_MULTIJUGADOR
+
+    if (static const bool comoJ2 = envC("SF3N_EXTRA_MODELO_J2") != nullptr; !comoJ2 && two_player_.load() && mission_ && ram_.size() >= 0x200000) {
+      auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; if ((a & 0x1fffffu) + 4 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 4); return v; };
+      const std::uint32_t nx = std::uint32_t(std::clamp(extra_n_.load(), 0, 6));
+      std::string nombres[6]; { std::lock_guard<std::mutex> g(extra_mod_mtx_); for (int q = 0; q < 6; ++q) nombres[q] = extra_model_[q]; }
+      for (std::uint32_t q = 0; q < nx; ++q) {
+        if (nombres[q].empty()) continue;
+        static std::map<std::string, int> cacheNom; static const void* cacheMis = nullptr;
+        if (cacheMis != mission_.get()) { cacheNom.clear(); cacheMis = mission_.get(); }
+        int mi = -1; if (auto it = cacheNom.find(nombres[q]); it != cacheNom.end()) mi = it->second; else { for (std::size_t k = 0; k < mission_->models.size(); ++k) if (mission_->models[k].name == nombres[q]) { mi = int(k); break; } cacheNom[nombres[q]] = mi; }
+        if (static int dl = 0; mi < 0 && dl++ < 4) std::fprintf(log, "multijugador: extra %u: no hay modelo %s\n", q + 1, nombres[q].c_str());
+        if (mi < 0) continue;
+        const double ex = double(extra_pos_[q][0].load()), ez = double(extra_pos_[q][1].load());
+        const auto* hm = std::get_if<sf::assets::HmdModel>(&mission_->models[std::size_t(mi)].geometry);
+        if (!hm) continue;
+        if (static int dl2 = 0; dl2 < 6 && field_count_ % 600 == 0) { ++dl2; double dm = 1e18; for (const auto& a : pending_.actors) if (const Affine* r = rootOf(a)) dm = std::min(dm, std::hypot(r->b[0] - ex, r->b[2] - ez)); std::fprintf(log, "multijugador: extra %u (%s): en %.0f %.0f, personaje dibujado mas cerca a %.0f (%zu dibujados)\n", q + 1, nombres[q].c_str(), ex, ez, dm, pending_.actors.size()); }
+
+        decltype(&pending_.actors[0]) masCerca = nullptr; double dMin = 260.0 * 260.0;
+        for (auto& a : pending_.actors) { const Affine* r = rootOf(a); if (!r) continue; const double d2 = (r->b[0] - ex) * (r->b[0] - ex) + (r->b[2] - ez) * (r->b[2] - ez); if (d2 < dMin) { dMin = d2; masCerca = &a; } }
+        for (auto& a : pending_.actors) {
+          if (&a != masCerca) continue;
+          if (a.parts.size() != hm->parts().size()) { static int nl = 0; if (nl++ < 4) std::fprintf(log, "multijugador: extra %u: %s tiene %zu piezas y el dibujado %zu: se queda como esta\n", q + 1, nombres[q].c_str(), hm->parts().size(), a.parts.size()); continue; }
+          a.model = mission_->models[std::size_t(mi)].full_variant >= 0 && !envC("SF3N_NOFULL") ? std::size_t(mission_->models[std::size_t(mi)].full_variant) : std::size_t(mi);
+          a.vertex_sxy.clear();
+        }
+      }
+    }
+#endif
+#ifdef SF3_MULTIJUGADOR
+    onlineSnapshot();
+#endif
     std::map<std::uint32_t, int> seen;
 
-    if (static const bool al = std::getenv("SF3N_ARMALOG") != nullptr; al && !ram_.empty()) {
+    if (static const bool al = envC("SF3N_ARMALOG") != nullptr; al && !ram_.empty()) {
       static int lastId = -1; static long cnt = 0;
       const int id = int(std::to_integer<unsigned>(ram_[0x12d880]));
       if (id != lastId || (++cnt % 100) == 0) {
@@ -3875,13 +4419,13 @@ class BootWindow {
     for (const auto& ro : pending_objects_) {
       const auto mi = identifyModel(ro.a0);
       if (!mi) continue;
-      const auto xf = worldFromGuest(pending_ctl_, ro.ctl);
-      if (static const bool bl = std::getenv("SF3N_BANCOLOG") != nullptr; bl && field_count_ >= 2600 && (ro.a0 & 0x1fffffffu) - 0x00600000u < 0x00100000u) {
+      const auto xf = worldFromGuest(ctlDeTramo(ro.seg), ro.ctl);
+      if (static const bool bl = envC("SF3N_BANCOLOG") != nullptr; bl && field_count_ >= 2600 && (ro.a0 & 0x1fffffffu) - 0x00600000u < 0x00100000u) {
         static int nb = 0;
         if (nb++ < 60) std::fprintf(log, "BANCO cuadro campo %llu %s xf %d objetos %zu\n", (unsigned long long)field_count_, mission_->models[*mi].name.c_str(), int(bool(xf)), pending_objects_.size());
       }
       if (!xf) continue;
-      if (static const bool ol = std::getenv("SF3N_OBJPROJ") != nullptr; ol && field_count_ >= 54 && field_count_ <= 56 && mission_->models[*mi].name.rfind("SCONCE", 0) == 0)
+      if (static const bool ol = envC("SF3N_OBJPROJ") != nullptr; ol && field_count_ >= 54 && field_count_ <= 56 && mission_->models[*mi].name.rfind("SCONCE", 0) == 0)
         if (const auto* g = std::get_if<sf::assets::GmdModel>(&mission_->models[*mi].geometry)) {
           const auto& cam = pending_.camera;
           std::fprintf(log, "OBJPROJ %s campo %llu a=[%.2f %.2f %.2f/%.2f %.2f %.2f/%.2f %.2f %.2f] ctl0 %08x %08x %08x %08x %08x:", mission_->models[*mi].name.c_str(), (unsigned long long)field_count_, xf->a[0], xf->a[1], xf->a[2], xf->a[3], xf->a[4], xf->a[5], xf->a[6], xf->a[7], xf->a[8], ro.ctl[0], ro.ctl[1], ro.ctl[2], ro.ctl[3], ro.ctl[4]);
@@ -3897,9 +4441,9 @@ class BootWindow {
           }
           std::fprintf(log, "\n");
         }
-      if (static const long long olf = std::getenv("SF3N_OBJLOG") ? std::atoll(std::getenv("SF3N_OBJLOG")) : -1; olf >= 0 && (long long)game_field_ >= olf && (long long)game_field_ < olf + 3)
+      if (static const long long olf = envC("SF3N_OBJLOG") ? std::atoll(envC("SF3N_OBJLOG")) : -1; olf >= 0 && (long long)game_field_ >= olf && (long long)game_field_ < olf + 3)
         std::fprintf(log, "OBJLOG campo %llu %s a0 %08x a1 %08x a=[%.3f %.3f %.3f/%.3f %.3f %.3f/%.3f %.3f %.3f] b=[%.0f %.0f %.0f] ctl %08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned long long)field_count_, mission_->models[*mi].name.c_str(), ro.a0, ro.a1, xf->a[0], xf->a[1], xf->a[2], xf->a[3], xf->a[4], xf->a[5], xf->a[6], xf->a[7], xf->a[8], xf->b[0], xf->b[1], xf->b[2], ro.ctl[0], ro.ctl[1], ro.ctl[2], ro.ctl[3], ro.ctl[4], ro.ctl[5], ro.ctl[6], ro.ctl[7]);
-      if (static const char* vd = std::getenv("SF3N_VERTDUMP"); vd && mission_->models[*mi].name.rfind(vd, 0) == 0) {
+      if (static const char* vd = envC("SF3N_VERTDUMP"); vd && mission_->models[*mi].name.rfind(vd, 0) == 0) {
         static bool once = false;
         if (!once) { once = true;
           if (const auto* g = std::get_if<sf::assets::GmdModel>(&mission_->models[*mi].geometry)) {
@@ -3907,7 +4451,7 @@ class BootWindow {
             for (const auto& v : g->vertices()) std::fprintf(log, " (%d %d %d)", int(v.x), int(v.y), int(v.z));
             std::fprintf(log, "\n  camara del cuadro filas: %.3f %.3f %.3f / %.3f %.3f %.3f / %.3f %.3f %.3f\n", pending_.camera.rot[0], pending_.camera.rot[1], pending_.camera.rot[2], pending_.camera.rot[3], pending_.camera.rot[4], pending_.camera.rot[5], pending_.camera.rot[6], pending_.camera.rot[7], pending_.camera.rot[8]);
           } } }
-      if (static const long long olf = std::getenv("SF3N_OBJLOG") ? std::atoll(std::getenv("SF3N_OBJLOG")) : -1; olf >= 0 && (long long)game_field_ >= olf && (long long)game_field_ < olf + 3)
+      if (static const long long olf = envC("SF3N_OBJLOG") ? std::atoll(envC("SF3N_OBJLOG")) : -1; olf >= 0 && (long long)game_field_ >= olf && (long long)game_field_ < olf + 3)
         if (const auto* g = std::get_if<sf::assets::GmdModel>(&mission_->models[*mi].geometry)) {
           const auto& cam = pending_.camera; std::fprintf(log, "  proy %s:", mission_->models[*mi].name.c_str());
           for (std::size_t vi = 0; vi < g->vertices().size() && vi < 8; ++vi) { const auto& v = g->vertices()[vi]; const auto w = xf->apply(v.x, v.y, v.z); double c[3];
@@ -3916,23 +4460,28 @@ class BootWindow {
           std::fprintf(log, "\n"); }
       pending_.objects.push_back(ObjectPose{ro.a0, *mi, *xf, seen[ro.a0]++, ro.light, ro.a1});
     }
+#ifdef SF3_MULTIJUGADOR
+    onlineArmas();
+#endif
 
     pending_.time = std::chrono::duration<double>((fast ? Clock::now() : sched_ + field_period_).time_since_epoch()).count();
     pending_.sequence = ++snapshot_count_;
     pending_.tex_hash = emu_tex_hash_;
     pending_.field = field_count_;
+    if (last_snapshot_field_ && field_count_ > last_snapshot_field_ && field_count_ - last_snapshot_field_ < 60) snap_gap_max_ = std::max(snap_gap_max_, int(field_count_ - last_snapshot_field_));
+    ++snaps_n_;
     last_snapshot_field_ = field_count_;
-    if (static const bool fl = std::getenv("SF3N_FOGFIT") != nullptr; fl && field_count_ % 25 == 0) std::fprintf(log, "NIEBLA campo %llu cerca %.0f lejos %.0f\n", (unsigned long long)field_count_, pending_.fog_near, pending_.fog_far);
+    if (static const bool fl = envC("SF3N_FOGFIT") != nullptr; fl && field_count_ % 25 == 0) std::fprintf(log, "NIEBLA campo %llu cerca %.0f lejos %.0f\n", (unsigned long long)field_count_, pending_.fog_near, pending_.fog_far);
     pending_.mission = mission_;
     if (emu_cur_ && emu_cur_->mission == mission_) matchPrevious(pending_, *emu_cur_);
-    if (static const bool pj = std::getenv("SF3N_PARTJUMP") != nullptr; pj) {
+    if (static const bool pj = envC("SF3N_PARTJUMP") != nullptr; pj) {
       for (const auto& ac : pending_.actors) {
         std::fprintf(log, "PJ %llu %llu %s", (unsigned long long)field_count_, (unsigned long long)ac.id, mission_->models[ac.model].name.c_str());
         for (const auto& pt : ac.parts) { if (pt) std::fprintf(log, " %.0f,%.0f,%.0f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f", pt->b[0], pt->b[1], pt->b[2], pt->a[0], pt->a[3], pt->a[6], pt->a[1], pt->a[4], pt->a[7]); else std::fprintf(log, " -"); }
         std::fprintf(log, "\n");
       }
     }
-    if (static const bool jl = std::getenv("SF3N_JUMPLOG") != nullptr; jl && emu_cur_) {
+    if (static const bool jl = envC("SF3N_JUMPLOG") != nullptr; jl && emu_cur_) {
       for (const auto& a : pending_.actors) {
         const Affine* r = rootOf(a);
         if (a.prev < 0) { std::fprintf(log, "SALTO campo %llu %s@%08x sin anterior (raiz %.0f %.0f %.0f) actores %zu->%zu\n", (unsigned long long)field_count_, mission_->models[a.model].name.c_str(), a.a0, r ? r->b[0] : 0, r ? r->b[1] : 0, r ? r->b[2] : 0, emu_cur_->actors.size(), pending_.actors.size()); continue; }
@@ -3948,23 +4497,24 @@ class BootWindow {
     pending_ = Snapshot{};
     {
       std::lock_guard lk(mtx_);
-      pub_hist_.push_back(snap);
-      if (pub_hist_.size() > 8) pub_hist_.erase(pub_hist_.begin());
+      auto& ph = (splitDual() && dual_view_ == 0) ? pub_hist2_ : pub_hist_;
+      ph.push_back(snap);
+      if (ph.size() > 8) ph.erase(ph.begin());
     }
     emu_cur_ = snap;
     const Snapshot& c = *snap;
-    if (static const bool yawlog = std::getenv("SF3N_YAWLOG") != nullptr; yawlog) {
+    if (static const bool yawlog = envC("SF3N_YAWLOG") != nullptr; yawlog) {
       for (const auto& ac : c.actors)
         if (mission_->models[ac.model].name.rfind("GABE", 0) == 0)
           if (const Affine* r = rootOf(ac)) std::fprintf(log, "YAW campo %llu a %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", (unsigned long long)field_count_, r->a[0], r->a[1], r->a[2], r->a[3], r->a[4], r->a[5], r->a[6], r->a[7], r->a[8]);
     }
-    if (snapshot_count_ == 1 || snapshot_count_ % (std::getenv("SF3N_SNAPLOG") ? 10 : 500) == 0) {
+    if (snapshot_count_ == 1 || snapshot_count_ % (envC("SF3N_SNAPLOG") ? 10 : 500) == 0) {
       std::fprintf(log, "nativo: cuadro %llu campo %llu salas", (unsigned long long)snapshot_count_, (unsigned long long)field_count_);
       for (auto r : c.rooms) std::fprintf(log, " %s", mission_->room_names[r].c_str());
       std::fprintf(log, " ojo %.0f %.0f %.0f f %.1f %.1f |", c.camera.eye[0], c.camera.eye[1], c.camera.eye[2], c.camera.fx, c.camera.fy);
       for (const auto& a : c.actors) std::fprintf(log, " %s@%08x", mission_->models[a.model].name.c_str(), a.a0);
       std::fprintf(log, " | %zu objetos (de %zu)", c.objects.size(), pending_objects_.size());
-      if (std::getenv("SF3N_SNAPLOG")) {
+      if (envC("SF3N_SNAPLOG")) {
         for (const auto& o : c.objects) std::fprintf(log, " %s@%08x/%x(%.0f,%.0f,%.0f)", mission_->models[o.model].name.c_str(), o.a0, o.draw_flags, o.xf.b[0], o.xf.b[1], o.xf.b[2]);
         for (const auto& a : c.actors) if (const Affine* r = rootOf(a)) std::fprintf(log, " actor(%.0f,%.0f,%.0f)", r->b[0], r->b[1], r->b[2]);
         std::fprintf(log, " | crudos");
@@ -3974,6 +4524,2964 @@ class BootWindow {
     }
   }
 
+#ifdef SF3_MULTIJUGADOR
+
+  std::uint64_t online_frame_ = 0;
+  void onlineOpen() {
+    auto& N = online::net();
+    static bool tried = false;
+    if (!tried) { N.setName(iniString("online_nombre", "Jugador")); }
+    if (!tried) { tried = true; N.open(log, std::atoi(iniString("online_puerto", "27960").c_str()), iniString("online_conectar", "")); }
+  }
+ public:
+  std::atomic<bool> on_net_play_{false};
+
+  static constexpr bool modoMarionetas() { return false; }
+  static bool modoReplicas() { static const bool r = envC("SF3O_MODO_REPLICAS") != nullptr; return r || modoMarionetas(); }
+  std::atomic<bool> on_rep_play_{false};
+  std::atomic<int> on_my_kills_{0};
+  std::atomic<int> on_seat_{0};
+  std::atomic<std::uint32_t> mar_ids_[7] = {};
+  std::atomic<int> on_extra_skin_[6] = {-1, -1, -1, -1, -1, -1};
+  std::mutex extra_mod_mtx_; std::string extra_model_[6];
+  void setExtraModel(int i, const std::string& m) { if (i >= 0 && i < 6) { std::lock_guard<std::mutex> g(extra_mod_mtx_); extra_model_[i] = m; } }
+  std::atomic<int> extra_n_{0}; std::atomic<std::int32_t> extra_pos_[6][2] = {};
+  std::atomic<bool> rep_lock_ok_{false}, rep_lock_r1_{false};
+  std::atomic<int> mj_mov_bits_{0}, rep_lock_mov_{0};
+  std::atomic<std::int32_t> rep_lock_pos_[3] = {0, 0, 0}, rep_me_[3] = {0, 0, 0};
+  std::atomic<std::int32_t> rep_lock_cab_[3] = {0, 0, 0};
+  std::map<std::uint32_t, std::size_t> mj_cab_pieza_;
+  std::uint32_t mj_lock_cur_ = 0; double mj_lock_pared_t_ = 0.0; std::uint32_t mj_lock_ultimo_ = 0; double mj_lock_suelto_t_ = -1e9; bool mj_r1_prev_ = false;
+  struct MjKillPos { double t = -1e18, x = 0, z = 0; }; std::map<std::uint32_t, MjKillPos> mj_kill_pos_;
+  template <class NN, class RR> bool mjMuerto(NN& N, std::uint32_t id, const RR& r, double now) {
+    if ((r.h.present & 0x40000000u) && !envC("SF3O_MJ_MUERTO_POR_DISTANCIA")) return (r.h.present & 0x80000000u) != 0u;
+    const double kt = N.killTime(id); if (now - kt >= 8.0) return false;
+    auto& kp = mj_kill_pos_[id]; if (kp.t != kt) { kp.t = kt; kp.x = r.parts[9]; kp.z = r.parts[11]; }
+    return std::hypot(double(r.parts[9]) - kp.x, double(r.parts[11]) - kp.z) < 400.0; }
+  int mjPrec() const { return (nowSeconds() - mj_prec_t_.load() < 0.5) ? mj_prec_.load() : 0; }
+ private:
+
+  bool mar_reemplazo_ = false, arma_out_ok_ = false, mar_hay_propio_ = false; std::string arma_out_; std::array<float, 12> arma_out_xf_{};
+
+  static Affine afCompon(const Affine& P, const Affine& R) { Affine o; for (int i = 0; i < 3; ++i) { for (int j = 0; j < 3; ++j) { double v = 0; for (int k = 0; k < 3; ++k) v += P.a[std::size_t(i * 3 + k)] * R.a[std::size_t(k * 3 + j)]; o.a[std::size_t(i * 3 + j)] = v; } }
+    o.b = P.apply(R.b[0], R.b[1], R.b[2]); return o; }
+  static bool afInv(const Affine& P, Affine& o) { const auto& m = P.a; const double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]); if (std::fabs(det) < 1e-9) return false;
+    const double id = 1.0 / det; o.a = {(m[4] * m[8] - m[5] * m[7]) * id, (m[2] * m[7] - m[1] * m[8]) * id, (m[1] * m[5] - m[2] * m[4]) * id, (m[5] * m[6] - m[3] * m[8]) * id, (m[0] * m[8] - m[2] * m[6]) * id, (m[2] * m[3] - m[0] * m[5]) * id, (m[3] * m[7] - m[4] * m[6]) * id, (m[1] * m[6] - m[0] * m[7]) * id, (m[0] * m[4] - m[1] * m[3]) * id};
+    for (int i = 0; i < 3; ++i) o.b[std::size_t(i)] = -(o.a[std::size_t(i * 3)] * P.b[0] + o.a[std::size_t(i * 3 + 1)] * P.b[1] + o.a[std::size_t(i * 3 + 2)] * P.b[2]); return true; }
+  static Affine afDe(const float* v) { Affine A; for (int i = 0; i < 9; ++i) A.a[std::size_t(i)] = v[i]; for (int i = 0; i < 3; ++i) A.b[std::size_t(i)] = v[9 + i]; return A; }
+
+  bool arma_rel_ok_ = false; std::string arma_rel_nombre_; std::size_t arma_rel_k_ = 0; Affine arma_rel_{}; std::uint32_t arma_rel_id_ = 0;
+
+  struct ArmaRemota { std::string nombre; std::size_t k = 0; Affine rel{}; double t = -1e9; double flash = -1e9; std::uint8_t shots = 0; bool shots_ok = false; };
+  double arma_flash_t_ = -1e9;
+  std::uint8_t shot_seq_ = 0;
+  std::map<std::uint32_t, ArmaRemota> armas_rem_;
+  std::vector<std::array<float, 12>> ult_pose_; std::uint32_t ult_pose_present_ = 0; std::string ult_pose_model_; double ult_pose_t_ = 0, ult_pose_p1_[3]{}, mi_p1_[3]{};
+  std::vector<std::array<double, 3>> mar_juntas_quitadas_;
+  void onlineArmas() {
+    if (!mar_reemplazo_ || !mission_) { arma_out_ok_ = false; return; }
+    mar_reemplazo_ = false;
+    static const ActorPose vacio{};
+    const ActorPose& self = mar_hay_propio_ && !pending_.actors.empty() ? pending_.actors[0] : vacio;
+    constexpr double kMano = 30.0 * 30.0;
+    auto cerca = [&](const Affine& xf, const std::vector<std::array<double, 3>>& js) { for (const auto& j : js) { const double dx = xf.b[0] - j[0], dy = xf.b[1] - j[1], dz = xf.b[2] - j[2]; if (dx * dx + dy * dy + dz * dz < kMano) return true; } return false; };
+    std::vector<std::array<double, 3>> mias; for (const auto& pt : self.parts) if (pt) mias.push_back({pt->b[0], pt->b[1], pt->b[2]});
+    arma_out_ok_ = false; Light luz{}; bool hayLuz = false;
+    for (auto& o : pending_.objects) if (cerca(o.xf, mias)) {
+      arma_out_ = mission_->models[o.model].name; arma_out_ok_ = true; luz = o.light; hayLuz = true; if (gir_mi_fin_.load() > 0) girTizna(o.light, girNegro(gir_mi_fin_.load())); if (o.draw_flags & 0x10u) arma_flash_t_ = nowSeconds();
+      for (int i = 0; i < 9; ++i) arma_out_xf_[std::size_t(i)] = float(o.xf.a[std::size_t(i)]);
+      for (int i = 0; i < 3; ++i) arma_out_xf_[std::size_t(9 + i)] = float(o.xf.b[std::size_t(i)]);
+      {
+        double dm = 1e18; std::size_t pk = 0; for (std::size_t k = 0; k < self.parts.size(); ++k) if (self.parts[k]) { const double d = dist2(*self.parts[k], o.xf); if (d < dm) { dm = d; pk = k; } }
+        Affine inv; if (self.parts.size() > pk && self.parts[pk] && afInv(*self.parts[pk], inv)) { arma_rel_ = afCompon(inv, o.xf); arma_rel_k_ = pk; arma_rel_nombre_ = arma_out_; arma_rel_ok_ = true;
+          std::uint32_t w = 0; if (ram_.size() >= 0x200000) std::memcpy(&w, ram_.data() + 0x12d880, 4); arma_rel_id_ = w; }
+      }
+      break;
+    }
+    std::erase_if(pending_.objects, [&](const ObjectPose& o) { if (!cerca(o.xf, mar_juntas_quitadas_)) return false; if (!hayLuz) { luz = o.light; hayLuz = true; } return true; });
+    std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net();
+    const double now = nowSeconds(); const std::string mis = fogKey(mission_->name);
+    for (const auto& [id, r] : N.remotes()) {
+      if (now - r.when > 0.7 || std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0) continue;
+
+      auto& ar = armas_rem_[id];
+      if (r.hayArma && (r.armaFlags & 1u) && (!ar.shots_ok || envC("SF3O_MJ_FOGONAZO_FIJO"))) ar.flash = now;
+      if (r.hayArma) {
+        if (ar.shots_ok) {
+          const int n = int(std::uint8_t(r.armaShots - ar.shots));
+          if (n > 0 && n <= 8 && !envC("SF3O_MJ_FOGONAZO_FIJO")) ar.flash = now;
+          if (n > 0 && n <= 8 && r.h.present & 1u && r.arma[0]) {
+            std::lock_guard<std::mutex> g(online_hit_mtx_);
+            for (int q = 0; q < std::min(n, 3) && online_tiros_.size() < 24; ++q) online_tiros_.push_back({std::string(r.arma, strnlen(r.arma, sizeof r.arma)), {std::int32_t(sf3_lround(r.parts[9])), std::int32_t(sf3_lround(-r.parts[10])), std::int32_t(sf3_lround(r.parts[11]))}});
+          }
+        }
+        ar.shots = r.armaShots; ar.shots_ok = true;
+      }
+      if (r.hayArma) {
+        const Affine W = afDe(r.armaXf.data()); double dm = 1e18; std::size_t pk = 0;
+        for (std::size_t k = 0; k < r.h.nparts && k < 32; ++k) if (r.h.present & (1u << k)) { const double dx = r.parts[k * 12 + 9] - W.b[0], dy = r.parts[k * 12 + 10] - W.b[1], dz = r.parts[k * 12 + 11] - W.b[2]; const double d = dx * dx + dy * dy + dz * dz; if (d < dm) { dm = d; pk = k; } }
+        Affine inv; if (dm < 1e17 && afInv(afDe(&r.parts[pk * 12]), inv)) { ar.rel = afCompon(inv, W); ar.k = pk; ar.nombre.assign(r.arma, strnlen(r.arma, sizeof r.arma)); ar.t = now; }
+      }
+      if (now - ar.t > 0.4 || ar.nombre.empty() || ar.k >= r.h.nparts || !(r.h.present & (1u << ar.k))) continue;
+      const std::string& nm = ar.nombre;
+      std::size_t mi = mission_->models.size(); for (std::size_t k = 0; k < mission_->models.size(); ++k) if (mission_->models[k].name == nm) { mi = k; break; }
+      if (mi == mission_->models.size()) continue;
+      Affine P = afDe(&r.parts[ar.k * 12]);
+      if (!r.prev.empty() && r.when > r.prev_when && (r.prev_present & (1u << ar.k))) {
+        const double t = std::clamp((now - r.when) / (r.when - r.prev_when), 0.0, 1.0);
+        for (int i = 0; i < 12; ++i) { const double c = r.parts[ar.k * 12 + std::size_t(i)], p0 = r.prev[ar.k * 12 + std::size_t(i)]; const double v = p0 + (c - p0) * t; if (i < 9) P.a[std::size_t(i)] = v; else P.b[std::size_t(i - 9)] = v; }
+      }
+      const Affine A = afCompon(P, ar.rel);
+      Light lz = hayLuz ? luz : (!self.lights.empty() ? self.lights[0] : Light{});
+      for (const auto& ac : pending_.actors) if (ac.a0 == (0xf0000000u | (id & 0xffffu)) && ar.k < ac.lights.size()) { lz = ac.lights[ar.k]; break; }
+      pending_.objects.push_back(ObjectPose{0xf1000000u | (id & 0xffffu), mi, A, 0, lz, (now - ar.flash < ((ar.shots_ok && !envC("SF3O_MJ_FOGONAZO_FIJO")) ? 0.05 : 0.10)) ? 0x10u : 0u});
+    }
+    girObjetos(now);
+  }
+  void onlineSnapshot() {
+    if (static std::uint64_t ud0 = 0; envC("SF3O_DISPARO_LOG") && field_count_ >= ud0 + 250) { ud0 = field_count_; std::fprintf(log, "multijugador: foto? red %d dos %d rep %d ok %d mision %d\n", int(on_net_play_.load()), int(two_player_.load()), int(on_rep_play_.load()), int(online::net().ok()), mission_ ? 1 : 0); }
+    if (on_net_play_.load() || (two_player_.load() && !on_rep_play_.load())) return;
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    auto& N = online::net();
+    onlineOpen();
+    if (!N.ok() || !mission_) return;
+    const double now = nowSeconds();
+    const std::string mis = fogKey(mission_->name);
+    online_mis_ = mis;
+    std::uint32_t mine = 0;
+
+    if (ram_.size() >= 0x200000) {
+      std::uint32_t act = 0; std::memcpy(&act, ram_.data() + 0x12d890, 4);
+      if ((act >> 24) == 0x80u && (act & 0x1fffffu) + 0x13a0 <= ram_.size()) std::memcpy(&mine, ram_.data() + (act & 0x1fffffu) + 0x139c, 4);
+      if ((mine >> 24) != 0x80u) std::memcpy(&mine, ram_.data() + 0x12d7d4, 4);
+    }
+    const ActorPose* self = nullptr;
+    if (on_rep_play_.load() && ram_.size() >= 0x200000) {
+
+      auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; if ((a & 0x1fffffu) + 4 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 4); return v; };
+      auto posDe = [&](std::uint32_t slot, double* o) { const std::uint32_t per = r32(slot); if ((per >> 24) != 0x80u) return false; const std::uint32_t pp = r32(per + 0xcu); if ((pp >> 24) != 0x80u) return false; o[0] = double(std::int32_t(r32(pp))); o[1] = double(std::int32_t(r32(pp + 4))); o[2] = double(std::int32_t(r32(pp + 8))); return true; };
+      double p1[3], p2[3]; const bool h1 = posDe(0x8012d79cu, p1), h2 = posDe(0x8012dd30u, p2);
+      if (h1) { mi_p1_[0] = p1[0]; mi_p1_[1] = -p1[1]; mi_p1_[2] = p1[2]; }
+      if (h2 && !modoMarionetas()) std::erase_if(pending_.actors, [&](const ActorPose& a) { const Affine* r = rootOf(a); return r && (r->b[0] - p2[0]) * (r->b[0] - p2[0]) + (r->b[2] - p2[2]) * (r->b[2] - p2[2]) < 400.0 * 400.0; });
+      if (h1) { double best = modoMarionetas() ? 90.0 * 90.0 : 500.0 * 500.0;
+        for (const auto& a : pending_.actors) if (const Affine* r = rootOf(a)) { const double d2 = (r->b[0] - p1[0]) * (r->b[0] - p1[0]) + (r->b[2] - p1[2]) * (r->b[2] - p1[2]); if (d2 < best) { best = d2; self = &a; } } }
+      if (static std::uint64_t ul = 0; field_count_ >= ul + 250) { ul = field_count_; std::fprintf(log, "multijugador: REPLICAS: propio %s, personajes dibujados %zu, J1 %s %.0f %.0f %.0f, replicas %zu\n", self ? mission_->models[self->model].name.c_str() : "NO", pending_.actors.size(), h1 ? "si" : "no", p1[0], p1[1], p1[2], N.remotes().size());
+        for (const auto& a : pending_.actors) { const Affine* r = rootOf(a); std::fprintf(log, "   personaje %s a0 %08x piezas %zu en %.0f %.0f %.0f\n", mission_->models[a.model].name.c_str(), a.a0, a.parts.size(), r ? r->b[0] : 0.0, r ? r->b[1] : 0.0, r ? r->b[2] : 0.0); }
+        for (const auto& ra : pending_actors_) { const auto mi = identifyModel(ra.a0); std::fprintf(log, "   crudo %08x tramo %d piezas %zu modelo %s\n", ra.a0, ra.seg, ra.parts.size(), mi ? mission_->models[*mi].name.c_str() : "?"); } }
+    } else
+    for (const auto& a : pending_.actors) if (a.a0 == mine) { self = &a; break; }
+
+    if (self) { mj_loc_lights_ = self->lights; mj_loc_ok_ = false; }
+    if (on_mj_.load() && self && !envC("SF3O_MJ_VER_GUARDIAS")) { ActorPose s0 = *self; pending_.actors.clear(); pending_.actors.push_back(std::move(s0)); self = &pending_.actors[0]; }
+    if (static FILE* pl = envC("SF3O_POSELOG") ? std::fopen("poses.txt", "w") : nullptr; pl && self) {
+      std::fprintf(pl, "F %llu %s\n", (unsigned long long)field_count_, mission_->models[self->model].name.c_str());
+      if (ram_.size() >= 0x200000) { auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; if ((a & 0x1fffffu) + 4 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 4); return v; };
+        const std::uint32_t pq = r32(r32(0x8012d79cu) + 0xcu); std::fprintf(pl, "J %d %d %d %.1f\n", std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)), pending_.aim_yaw); }
+      if (arma_rel_ok_) { std::fprintf(pl, "W %zu %s", arma_rel_k_, arma_rel_nombre_.c_str()); for (double v : arma_rel_.a) std::fprintf(pl, " %.5f", v); for (double v : arma_rel_.b) std::fprintf(pl, " %.2f", v); std::fprintf(pl, "\n"); }
+      for (std::size_t k = 0; k < self->parts.size(); ++k)
+        if (self->parts[k]) { std::fprintf(pl, "P %zu", k); for (double v : self->parts[k]->a) std::fprintf(pl, " %.5f", v); for (double v : self->parts[k]->b) std::fprintf(pl, " %.2f", v); std::fprintf(pl, "\n"); }
+    }
+    if (static int nh = 0; envC("SF3O_DIAG_HUESOS") && self && ram_.size() >= 0x200000 && (field_count_ % 100) == 0 && nh++ < 6) {
+      auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; if ((a & 0x1fffffu) + 4 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 4); return v; };
+      auto r16 = [&](std::uint32_t a) { std::int16_t v = 0; if ((a & 0x1fffffu) + 2 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 2); return v; };
+      const std::uint32_t per = r32(0x8012d79cu), ob = r32(per + 8u), hs = r32(ob + 0x18u);
+      for (std::size_t k = 0; k < self->parts.size() && k < 15; ++k) { const std::uint32_t h = r32(hs + 4u * std::uint32_t(k));
+        if (!self->parts[k] || (h >> 24) != 0x80u) continue; const auto& A = *self->parts[k];
+        std::fprintf(log, "hueso %zu: pieza a %.3f %.3f %.3f / %.3f %.3f %.3f / %.3f %.3f %.3f b %.1f %.1f %.1f | hueso m %d %d %d / %d %d %d / %d %d %d t %d %d %d\n", k,
+          A.a[0], A.a[1], A.a[2], A.a[3], A.a[4], A.a[5], A.a[6], A.a[7], A.a[8], A.b[0], A.b[1], A.b[2],
+          r16(h), r16(h + 2), r16(h + 4), r16(h + 6), r16(h + 8), r16(h + 10), r16(h + 12), r16(h + 14), r16(h + 16), int(r32(h + 0x14)), int(r32(h + 0x18)), int(r32(h + 0x1c))); }
+    }
+    static int ndg = 0; if (static const bool dg = envC("SF3O_DIAG_ARMA") != nullptr; dg && self && (++ndg % 40) == 0) {
+      for (const auto& o : pending_.objects) { double dm = 1e18; int pk = -1;
+        for (std::size_t k = 0; k < self->parts.size(); ++k) if (self->parts[k]) { const double d = std::sqrt(dist2(*self->parts[k], o.xf)); if (d < dm) { dm = d; pk = int(k); } }
+        if (dm < 200) std::fprintf(log, "arma? %s a0 %08x flags %x a %.0f de la pieza %d\n", mission_->models[o.model].name.c_str(), o.a0, o.draw_flags, dm, pk); }
+    }
+    const bool mjLocal = envC("SF3O_MINIJUEGO") != nullptr;
+    if (!self && ((on_rep_play_.load() && modoMarionetas()) || mjLocal) && !ult_pose_.empty() && ram_.size() >= 0x200000 && (++online_frame_ % 2) == 0) {
+
+      auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; if ((a & 0x1fffffu) + 4 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 4); return v; };
+      auto r16 = [&](std::uint32_t a) { std::int16_t v = 0; if ((a & 0x1fffffu) + 2 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 2); return v; };
+      const std::uint32_t per = r32(0x8012d79cu), ob = (per >> 24) == 0x80u ? r32(per + 8u) : 0u, hs = (ob >> 24) == 0x80u ? r32(ob + 0x18u) : 0u;
+      if ((hs >> 24) == 0x80u) {
+        auto pz = ult_pose_; std::uint32_t present = 0;
+        for (std::size_t k = 0; k < pz.size() && k < 15; ++k) { const std::uint32_t h = r32(hs + 4u * std::uint32_t(k)); if ((h >> 24) != 0x80u) continue;
+          for (int i = 0; i < 9; ++i) pz[k][std::size_t(i)] = float(r16(h + 2u * std::uint32_t(i))) / 4096.0f;
+          for (int i = 0; i < 3; ++i) pz[k][std::size_t(9 + i)] = float(std::int32_t(r32(h + 0x14u + 4u * std::uint32_t(i))));
+          present |= 1u << k; }
+        if (present) {
+          { std::size_t k0 = 0; while (k0 < pz.size() && !(present & (1u << k0))) ++k0;
+            if (k0 < pz.size()) { shot_o_[0] = double(pz[k0][9]); shot_o_[1] = double(pz[k0][10]); shot_o_[2] = double(pz[k0][11]); shot_o_t_ = now; } }
+          if (static const bool dr = envC("SF3O_DIAG_RUMBO") != nullptr; dr && field_count_ % 100u == 0u && !pz.empty() && (present & 1u)) { const auto& q = pz[0]; const double k = 4096.0 / 6.283185307179586;
+            std::fprintf(log, "RUMBO raiz (huesos): c0 %.0f c1 %.0f c2 %.0f f0 %.0f f1 %.0f f2 %.0f\n", std::atan2(q[0], q[6]) * k, std::atan2(q[1], q[7]) * k, std::atan2(q[2], q[8]) * k, std::atan2(q[0], q[2]) * k, std::atan2(q[3], q[5]) * k, std::atan2(q[6], q[8]) * k); }
+          std::uint32_t w = 0; std::memcpy(&w, ram_.data() + 0x12d880, 4);
+          if (arma_rel_ok_ && w == arma_rel_id_ && arma_rel_k_ < pz.size() && (present & (1u << arma_rel_k_))) {
+            const Affine A = afCompon(afDe(pz[arma_rel_k_].data()), arma_rel_); std::array<float, 12> xf{};
+            for (int i = 0; i < 9; ++i) xf[std::size_t(i)] = float(A.a[std::size_t(i)]); for (int i = 0; i < 3; ++i) xf[std::size_t(9 + i)] = float(A.b[std::size_t(i)]);
+            N.sendPose(ult_pose_model_, mis, pz, present, arma_rel_nombre_, &xf, ((now - arma_flash_t_ < 0.12) ? 1 : 0) | (envC("SF3O_MJ_SIN_BITS_MOV") ? 0 : (mj_mov_bits_.load() & 3) << 1), shot_seq_);
+          } else N.sendPose(ult_pose_model_, mis, pz, present);
+          if (on_mj_.load() && !envC("SF3O_MJ_SIN_VERPROPIO_LOCAL") && !mjManoJuego()) {
+            std::size_t mi = mission_->models.size(); for (std::size_t q = 0; q < mission_->models.size(); ++q) if (mission_->models[q].name == ult_pose_model_) { mi = q; break; }
+            if (mi < mission_->models.size()) {
+              ActorPose lp; lp.a0 = 0xf0ee0001u; lp.model = mi; lp.id = 0xf00d00ee00000001ull; lp.parts.assign(pz.size(), std::nullopt);
+              const Light l0 = mj_loc_lights_.empty() ? Light{} : mj_loc_lights_[0]; lp.lights.assign(pz.size(), l0);
+              for (std::size_t q = 0; q < pz.size(); ++q) if (present & (1u << q)) { Affine A; for (int i = 0; i < 9; ++i) A.a[std::size_t(i)] = pz[q][std::size_t(i)]; for (int i = 0; i < 3; ++i) A.b[std::size_t(i)] = pz[q][std::size_t(9 + i)]; lp.parts[q] = A; if (q < mj_loc_lights_.size()) lp.lights[q] = mj_loc_lights_[q]; }
+              mj_loc_ = std::move(lp); mj_loc_ok_ = true; } }
+          if (static int nl = 0; nl++ < 3) std::fprintf(log, "multijugador: mi postura sale de mis huesos (no se dibuja mi personaje)\n");
+        }
+      }
+    }
+    if (!self && on_mj_.load() && mj_loc_ok_ && mjManoJuego()) mj_loc_ok_ = false;
+    if (!self && on_mj_.load() && mj_loc_ok_ && !envC("SF3O_MJ_SIN_VERPROPIO_LOCAL")) { pending_.actors.clear(); pending_.actors.push_back(mj_loc_); if (static int nl2 = 0; nl2++ < 3) std::fprintf(log, "multijugador: dibujo mi personaje desde mis huesos (el juego no lo dibuja)\n"); }
+    if (self) if (const Affine* r0 = rootOf(*self)) { shot_o_[0] = r0->b[0]; shot_o_[1] = r0->b[1]; shot_o_[2] = r0->b[2]; shot_o_t_ = now; }
+    if (static const bool mdg = envC("SF3O_MJ_MUERTE_DIAG") != nullptr; mdg && on_mj_.load() && ((N.estado_bits_ & 0x80000000u) || field_count_ < mj_diag_hasta_)) { if (N.estado_bits_ & 0x80000000u) mj_diag_hasta_ = field_count_ + 12;
+      float hy = 1e30f, ly = -1e30f; if (self) for (const auto& p : self->parts) if (p) { hy = std::min(hy, float(p->b[1])); ly = std::max(ly, float(p->b[1])); }
+      double px = 0, pz = 0; if (self && !self->parts.empty() && self->parts[0]) { px = self->parts[0]->b[0]; pz = self->parts[0]->b[2]; }
+      std::fprintf(log, "MJ muerte diag: dibujado %d alto %.0f bajo %.0f (altura %.0f) en %.0f %.0f [campo %llu]\n", self ? 1 : 0, double(hy), double(ly), double(ly - hy), px, pz, (unsigned long long)field_count_); }
+    if (self && (++online_frame_ % 2) == 0) {
+      std::vector<std::array<float, 12>> parts(std::min<std::size_t>(self->parts.size(), std::size_t(online::kMaxParts)));
+      std::uint32_t present = 0;
+      for (std::size_t k = 0; k < parts.size(); ++k)
+        if (self->parts[k]) {
+          for (int i = 0; i < 9; ++i) parts[k][std::size_t(i)] = float(self->parts[k]->a[std::size_t(i)]);
+          for (int i = 0; i < 3; ++i) parts[k][std::size_t(9 + i)] = float(self->parts[k]->b[std::size_t(i)]);
+          present |= 1u << k;
+        }
+      ult_pose_ = parts; ult_pose_present_ = present; ult_pose_model_ = mission_->models[self->model].name; ult_pose_t_ = now;
+      if (static const bool dr = envC("SF3O_DIAG_RUMBO") != nullptr; dr && field_count_ % 100u == 0u && (present & 1u)) { const auto& q = parts[0]; const double k = 4096.0 / 6.283185307179586;
+        std::fprintf(log, "RUMBO raiz: c0 %.0f c1 %.0f c2 %.0f f0 %.0f f1 %.0f f2 %.0f\n", std::atan2(q[0], q[6]) * k, std::atan2(q[1], q[7]) * k, std::atan2(q[2], q[8]) * k, std::atan2(q[0], q[2]) * k, std::atan2(q[3], q[5]) * k, std::atan2(q[6], q[8]) * k); }
+      ult_pose_p1_[0] = mi_p1_[0]; ult_pose_p1_[1] = mi_p1_[1]; ult_pose_p1_[2] = mi_p1_[2];
+      if (arma_out_ok_) N.sendPose(mission_->models[self->model].name, mis, parts, present, arma_out_, &arma_out_xf_, ((now - arma_flash_t_ < 0.12) ? 1 : 0) | (envC("SF3O_MJ_SIN_BITS_MOV") ? 0 : (mj_mov_bits_.load() & 3) << 1), shot_seq_);
+      else N.sendPose(mission_->models[self->model].name, mis, parts, present);
+    }
+    N.poll(now);
+    for (const auto& c : N.takeCosas()) {
+      if (std::strncmp(c.mission, mis.c_str(), sizeof c.mission) != 0) continue;
+      std::lock_guard<std::mutex> g(online_hit_mtx_); if (online_cosas_.size() < 64) online_cosas_.push_back(c);
+    }
+    for (const auto& b : N.takeBooms()) {
+      if (std::strncmp(b.mission, mis.c_str(), sizeof b.mission) != 0) continue;
+      std::lock_guard<std::mutex> g(online_hit_mtx_); if (online_booms_.size() < 16) online_booms_.push_back(b);
+    }
+    for (const auto& m : N.takeHits()) {
+      if (lmsPartida()) {
+        std::fprintf(log, "multijugador: empujon de %08x\n", m.shooter); if (fin_t0_.load() <= 0 && !yoEliminado() && (N.estado_bits_ & 0x80000000u) == 0) N.marca(m.shooter, 0);
+        std::lock_guard<std::mutex> g(gir_mtx_); if (gir_empujon_.size() < 4) gir_empujon_.push_back({double(m.pos[0]), double(m.pos[1]), double(m.pos[2])}); continue; }
+      std::lock_guard<std::mutex> g(online_hit_mtx_);
+      if (online_hits_.size() < 8) { OnlineHit h{int(m.damage), {double(m.dir[0]), double(m.dir[1]), double(m.dir[2])}, m.shooter, modoMarionetas() && m.dir[0] >= 1.f && m.dir[0] < 256.f ? int(m.dir[0]) : 17, -1};
+        if (on_mj_.load() && (m.dir[0] == 16.f || m.dir[0] == 121.f) && m.dir[2] == 1.f) { h.codigo = int(m.dir[0]); h.hayP = true; }
+        if (modoMarionetas() && (m.pos[0] != 0.f || m.pos[1] != 0.f || m.pos[2] != 0.f)) { h.hayP = true; h.p[0] = m.pos[0]; h.p[1] = m.pos[1]; h.p[2] = m.pos[2]; }
+        if (on_mj_.load() && h.codigo == 17 && !h.hayP) { const double dl = std::hypot(double(m.dir[0]), double(m.dir[1]), double(m.dir[2])); if (dl > 0.9 && dl < 1.1) { h.rayo = true; for (int i = 0; i < 3; ++i) h.o[i] = m.pos[i]; } }
+        if (on_mj_.load() && h.rayo) h.arma = m.arma & 63;
+        if (on_mj_.load() && h.rayo && m.codigo > 0 && m.codigo < 256) h.codigo = int(m.codigo);
+        online_hits_.push_back(h); }
+      online_last_hit_ = now; online_last_shooter_ = m.shooter;
+      online_last_arma_ = m.arma & 0xff; online_last_modo_ = m.dir[0] == 121.f ? 2 : (m.arma & 0x100) ? 1 : 0;
+    }
+    if (static std::uint64_t ud = 0; envC("SF3O_DISPARO_LOG") && field_count_ >= ud + 250) { ud = field_count_; std::fprintf(log, "multijugador: tiro? propio %d apuntado %d marionetas %d mision %s\n", self ? 1 : 0, int(pending_.aim_valid), int(modoMarionetas()), mis.c_str()); }
+    if (!modoMarionetas()) {
+    if (pending_.aim_valid && now - shot_o_t_ < 2.0) onlineShot(shot_o_, mis, now);
+    if (on_mj_.load()) mjCabezaApuntada(now - shot_o_t_ < 2.0 ? shot_o_ : nullptr, mis, now);
+    onlineRespawn(now);
+    }
+    girTick(mis, now, self);
+    demoPiensa(mis, now);
+    if (static const char* gp = envC("SF3O_GOLPE_PRUEBA"); gp) {
+      static std::uint64_t f0 = field_count_;
+      std::string t(gp); std::size_t p = 0;
+      while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size();
+        const std::uint64_t f = std::uint64_t(std::atof(t.substr(p, q - p).c_str()) * 50 + 0.5);
+        static std::set<std::uint64_t> done;
+        if (field_count_ >= f && !done.count(f)) { done.insert(f); std::lock_guard<std::mutex> g(online_hit_mtx_); online_hits_.push_back({45, {0, 0, 1}}); online_last_hit_ = now; std::fprintf(log, "multijugador (prueba): golpe falso\n"); }
+        p = q + 1; }
+      static std::uint64_t lastLog = 0; if (field_count_ >= lastLog + 250) { lastLog = field_count_; std::fprintf(log, "multijugador (prueba): campo %llu\n", (unsigned long long)field_count_); }
+      (void)f0;
+    }
+
+    if (on_rep_play_.load() && modoMarionetas()) {
+      rep_lock_ok_ = false;
+
+      if (static const bool dibJuego = envC("SF3O_MARIONETAS_DIBUJO_JUEGO") != nullptr; dibJuego) return;
+      const ActorPose selfM = self ? *self : ActorPose{};
+      mar_juntas_quitadas_.clear();
+      for (const auto& a : pending_.actors) if (&a != self) for (const auto& pt : a.parts) if (pt) mar_juntas_quitadas_.push_back({pt->b[0], pt->b[1], pt->b[2]});
+      std::vector<ActorPose> quedan; if (self) quedan.push_back(selfM);
+      mar_hay_propio_ = self != nullptr;
+      int nr = 0;
+      for (const auto& [id, r] : N.remotes()) {
+        if (now - r.when > 0.7 || !r.h.nparts) continue;
+        if (std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0) continue;
+        const std::string mname(r.h.model, strnlen(r.h.model, sizeof r.h.model));
+        std::size_t mi = mission_->models.size();
+        for (std::size_t k = 0; k < mission_->models.size(); ++k) if (mission_->models[k].name == mname) { mi = k; break; }
+        if (mi == mission_->models.size()) continue;
+        ActorPose rp; rp.a0 = 0xf0000000u | (id & 0xffffu); rp.model = mi; rp.id = 0xf00d000000000000ull | id;
+        rp.parts.assign(r.h.nparts, std::nullopt);
+        rp.lights.assign(r.h.nparts, !selfM.lights.empty() ? selfM.lights[0] : Light{});
+        double t = 1.0;
+        if (!r.prev.empty() && r.when > r.prev_when) t = std::clamp((now - r.when) / (r.when - r.prev_when), 0.0, 1.0);
+        for (std::size_t k = 0; k < r.h.nparts; ++k)
+          if (r.h.present & (1u << k)) {
+            Affine A; const bool lerp = t < 1.0 && (r.prev_present & (1u << k));
+            auto v = [&](std::size_t i) { const float c = r.parts[k * 12 + i]; return lerp ? double(r.prev[k * 12 + i]) + (double(c) - double(r.prev[k * 12 + i])) * t : double(c); };
+            for (int i = 0; i < 9; ++i) A.a[std::size_t(i)] = v(std::size_t(i));
+            for (int i = 0; i < 3; ++i) A.b[std::size_t(i)] = v(std::size_t(9 + i));
+            rp.parts[k] = A;
+            if (k < selfM.lights.size()) rp.lights[k] = selfM.lights[k];
+          }
+        quedan.push_back(std::move(rp)); ++nr;
+      }
+      if (static std::uint64_t ul = 0; field_count_ >= ul + 500) { ul = field_count_; std::fprintf(log, "multijugador: MARIONETAS: dibujo %d posturas recibidas (el juego tenia %zu personajes)\n", nr, pending_.actors.size()); }
+      pending_.actors = std::move(quedan);
+      mar_reemplazo_ = true;
+      return;
+    }
+    if ((on_rep_play_.load() || on_mj_.load()) && (self || now - shot_o_t_ < 2.0)) {
+      bool ok = false; std::int32_t bp[3] = {0, 0, 0};
+      Affine meSolo; if (!self) { meSolo.b[0] = shot_o_[0]; meSolo.b[1] = shot_o_[1]; meSolo.b[2] = shot_o_[2]; }
+      if (const Affine* me = self ? rootOf(*self) : &meSolo) {
+        constexpr double k2pi = 6.283185307179586 / 4096.0;
+        const double yw = pending_.aim_yaw * k2pi; double bestS = 1e18;
+        const bool mantener = rep_lock_r1_.load(); std::uint32_t elegido = 0;
+        const bool nuevoR1 = mantener && !mj_r1_prev_; if (!mantener && mj_r1_prev_) { mj_lock_suelto_t_ = now; } mj_r1_prev_ = mantener;
+        const int myTeam = N.inRoom() ? mjMiEquipo() : -1;
+        static const bool dlk = envC("SF3O_MJ_LOCKDIAG") != nullptr;
+        if (static bool pr = false; dlk && (pr != mantener)) { pr = mantener; std::fprintf(log, "MJ R1 %d cur %08x [campo %llu]\n", int(mantener), mj_lock_cur_, (unsigned long long)field_count_); }
+        auto porque = [&](std::uint32_t id, const char* m) { if (dlk && mantener && id == mj_lock_cur_) std::fprintf(log, "MJ fijado perdido: %s [campo %llu]\n", m, (unsigned long long)field_count_); };
+        for (const auto& [id, r] : N.remotes()) {
+          if (now - r.when > ((mantener && id == mj_lock_cur_) ? 3.0 : 1.0) || !r.h.nparts || !(r.h.present & 1u)) { porque(id, "sin postura"); continue; }
+          if (std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0) { porque(id, "mision"); continue; }
+          if (static std::set<std::uint64_t> vistos; vistos.insert((std::uint64_t(id) << 8) | std::uint64_t(N.equipoOf(id) & 0xff)).second) std::fprintf(log, "MJ equipos: yo %d (sala %d), %08x equipo %d -> %s\n", myTeam, int(N.inRoom()), id, N.equipoOf(id), myTeam > 0 && N.equipoOf(id) == myTeam ? "companero (no se fija)" : "rival");
+          if (static const bool dr = envC("SF3O_DIAG_RUMBO") != nullptr; dr && field_count_ % 100u == 0u && r.parts.size() >= 12) { const float* q = r.parts.data(); const double k = 4096.0 / 6.283185307179586;
+            std::fprintf(log, "RUMBO raiz de %08x: c0 %.0f c1 %.0f c2 %.0f f0 %.0f f1 %.0f f2 %.0f\n", id, std::atan2(q[0], q[6]) * k, std::atan2(q[1], q[7]) * k, std::atan2(q[2], q[8]) * k, std::atan2(q[0], q[2]) * k, std::atan2(q[3], q[5]) * k, std::atan2(q[6], q[8]) * k); }
+          if (myTeam > 0 && N.equipoOf(id) == myTeam) continue;
+          if (mjMuerto(N, id, r, now)) { porque(id, "muerto"); continue; }
+          const double v[3] = {r.parts[9] - me->b[0], r.parts[10] - me->b[1], r.parts[11] - me->b[2]};
+          const double dh = std::hypot(v[0], v[2]), dd = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+          if (dd < 1.0 || dd > 6000.0) { porque(id, "distancia"); continue; }
+          double da = std::atan2(v[0], v[2]) - yw; while (da > 3.14159265) da -= 6.2831853; while (da < -3.14159265) da += 6.2831853;
+          const bool sigue = mantener && id == mj_lock_cur_;
+          if (!sigue && envC("SF3O_MJ_CONO") && std::fabs(da) > 75.0 * 3.14159265 / 180.0) continue;
+          const double o[3] = {me->b[0], me->b[1], me->b[2]}, d[3] = {v[0] / dd, v[1] / dd, v[2] / dd};
+          if (rayoSalas(o, d, dd) < dd - 60.0) { if (!sigue) continue; if (mj_lock_pared_t_ == 0.0) mj_lock_pared_t_ = now; if (now - mj_lock_pared_t_ > 0.6) { porque(id, "pared"); continue; } }
+          else if (sigue) mj_lock_pared_t_ = 0.0;
+          const double sc = sigue ? -1.0 : dd + ((nuevoR1 && id == mj_lock_ultimo_ && now - mj_lock_suelto_t_ < 1.5) ? 1e7 : 0.0); (void)dh; (void)da;
+          if (sc < bestS && !envC("SF3O_MJ_MIRA_FIJADO_VIEJA")) {
+
+            bestS = sc; ok = true; elegido = id;
+            rep_lock_mov_ = r.hayArma ? int((r.armaFlags >> 1) & 3u) : 0;
+            double t = 1.0; if (!r.prev.empty() && r.when > r.prev_when) t = std::clamp((now - r.when) / (r.when - r.prev_when), 0.0, 1.0);
+            auto ip = [&](std::size_t k, std::size_t i) { const double c = r.parts[k * 12 + i]; return (t < 1.0 && (r.prev_present & (1u << k)) && r.prev.size() > k * 12 + i) ? double(r.prev[k * 12 + i]) + (c - double(r.prev[k * 12 + i])) * t : c; };
+            const std::size_t k13 = (r.h.nparts > 13 && (r.h.present & (1u << 13))) ? 13u : 0u;
+            for (int q = 0; q < 3; ++q) { bp[q] = std::int32_t(sf3_lround(ip(0, std::size_t(9 + q)))); rep_lock_cab_[q] = std::int32_t(sf3_lround(ip(k13, std::size_t(9 + q)))); }
+            if (static const bool pd = envC("SF3O_MJ_PIEZAS_DIAG") != nullptr; pd && field_count_ % 50 == 0) { std::fprintf(log, "MJ piezas del blanco (t %.2f):", t);
+              for (std::size_t k = 0; k < r.h.nparts; ++k) if (r.h.present & (1u << k)) std::fprintf(log, " %zu:(%.0f %.0f %.0f)", k, double(r.parts[k * 12 + 9]), double(r.parts[k * 12 + 10]), double(r.parts[k * 12 + 11]));
+              std::fprintf(log, " modelo %s\n", r.h.model); }
+          } else if (sc < bestS) { bestS = sc; ok = true; elegido = id; bp[0] = std::int32_t(r.parts[9]); bp[1] = std::int32_t(r.parts[10]); bp[2] = std::int32_t(r.parts[11]);
+            std::size_t hk = 0; { auto it = mj_cab_pieza_.find(id); if (it != mj_cab_pieza_.end() && it->second < r.h.nparts && (r.h.present & (1u << it->second))) hk = it->second;
+              else { float hy = 1e30f; for (std::size_t k = 0; k < r.h.nparts; ++k) if ((r.h.present & (1u << k)) && r.parts[k * 12 + 10] < hy) { hy = r.parts[k * 12 + 10]; hk = k; } if ((r.h.present & 0x3fffffffu) == ((1u << r.h.nparts) - 1u)) mj_cab_pieza_[id] = hk; } }
+            for (int q = 0; q < 3; ++q) rep_lock_cab_[q] = std::int32_t(r.parts[hk * 12 + 9 + q]); }
+        }
+        rep_me_[0] = std::int32_t(me->b[0]); rep_me_[1] = std::int32_t(me->b[1]); rep_me_[2] = std::int32_t(me->b[2]);
+        if (elegido != mj_lock_cur_) mj_lock_pared_t_ = 0.0;
+        if (nuevoR1) std::fprintf(log, "MJ R1 pulsado: elegido %08x ultimo %08x soltado hace %.2f s [campo %llu]\n", elegido, mj_lock_ultimo_, now - mj_lock_suelto_t_, (unsigned long long)field_count_);
+        if (static std::uint32_t prevE = 0; elegido != prevE) { prevE = elegido; std::fprintf(log, "MJ blanco: %08x (R1 %d, nueva pulsacion %d) [campo %llu]\n", elegido, int(mantener), int(nuevoR1), (unsigned long long)field_count_); }
+        if (elegido && mantener) mj_lock_ultimo_ = elegido;
+        mj_lock_cur_ = mantener ? elegido : 0u;
+      }
+      for (int k = 0; k < 3; ++k) rep_lock_pos_[k] = bp[k];
+      rep_lock_ok_ = ok;
+      if (ok && g_mjProxPropio() && envC("SF3O_MJ_PREC_VIEJA")) {
+        const double dx = double(bp[0]) - double(rep_me_[0].load()), dy = double(bp[1]) - double(rep_me_[1].load()), dz = double(bp[2]) - double(rep_me_[2].load());
+        const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const double mv = std::sqrt((double(rep_me_[0].load()) - qm_x_) * (double(rep_me_[0].load()) - qm_x_) + (double(rep_me_[2].load()) - qm_z_) * (double(rep_me_[2].load()) - qm_z_));
+        double dyaw = std::fabs(pending_.aim_yaw - qm_yaw_); if (dyaw > 2048.0) dyaw = 4096.0 - dyaw;
+        if (mv > 8.0 || dyaw > 24.0 || qm_t_ == 0.0) qm_t_ = now;
+        qm_x_ = double(rep_me_[0].load()); qm_z_ = double(rep_me_[2].load()); qm_yaw_ = pending_.aim_yaw;
+        const double quiet = std::min(100.0, 100.0 * (now - qm_t_) / 6.0);
+        const double dterm = dist < 192.0 ? 100.0 : std::max(0.0, (2560.0 - dist) / 32.0);
+        mj_prec_ = int(std::clamp(dterm + quiet, 0.0, 100.0)); mj_prec_t_ = now;
+      }
+    }
+    if (on_mj_.load() && !envC("SF3O_MJ_SIN_ARMAS_REMOTAS")) { mar_reemplazo_ = true; mar_hay_propio_ = self != nullptr; mar_juntas_quitadas_.clear(); }
+    const ActorPose selfCopy = self ? *self : ActorPose{};
+    for (const auto& [id, r] : N.remotes()) {
+      if (now - r.when > 1.0) continue;
+      if (std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0) continue;
+      const std::string mname(r.h.model, strnlen(r.h.model, sizeof r.h.model));
+      std::size_t mi = mission_->models.size();
+      for (std::size_t k = 0; k < mission_->models.size(); ++k) if (mission_->models[k].name == mname) { mi = k; break; }
+      if (mi == mission_->models.size()) continue;
+      ActorPose rp;
+      rp.a0 = 0xf0000000u | (id & 0xffffu);
+      rp.model = mi;
+      rp.id = 0xf00d000000000000ull | id;
+      rp.parts.assign(r.h.nparts, std::nullopt);
+      rp.lights.assign(r.h.nparts, !selfCopy.lights.empty() ? selfCopy.lights[0] : Light{});
+
+      double t = 1.0;
+      if (!r.prev.empty() && r.when > r.prev_when) t = std::clamp((now - r.when) / (r.when - r.prev_when), 0.0, 1.0);
+      for (std::size_t k = 0; k < r.h.nparts; ++k)
+        if (r.h.present & (1u << k)) {
+          Affine A;
+          const bool lerp = t < 1.0 && (r.prev_present & (1u << k));
+          auto v = [&](std::size_t i) { const float c = r.parts[k * 12 + i]; return lerp ? double(r.prev[k * 12 + i]) + (double(c) - double(r.prev[k * 12 + i])) * t : double(c); };
+          for (int i = 0; i < 9; ++i) A.a[std::size_t(i)] = v(std::size_t(i));
+          for (int i = 0; i < 3; ++i) A.b[std::size_t(i)] = v(std::size_t(9 + i));
+          rp.parts[k] = A;
+          if (k < selfCopy.lights.size()) rp.lights[k] = selfCopy.lights[k];
+        }
+      pending_.actors.push_back(std::move(rp));
+    }
+    girCadaveres(now);
+  }
+#else
+
+ public:
+  static bool modoMarionetas() { return false; }
+  static bool g_mjProxPropio() { return false; }
+  std::atomic<bool> on_rep_play_{false}, on_mj_{false}, on_yo_fundido_{false};
+  std::atomic<int> mj_negro_{0};
+  std::atomic<int> on_cover_{0};
+  std::atomic<bool> rep_lock_ok_{false}, rep_lock_r1_{false};
+  std::atomic<int> mj_mov_bits_{0}, rep_lock_mov_{0};
+  std::atomic<std::int32_t> rep_lock_pos_[3] = {0, 0, 0}, rep_me_[3] = {0, 0, 0};
+  std::atomic<int> extra_n_{0}; std::atomic<std::int32_t> extra_pos_[6][2] = {};
+  std::atomic<int> mj_prec_{0}; std::atomic<double> mj_prec_t_{0.0};
+  bool losJuego(std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t) { return true; }
+  std::array<int, 3> salaEn(std::int32_t, std::int32_t, std::int32_t) { return {-1, -1, -1}; }
+  void drawMjMarcas() {}
+ private:
+
+#endif
+#ifdef SF3_MULTIJUGADOR
+
+  std::array<std::int16_t, 78> online_ammo_{}; bool online_ammo_valid_ = false; std::uint32_t online_weapon_ = 0;
+
+  double online_last_hit_ = -100, online_dead_since_ = -1;
+  int online_deaths_ = 0;
+  void onlineRespawn(double now) {
+    if (ram_.size() < 0x200000) return;
+    auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; if ((a & 0x1fffffu) + 4 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 4); return v; };
+    auto r16 = [&](std::uint32_t a) { std::int16_t v = 0; if ((a & 0x1fffffu) + 2 <= ram_.size()) std::memcpy(&v, ram_.data() + (a & 0x1fffffu), 2); return v; };
+    const std::uint32_t p1 = r32(0x8012d79cu);
+    if ((p1 >> 24) != 0x80u) return;
+    const std::uint32_t st = r32(p1 + 0x18u);
+    if ((st >> 24) != 0x80u) return;
+    const bool dead = r16(st + 6) <= 0 && r16(st + 8) <= 0;
+    if (!dead) { online_dead_since_ = -1; return; }
+
+    const bool porVidas = on_mj_.load() && on_vidas_.load() > 0 && mj_reloj_t0_.load() > 0;
+    if (now - online_last_hit_ > 5.0 && !(porVidas && online_dead_since_ < 0)) return;
+    if (online_dead_since_ < 0) {
+      online_dead_since_ = now; ++online_deaths_;
+      const std::uint32_t asesino = now - online_last_hit_ <= 5.0 ? online_last_shooter_ : online::net().me();
+      std::fprintf(log, "multijugador: muerto por %s (%d)\n", asesino == online::net().me() ? "mi cuenta" : "otro jugador", online_deaths_);
+      const bool ajeno = asesino != online::net().me(); const int armaM = ajeno ? online_last_arma_ : 0, modoM = ajeno ? online_last_modo_ : 0;
+      online::net().sendKill(asesino, armaM, modoM);
+      onlineScore(asesino, online::net().nameOf(asesino), online::net().name(), online::net().me(), armaM, modoM);
+    }
+    else if (!on_mj_.load() && now - online_dead_since_ > 15.0 && debug_cur_mission_.load() >= 0 && debug_mission_req_.load() < 0) {
+      debug_mission_req_ = debug_cur_mission_.load();
+      online_dead_since_ = now + 1000;
+      online_last_hit_ = -100;
+      std::fprintf(log, "multijugador: reaparecer (mision %d)\n", debug_cur_mission_.load());
+    }
+  }
+ public:
+
+  std::atomic<std::uint32_t> mj_cab_apunto_{0}; std::atomic<double> mj_cab_apunto_t_{-1e9};
+
+  bool mjManoJuego() const { std::uint32_t v = 0; if (ram_.size() >= 0x200000) std::memcpy(&v, ram_.data() + 0x12d9b8, 4); return v != 0u; }
+  std::uint64_t mj_diag_hasta_ = 0;
+  bool mjApuntoCabeza(double* cab = nullptr) { const bool si = mj_cab_apunto_.load() != 0 && nowSeconds() - mj_cab_apunto_t_.load() < 0.15; if (si && cab) { std::lock_guard<std::mutex> g(mj_cab_mtx_); for (int i = 0; i < 3; ++i) cab[i] = mj_cab_pos_[i]; } return si; }
+  std::mutex mj_libre_mtx_; double mj_libre_o_[3]{}, mj_libre_e_[3]{}; double mj_libre_t_ = -1e9;
+  void setMjTiroLibre(const double* o, const double* e) { std::lock_guard<std::mutex> g(mj_libre_mtx_); for (int i = 0; i < 3; ++i) { mj_libre_o_[i] = o[i]; mj_libre_e_[i] = e[i]; } mj_libre_t_ = nowSeconds(); }
+  std::mutex mj_cab_mtx_; double mj_cab_pos_[3]{};
+
+  double mj_mira_pt_[3]{}; double mj_mira_t_ = -1e9;
+  bool mjMiraRival(double* p) { std::lock_guard<std::mutex> g(mj_cab_mtx_); if (nowSeconds() - mj_mira_t_ > 0.15) return false; for (int i = 0; i < 3; ++i) p[i] = mj_mira_pt_[i]; return true; }
+ private:
+  double mj_cab_envio_t_ = -1e9;
+  void mjCabezaApuntada(const double* origen, const std::string& mis, double now) {
+    if (!origen || !pending_.aim_valid || !aim_mode_ || !mjManoJuego() || rep_lock_r1_.load() || envC("SF3O_MJ_SIN_AVISO_CABEZA")) { mj_cab_apunto_ = 0; return; }
+    constexpr double k2pi = 6.283185307179586 / 4096.0;
+    const double y = pending_.aim_yaw * k2pi, pt = pending_.aim_pitch * k2pi;
+    const double d[3] = {std::sin(y) * std::cos(pt), std::sin(pt), std::cos(y) * std::cos(pt)};
+    const double o[3] = {origen[0], origen[1], origen[2]};
+    auto& N = online::net();
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    const int myTeam = N.inRoom() ? mjMiEquipo() : -1;
+    std::uint32_t best = 0; double bestT = 1e18;
+    double cuerpoT = 1e18;
+    for (const auto& [id, r] : N.remotes()) {
+      if (myTeam > 0 && N.equipoOf(id) == myTeam) continue;
+      if (!r.h.nparts || now - r.when > 1.0 || std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0 || mjMuerto(N, id, r, now)) continue;
+      int headK = -1; float headY = 1e30f;
+      for (std::size_t k = 0; k < r.h.nparts; ++k) if ((r.h.present & (1u << k)) && r.parts[k * 12 + 10] < headY) { headY = r.parts[k * 12 + 10]; headK = int(k); }
+      if (headK < 0) continue;
+      for (std::size_t k = 0; k < r.h.nparts; ++k) {
+        if (!(r.h.present & (1u << k))) continue;
+        const double w[3] = {r.parts[k * 12 + 9] - o[0], r.parts[k * 12 + 10] - (int(k) == headK ? 16.0 : 0.0) - o[1], r.parts[k * 12 + 11] - o[2]};
+        const double tk = w[0] * d[0] + w[1] * d[1] + w[2] * d[2];
+        if (tk <= 0 || tk > 12000 || tk - 20.0 >= cuerpoT) continue;
+        const double qk[3] = {w[0] - tk * d[0], w[1] - tk * d[1], w[2] - tk * d[2]};
+        const double pk = std::sqrt(qk[0] * qk[0] + qk[1] * qk[1] + qk[2] * qk[2]);
+        static const double rad = envC("SF3O_MJ_MIRA_RADIO") ? std::atof(envC("SF3O_MJ_MIRA_RADIO")) : 20.0;
+        if (pk < rad) cuerpoT = std::max(1.0, tk - std::sqrt(std::max(0.0, rad * rad - pk * pk)));
+      }
+      const double v[3] = {r.parts[headK * 12 + 9] - o[0], r.parts[headK * 12 + 10] - 16.0 - o[1], r.parts[headK * 12 + 11] - o[2]};
+      const double t = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+      if (t <= 0 || t > 12000) continue;
+      const double q[3] = {v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]};
+      if (std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]) >= 22.0 || t >= bestT) continue;
+      if (!envC("SF3O_RAYO_SIN_PAREDES") && rayoSalas(o, d, t + 40.0) + 40.0 < t) continue;
+      best = id; bestT = t;
+      { std::lock_guard<std::mutex> g(mj_cab_mtx_); mj_cab_pos_[0] = r.parts[headK * 12 + 9]; mj_cab_pos_[1] = r.parts[headK * 12 + 10] - 16.0; mj_cab_pos_[2] = r.parts[headK * 12 + 11]; }
+    }
+    if (cuerpoT < 1e17 && (envC("SF3O_RAYO_SIN_PAREDES") || rayoSalas(o, d, cuerpoT + 40.0) + 40.0 >= cuerpoT)) {
+      std::lock_guard<std::mutex> g(mj_cab_mtx_); for (int i = 0; i < 3; ++i) mj_mira_pt_[i] = o[i] + d[i] * cuerpoT; mj_mira_t_ = now; }
+    mj_cab_apunto_ = best; if (best) mj_cab_apunto_t_ = now;
+    if (lms()) mj_cab_apunto_ = 0;
+    else if (best && now - mj_cab_envio_t_ > 0.08) { mj_cab_envio_t_ = now; N.sendAim(best); }
+  }
+  ActorPose mj_loc_; bool mj_loc_ok_ = false; std::vector<Light> mj_loc_lights_;
+  double shot_o_[3] = {0, 0, 0}; double shot_o_t_ = -1e9;
+  std::atomic<std::uint32_t> mj_lock_id_{0};
+  std::atomic<double> mj_lock_t_{0.0};
+ public:
+  bool mjVisible(const double* o, const double* t) {
+    const double v[3] = {t[0] - o[0], t[1] - o[1], t[2] - o[2]}; const double dd = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (dd < 1.0) return true; const double d[3] = {v[0] / dd, v[1] / dd, v[2] / dd};
+    return rayoSalas(o, d, dd) >= dd - 80.0;
+  }
+  std::atomic<int> mj_prec_{0}; std::atomic<double> mj_prec_t_{0.0};
+  double qm_t_ = 0.0, qm_x_ = 0.0, qm_z_ = 0.0, qm_yaw_ = 0.0;
+  static bool g_mjProxPropio() { return true; }
+  void setMjPrec(int p) { mj_prec_ = p; mj_prec_t_ = nowSeconds(); }
+  void pushMjTiro(bool acierta) { std::lock_guard<std::mutex> g(mj_tiro_mtx_); mj_tiros_.push_back({acierta, nowSeconds()}); if (mj_tiros_.size() > 16) mj_tiros_.pop_front(); }
+  int popMjTiro() { std::lock_guard<std::mutex> g(mj_tiro_mtx_); const double n = nowSeconds(); while (!mj_tiros_.empty() && n - mj_tiros_.front().second > 1.5) mj_tiros_.pop_front();
+    if (mj_tiros_.empty()) return -1; const bool a = mj_tiros_.front().first; mj_tiros_.pop_front(); return a ? 1 : 0; }
+  std::mutex mj_tiro_mtx_; std::deque<std::pair<bool, double>> mj_tiros_;
+  void setMjLock(std::uint32_t id) { mj_lock_id_ = id; if (id) mj_lock_t_ = nowSeconds(); }
+ private:
+  void onlineShot(const double* origen, const std::string& mis, double now) {
+    if (ram_.size() < 0x200000) return;
+
+    std::uint32_t wpn = std::to_integer<std::uint32_t>(ram_[0x12d880]);
+    std::array<std::int16_t, 78> am{};
+    std::memcpy(am.data(), ram_.data() + 0x12d7e6, sizeof am);
+    bool shot = false; int ammo = -1;
+    if (online_ammo_valid_ && wpn == online_weapon_)
+      for (std::size_t k = 0; k < am.size(); ++k)
+
+        if ((k % 2u) == 0u && am[k] < online_ammo_[k] && online_ammo_[k] - am[k] <= 3) { shot = true; ammo = am[k]; }
+    if (static const bool dl = envC("SF3O_DISPARO_LOG") != nullptr; dl && wpn != online_weapon_) std::fprintf(log, "multijugador: arma %u\n", wpn);
+    if (static const bool dl2 = envC("SF3O_DISPARO_LOG") != nullptr; dl2 && online_ammo_valid_) for (std::size_t k = 0; k < am.size(); ++k) if (am[k] != online_ammo_[k]) std::fprintf(log, "multijugador: municion [%zu] %d -> %d (arma %u antes %u)\n", k, int(online_ammo_[k]), int(am[k]), wpn, online_weapon_);
+    online_ammo_ = am; online_ammo_valid_ = true; online_weapon_ = wpn;
+    static const bool forced = envC("SF3O_DISPARO_LOG") != nullptr;
+    if (shot) { arma_flash_t_ = now; ++shot_seq_; }
+    if (!shot) return;
+
+    int dmgArma = 0; bool sinRayo = false;
+    { const std::uint32_t w = wpn & 63u;
+      std::uint32_t t = 0; std::memcpy(&t, ram_.data() + 0x132b88 + w * 36u, 4);
+      const int cuerpo = int((t >> 6) & 0x3ffu);
+      sinRayo = wpn >= 64u || w == 0x12u || w == 0x18u || w == 0x1bu || w == 0x1cu || w == 0x1fu || w == 0x20u || cuerpo == 0x3fe || cuerpo == 0x3ff;
+      dmgArma = cuerpo; }
+    if (sinRayo) { if (static const bool dl3 = envC("SF3O_DISPARO_LOG") != nullptr; dl3) std::fprintf(log, "multijugador: arma %u sin rayo (dano del juego)\n", wpn); return; }
+    constexpr double k2pi = 6.283185307179586 / 4096.0;
+    const double y = pending_.aim_yaw * k2pi, pt = pending_.aim_pitch * k2pi;
+    double d[3] = {std::sin(y) * std::cos(pt), std::sin(pt), std::cos(y) * std::cos(pt)};
+    double o[3] = {origen[0], origen[1], origen[2]};
+
+    if (on_mj_.load() && !rep_lock_r1_.load() && !mjManoJuego() && !envC("SF3O_MJ_TIRO_LIBRE_VIEJO")) {
+      std::lock_guard<std::mutex> g(mj_libre_mtx_);
+      if (now - mj_libre_t_ < 0.4) {
+        const double v[3] = {mj_libre_e_[0] - mj_libre_o_[0], mj_libre_e_[1] - mj_libre_o_[1], mj_libre_e_[2] - mj_libre_o_[2]};
+        const double n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (n > 1.0) { for (int i = 0; i < 3; ++i) { o[i] = mj_libre_o_[i]; d[i] = v[i] / n; }
+          if (static const bool dl = envC("SF3O_DISPARO_LOG") != nullptr; dl) std::fprintf(log, "multijugador: tiro libre del juego desde %.0f %.0f %.0f dir %.2f %.2f %.2f\n", o[0], o[1], o[2], d[0], d[1], d[2]); }
+      }
+    }
+    auto& N = online::net();
+    if (static const bool ap = envC("SF3O_APUNTAR_PRUEBA") != nullptr; ap)
+      for (const auto& [id, r] : N.remotes())
+        if (r.h.nparts && (r.h.present & 1u)) {
+          double v[3] = {r.parts[9] - o[0], r.parts[10] - o[1], r.parts[11] - o[2]};
+          const double n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+          if (n > 1) for (int i = 0; i < 3; ++i) d[i] = v[i] / n;
+          break;
+        }
+
+    double pared = 12000.0;
+    if (static const bool sinPared = envC("SF3O_RAYO_SIN_PAREDES") != nullptr; !sinPared) pared = rayoSalas(o, d, 12000.0);
+    if (forced) std::fprintf(log, "multijugador: rayo: pared a %.0f, equipo %d, replicas %zu\n", pared, N.inRoom() ? on_team_.load() : -1, N.remotes().size());
+    std::uint32_t best = 0; double bestT = 1e18, bestPerp = 1e18;
+    bool bestHead = false;
+    const bool fijadoR1 = rep_lock_r1_.load() && !envC("SF3O_MJ_CABEZA_FIJADO");
+    const int myTeam = N.inRoom() ? mjMiEquipo() : -1;
+    for (const auto& [id, r] : N.remotes()) {
+
+      if (myTeam > 0 && N.equipoOf(id) == myTeam && !(on_mj_.load() && on_ff_.load())) continue;
+      if (on_mj_.load() && r.h.nparts && mjMuerto(N, id, r, now)) continue;
+
+      int headK = -1; float headY = 1e30f;
+      for (std::size_t k = 0; k < r.h.nparts; ++k) if ((r.h.present & (1u << k)) && r.parts[k * 12 + 10] < headY) { headY = r.parts[k * 12 + 10]; headK = int(k); }
+      if (forced) std::fprintf(log, "multijugador: rayo: %08x hace %.2f s en %.16s (aqui %s), %u piezas; yo %.0f %.0f %.0f dir %.2f %.2f %.2f (rumbo %.0f cabeceo %.0f); el %.0f %.0f %.0f\n", id, now - r.when, r.h.mission, mis.c_str(), unsigned(r.h.nparts),
+                               o[0], o[1], o[2], d[0], d[1], d[2], pending_.aim_yaw, pending_.aim_pitch, r.h.nparts ? r.parts[9] : 0.f, r.h.nparts ? r.parts[10] : 0.f, r.h.nparts ? r.parts[11] : 0.f);
+      if (now - r.when > 1.0 || std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0) continue;
+      if (static const bool dl4 = envC("SF3O_DISPARO_LOG") != nullptr; dl4) { std::fprintf(log, "multijugador: partes y (origen y %.0f, cabeza k=%d):", o[1], headK); for (std::size_t k = 0; k < r.h.nparts; ++k) if (r.h.present & (1u << k)) std::fprintf(log, " %zu:%.0f", k, double(r.parts[k * 12 + 10])); std::fprintf(log, "\n"); }
+      for (std::size_t k = 0; k < r.h.nparts; ++k) {
+        if (!(r.h.present & (1u << k))) continue;
+        const double v[3] = {r.parts[k * 12 + 9] - o[0], r.parts[k * 12 + 10] - o[1], r.parts[k * 12 + 11] - o[2]};
+        const double t = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+        if (t <= 0 || t > 12000 || t > pared + 40.0) continue;
+        const double q[3] = {v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]};
+        const double perp = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+        if (perp < bestPerp) bestPerp = perp;
+        if (perp < 70.0 && t < bestT) { bestT = t; best = id; bestHead = int(k) == headK; }
+      }
+
+      if (headK >= 0 && !fijadoR1) {
+        const double v[3] = {r.parts[headK * 12 + 9] - o[0], r.parts[headK * 12 + 10] - 16.0 - o[1], r.parts[headK * 12 + 11] - o[2]};
+        const double t = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+        if (t > 0 && t <= 12000 && t <= pared + 40.0) {
+          const double q[3] = {v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]};
+          const double perp = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+          if (perp < 22.0 && (best == 0 || best == id || t < bestT)) { bestT = t; best = id; bestHead = true; }
+        }
+      }
+    }
+    if (fijadoR1) bestHead = false;
+    if (fijadoR1 && best && g_mjProxPropio() && rep_lock_ok_.load() && !envC("SF3O_MJ_PREC_SIMPLE")) {
+      const int P = (nowSeconds() - mj_prec_t_.load() < 0.5) ? mj_prec_.load() : 0;
+      int dec = popMjTiro();
+      if (dec < 0) dec = (P > 0 && P >= std::rand() % 100) ? 1 : 0;
+      if (!dec) { best = 0; bestHead = false; std::fprintf(log, "multijugador: tiro fallado por precision %d\n", P); } }
+
+    if (const std::uint32_t idF = mj_lock_id_.load(); idF && nowSeconds() - mj_lock_t_.load() < 0.5 && (best == 0 || best == idF) && !envC("SF3O_SIN_FIJAR_ACIERTO"))
+      for (const auto& [id, r] : N.remotes()) {
+        if (id != idF || !r.h.nparts || !(r.h.present & 1u) || now - r.when > 1.0 || std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0) continue;
+        if (myTeam > 0 && N.equipoOf(id) == myTeam) break;
+        double v[3] = {r.parts[9] - o[0], r.parts[10] - o[1], r.parts[11] - o[2]};
+        const double n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (n < 1.0 || n > 12000.0) break;
+        const double u[3] = {v[0] / n, v[1] / n, v[2] / n};
+        if (u[0] * d[0] + u[1] * d[1] + u[2] * d[2] < 0.9) break;
+        if (!envC("SF3O_RAYO_SIN_PAREDES") && rayoSalas(o, u, 12000.0) + 40.0 < n) break;
+        if (best != idF) { best = idF; bestT = n; bestHead = false; }
+        {
+          const int P = (nowSeconds() - mj_prec_t_.load() < 0.5) ? mj_prec_.load() : 100; const double pr = P >= 100 ? 1.0 : (double(P) / 100.0) * (double(P) / 100.0);
+          if (!envC("SF3O_MJ_PREC_SIMPLE") && (double(std::rand() % 1000) / 1000.0) >= pr) { best = 0; bestHead = false; std::fprintf(log, "multijugador: tiro fallado por precision %d\n", P); } }
+        break;
+      }
+    if (best && bestT >= 961.0 && !envC("SF3O_MJ_DANO_CERCA")) {
+      std::uint16_t lh = 0; std::memcpy(&lh, ram_.data() + 0x132b8a + (wpn & 63u) * 36u, 2); const int lejos = int(lh & 0x3ffu);
+      if (lejos > 0 && lejos < 0x3fe) dmgArma = lejos; }
+    if (forced || best) std::fprintf(log, "multijugador: disparo (arma %u, dano %d, balas %d) %s, pieza mas cerca del rayo %.0f\n", wpn, dmgArma, int(ammo), best ? "acierto" : "fallo", bestPerp);
+
+    int dmg = std::max(1, (dmgArma > 0 ? dmgArma : 45) * on_dmg_.load() / 45 * 100 / std::max(25, on_health_.load()));
+    if (bestHead && on_head_.load()) { dmg = 2000; std::fprintf(log, "multijugador: disparo a la cabeza\n"); }
+    if (best && myTeam > 0 && N.equipoOf(best) == myTeam) {
+      dmg = dmg / 2; std::fprintf(log, "multijugador: fuego amigo a %08x: dano %d (50%%)\n", best, dmg); if (dmg <= 0) best = 0; }
+
+    std::int16_t codArma = 0; std::memcpy(&codArma, ram_.data() + 0x132b86 + (wpn & 63u) * 36u, 2);
+    if (static const bool ta = envC("SF3O_MJ_TABLA_ARMAS") != nullptr; ta) { static bool hecho = false; if (!hecho) { hecho = true; std::fprintf(log, "MJ tabla de armas (id:codigo/dano):");
+        for (unsigned a = 0; a < 40; ++a) { std::int16_t c = 0; std::uint16_t dn = 0; std::memcpy(&c, ram_.data() + 0x132b86 + a * 36u, 2); std::memcpy(&dn, ram_.data() + 0x132b8a + a * 36u, 2); std::fprintf(log, " %u:%d/%u", a, int(c), unsigned(dn & 0x3ffu)); }
+        std::fprintf(log, "\n"); } }
+    if (best == kGirId) girTiro(o, d, fijadoR1);
+    if (best && best != kGirId) { g_golpe_t = nowSeconds(); N.sendHit(best, dmg, o, d, envC("SF3O_MJ_CODIGO_17") ? 0 : int(codArma), int(wpn & 63u) | (bestHead && on_head_.load() ? 0x100 : 0)); if (codArma != 17) std::fprintf(log, "multijugador: golpe del arma %u con codigo %d\n", wpn, int(codArma)); }
+
+    if (best && on_mj_.load() && !lms() && !envC("SF3O_MJ_SIN_IMPACTO")) {
+      const double t = std::max(0.0, bestT - 12.0);
+      std::lock_guard lk(mj_imp_mtx_);
+      if (mj_imp_.size() < 16) mj_imp_.push_back({int(sf3_lround(o[0] + d[0] * t)), int(sf3_lround(-(o[1] + d[1] * t))), int(sf3_lround(o[2] + d[2] * t)),
+                                                  int(sf3_lround(d[0] * 4096.0)), int(sf3_lround(-d[1] * 4096.0)), int(sf3_lround(d[2] * 4096.0)), bestHead ? 1 : 0});
+    }
+  }
+ public:
+  std::mutex mj_imp_mtx_; std::vector<std::array<int, 7>> mj_imp_;
+  bool popMjImpacto(std::array<int, 7>& e) { std::lock_guard lk(mj_imp_mtx_); if (mj_imp_.empty()) return false; e = mj_imp_.front(); mj_imp_.erase(mj_imp_.begin()); return true; }
+ private:
+#endif
+#ifdef SF3_MULTIJUGADOR
+
+  static constexpr int kOnArenas = 43;
+  static constexpr int kArenaLms = 40;
+  static constexpr int kArenaGeorgia = 42;
+  static bool esArenaLms(int a) { return a == kArenaLms || a == kArenaLms + 1; }
+  std::vector<int> onArenasLista() const {
+    std::vector<int> v; if (lms()) return {kArenaLms, kArenaLms + 1};
+    for (int m = vsc() ? 10 : 0, n = vsc() ? 20 : onArenasHay(); m < n; ++m) v.push_back(m);
+    if (!vsc() && mapasSf1b().ok()) v.push_back(kArenaGeorgia);
+    return v; }
+  static int onArenasHay() { return mapasSf2().ok() ? 40 : 20; }
+
+ public:
+  bool lms() const { return on_modo_.load() == 2; }
+
+  static constexpr int kVsJugador = 5, kVsEspect = 6;
+  bool vsc() const { return on_modo_.load() == 3; }
+  std::atomic<bool> vs_pose_{true};
+  std::atomic<bool> vs_partida_{false}; std::atomic<int> vs_seat_{0};
+  std::atomic<std::uint32_t> vs_ids_[2] = {}; std::atomic<int> vs_char_[2] = {}; std::vector<int> on_char_vs_;
+  std::string vsNombre(int q) { const std::uint32_t id = vs_ids_[q & 1].load(); std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); std::string n = id == N.me() ? N.name() : N.nameOf(id);
+    const auto& st = N.state(); for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) if (st.p[i].id == id) n = std::string(st.p[i].name, strnlen(st.p[i].name, 16)); return nombreUnico(id, n); }
+  static int vsCuantos(const online::StateMsg& st) { int n = 0; for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) n += st.p[i].equipo == kVsJugador; return n; }
+
+  int vsFalta() { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); if (!N.inRoom()) return 0; const auto& st = N.state();
+    for (int q = 0; q < 2; ++q) { const std::uint32_t id = vs_ids_[q].load(); if (id == N.me()) continue; bool esta = false; for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) if (st.p[i].id == id) esta = st.p[i].ready != 0; if (!esta) return q; } return -1; }
+  void vsCorte(const std::string& aviso) {
+    if (!vs_partida_.load() || on_salir_req_.load()) return; std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net();
+    std::fprintf(log, "multijugador: vs clasico: a la sala (%s)\n", aviso.c_str()); if (!aviso.empty()) { on_notice_ = aviso; on_notice_until_ = nowSeconds() + 6.0; }
+    on_ready_ = false; mj_reloj_t0_ = 0; fin_t0_ = 0; if (N.isHost()) N.hostFin(); onlinePushMine(); on_salir_req_ = true; }
+
+  std::uint32_t vs_fin_campo_ = 0;
+  void vsPuntos(std::uint32_t campo, int k0, int k1, int d0, int d1) {
+    if (fin_t0_.load() > 0) return;
+    { std::lock_guard<std::mutex> g(on_osd_mtx_); const std::string a = std::to_string(vs_ids_[0].load()), b = std::to_string(vs_ids_[1].load()); on_score_[a] = k0; on_score_[b] = k1; on_deaths_[a] = d0; on_deaths_[b] = d1; }
+    const int lim = std::max(1, on_kills_.load()); if (std::max(k0, k1) < lim) { vs_fin_campo_ = 0; return; }
+    if (!vs_fin_campo_) vs_fin_campo_ = campo; if (campo - vs_fin_campo_ < 25u) return;
+    std::vector<std::uint32_t> ids; if (k0 >= k1) ids.push_back(vs_ids_[0].load()); if (k1 >= k0) ids.push_back(vs_ids_[1].load());
+    partidaFin(ids.size() == 1 ? 1 : 3, 0, 0, ids); }
+  bool lmsPartida() const { return lms() && on_mj_.load(); }
+  bool lmsInsane() const { return lms() && on_arena_.load() == kArenaLms + 1; }
+ private:
+  bool onArenaVale(int a) const { if (vsc()) return a >= 10 && a < 20; if (a == kArenaGeorgia) return !lms() && mapasSf1b().ok(); return a >= kArenaLms ? lms() && mapasSf1().ok() : !lms() && a < onArenasHay(); }
+  struct LmsAntes { bool on = false; int modo = 0, arena = 0, blindaje = 100, tiempo = 0, vidas = 0, respawn = 0, kills = 10; bool municion = false, barra = true, cabeza = true, ff = true; } lms_antes_;
+  void lmsPon(bool si, int modo = 0) {
+    auto& a = lms_antes_;
+    if (si && !a.on) { a = {true, on_modo_.load() == 2 ? 0 : on_modo_.load(), esArenaLms(on_arena_.load()) ? 0 : on_arena_.load(), on_blindaje_.load(), on_tiempo_.load(), on_vidas_.load(), on_respawn_.load(), on_kills_.load(), on_municion_.load(), on_barra_.load(), on_head_.load(), on_ff_.load()};
+      on_modo_ = 2; on_arena_ = kArenaLms + std::clamp(lms_mapa_, 0, 1); on_blindaje_ = 100; on_tiempo_ = 0; on_vidas_ = 1; on_respawn_ = 0; on_municion_ = false; on_barra_ = true; on_head_ = false; on_ff_ = false; }
+    else if (!si) { if (a.on) { on_arena_ = a.arena; on_blindaje_ = a.blindaje; on_tiempo_ = a.tiempo; on_vidas_ = a.vidas; on_respawn_ = a.respawn; on_kills_ = a.kills; on_municion_ = a.municion; on_barra_ = a.barra; on_head_ = a.cabeza; on_ff_ = a.ff; a.on = false; }
+      on_modo_ = modo; if (esArenaLms(on_arena_.load())) on_arena_ = 0; }
+  }
+  int lms_mapa_ = 0;
+  LmsAntes vs_antes_; struct { int arena = 10, kills = 10, blindaje = 100; bool cabeza = true; } vs_opc_;
+  void vsPon(bool si) {
+    auto& a = vs_antes_;
+    if (si && !a.on) { if (lms_antes_.on || lms()) lmsPon(false); a = {true, on_modo_.load(), on_arena_.load(), on_blindaje_.load(), on_tiempo_.load(), on_vidas_.load(), on_respawn_.load(), on_kills_.load(), on_municion_.load(), on_barra_.load(), on_head_.load(), on_ff_.load()};
+      on_modo_ = 3; on_arena_ = vs_opc_.arena; on_kills_ = vs_opc_.kills; on_blindaje_ = vs_opc_.blindaje; on_head_ = vs_opc_.cabeza; on_tiempo_ = 0; on_vidas_ = 0; on_respawn_ = 0; on_municion_ = false; on_equipo_ = 0; }
+    else if (!si && a.on) { vs_opc_ = {on_arena_.load(), on_kills_.load(), on_blindaje_.load(), on_head_.load()}; on_arena_ = a.arena; on_blindaje_ = a.blindaje; on_tiempo_ = a.tiempo; on_vidas_ = a.vidas; on_respawn_ = a.respawn; on_kills_ = a.kills; on_municion_ = a.municion; on_barra_ = a.barra; on_head_ = a.cabeza; on_ff_ = a.ff; on_modo_ = 0; a.on = false; on_equipo_ = 0; }
+  }
+  bool sinDosJ(int ci) const { return vsc() && ci >= 0 && ci < int(on_char_vs_.size()) && on_char_vs_[std::size_t(ci)] < 0; }
+  bool lmsVetado(int ci) const {
+    if (sinDosJ(ci)) return true;
+    if (!lms() || ci < 0 || ci >= int(on_chars_.size())) return false;
+    std::string s = on_chars_[std::size_t(ci)]; for (char& c : s) if (c >= 'a' && c <= 'z') c = char(c - 32);
+    return s.find("GIRDEU") != std::string::npos || s.find("ЖИРД") != std::string::npos || s.find("Жирд") != std::string::npos; }
+  static std::string modoNombre(int m, bool corto = false) {
+    if (m == 3) return corto ? L3("VS", "VS", "VS") : L3("VS CLÁSICO", "CLASSIC VS", "КЛАССИЧЕСКИЙ VS");
+    if (m == 2) return corto ? L3("LMS", "LMS", "LMS") : L3("LAST MAN STANDING", "LAST MAN STANDING", "ПОСЛЕДНИЙ ВЫЖИВШИЙ");
+    if (corto) return m == 1 ? L3("EQUIPOS", "TEAMS", "КОМАНДЫ") : L3("TODOS", "FFA", "ВСЕ");
+    return m == 1 ? L3("POR EQUIPOS", "TEAMS", "КОМАНДНЫЙ") : L3("TODOS CONTRA TODOS", "FREE FOR ALL", "КАЖДЫЙ САМ ЗА СЕБЯ"); }
+
+  static std::string onArenaName(int i, bool en) {
+    static const char* es[20] = {"Barrios bajos de Nueva York", "Bosques susurrantes", "Muestra de China", "Metro de Washington", "Parque de Washington",
+      "Base militar", "Almacén de Phagan", "Puente de Colorado", "Feria de Mesa Verde", "Fortaleza de Rhoemer 1",
+      "Base aérea de Mckenzie", "Simulador de entrenamiento", "Complejo del Consorcio", "Paradise Ridge", "Fortaleza de Rhoemer 2",
+      "Centro informático de Rhoemer", "Laboratorios de Rhoemer", "Shirpur, Afganistán", "S.S. Lorelei", "Parque Izmailovo"};
+    static const char* eng[20] = {"New York Slums", "Whispering Woods", "China Exhibit", "DC Subway", "Washington Park",
+      "Military Base", "Phagan's Warehouse", "Colorado Bridge", "Mesa Verde Exhibit", "Rhoemer's Fortress",
+      "Mckenzie Airbase", "Training Simulator", "Consortium Complex", "Paradise Ridge", "Rhoemer's Stronghold",
+      "Rhoemer's Computer Center", "Rhoemer's Labs", "Shirpur, Afghanistan", "S.S. Lorelei", "Izmailovo Park"};
+    static const char* ru[20] = {"НЬЮ ЙОРК", "ТИХИЕ ЛЕСА", "КИТАЙ", "МЕТРО", "ВАШИНГТОН ПАРК",
+      "ВОЕННАЯ БАЗА", "СКЛАД ФЕГЕНА", "МОСТ КОЛОРАДО", "МЕСА ВЕРДЕ", "КРЕПОСТЬ РЕМЕРА 1",
+      "БАЗА МАККЕНЗИ", "СИМУЛЯТОР ОБУЧЕНИЯ", "КОМПЛЕКС КОНСОРЦИУМА", "ПАРАДАЙЗ РИДЖ", "КРЕПОСТЬ РЕМЕРА 2",
+      "КОМПЬЮТЕР ЦЕНТР РЕМЕРА", "ЛАБОРАТОРИИ РЕМЕРА", "ШИРПУР, АФГАНИСТАН", "ЛОРЕЛЕЙ", "ПАРК ИЗМАЙЛОВО"};
+    i = std::clamp(i, 0, kOnArenas - 1);
+    if (i >= 20) { const auto& n = i == kArenaGeorgia ? mapaGeorgia() : i >= kArenaLms ? mapaSf1Nombre(i - kArenaLms + 1) : mapaSf2Nombre(i - 19); return uiLang() == 2 ? n.ru : en ? n.en : n.es; }
+    return uiLang() == 2 ? ru[i] : en ? eng[i] : es[i];
+  }
+  static const char* onTypeName(int i, bool en) {
+    static const char* es[5] = {"ASESINO", "BIATLÓN", "DEMOLICIÓN", "ELIMINACIÓN", "LADRÓN"};
+    static const char* eng[5] = {"ASSASSIN", "BIATHLON", "DEMOLITION", "ELIMINATION", "THIEF"};
+    return (en ? eng : es)[std::clamp(i, 0, 4)];
+  }
+  static const char* onDiffName(int i, bool en) {
+    static const char* es[5] = {"APRENDIZ", "NOVATO", "AGENTE", "AGENTE ESPECIAL", "COMANDANTE"};
+    static const char* eng[5] = {"TRAINEE", "ROOKIE", "AGENT", "SPECIAL AGENT", "COMMANDER"};
+    return (en ? eng : es)[std::clamp(i, 0, 4)];
+  }
+ public:
+  std::atomic<int> on_arena_{0}, on_type_{3}, on_diff_{0}, on_char_{0}, on_dmg_{45}, on_kills_{10};
+  std::atomic<int> on_start_{0};
+  std::atomic<bool> on_start_req_{false};
+  std::vector<std::string> on_chars_;
+  bool takeOnlineStart() { return on_start_req_.exchange(false); }
+  bool titleTop() const { return title_top_.load(); }
+  bool titleSub() const { return title_sub_.load(); }
+  void requestTitleGo(int v) { title_go_ = v; }
+  void requestSubGo(int v) { sub_go_ = v; }
+ private:
+  std::atomic<bool> on_menu_open_req_{false};
+  bool on_menu_auto_done_ = false;
+  std::uint32_t online_last_shooter_ = 0; int online_last_arma_ = 0, online_last_modo_ = 0;
+  std::mutex on_osd_mtx_;
+  struct OsdLinea { std::string t; double hasta = 0; std::uint32_t color = 0; };
+  std::deque<OsdLinea> on_osd_;
+  std::map<std::string, int> on_score_;
+  void onlineOsd(const std::string& t, double secs = 5.0, std::uint32_t color = 0xffdc78u) {
+    std::lock_guard<std::mutex> g(on_osd_mtx_);
+    on_osd_.push_back({t, nowSeconds() + secs, color});
+    while (on_osd_.size() > 4) on_osd_.pop_front();
+    std::fprintf(log, "multijugador: %s\n", t.c_str());
+  }
+
+  struct BajaLinea { std::string a, arma, b; std::uint32_t ca = 0, cb = 0; double hasta = 0; };
+  std::deque<BajaLinea> on_bajas_;
+  bool bajasLista() const { return on_mj_.load() && !envC("SF3O_AVISOS_VIEJOS"); }
+  std::uint32_t bajaColor(std::uint32_t id) {
+    if (on_modo_.load() == 1) { const int e = id == online::net().me() ? mjMiEquipo() : online::net().equipoOf(id); if (e > 0) return equipoColor(e); }
+    return id == kGirId ? 0xff7848u : id == online::net().me() ? 0xffdc78u : 0xc8ceffu; }
+  std::string bajaCon(int arma, int modo) const {
+    if (modo == 3) return L3("EXPLOSIÓN", "EXPLOSION", "ВЗРЫВ");
+    if (modo == 4) return L3("GAS", "GAS", "ГАЗ");
+    std::string s; const int i = salaArmaDeId(arma); if (i >= 0 && i < int(salaArmas().size())) s = salaArmaNombre(i);
+    if (modo == 1) s += std::string(s.empty() ? "" : " ") + L3("(CABEZA)", "(HEAD)", "(ГОЛОВА)");
+    return s; }
+  double baja_t_ = 0;
+  void bajaLinea(BajaLinea l) { baja_t_ = nowSeconds(); std::fprintf(log, "multijugador: baja: %s [%s] %s\n", l.a.c_str(), l.arma.c_str(), l.b.c_str()); l.hasta = nowSeconds() + 6.0;
+    std::lock_guard<std::mutex> g(on_osd_mtx_); on_bajas_.push_back(std::move(l)); while (on_bajas_.size() > 4) on_bajas_.pop_front(); }
+  void drawBajas() {
+    std::deque<BajaLinea> v; { std::lock_guard<std::mutex> g(on_osd_mtx_); const double now = nowSeconds(); while (!on_bajas_.empty() && on_bajas_.front().hasta < now) on_bajas_.pop_front(); v = on_bajas_; }
+    if (v.empty() || on_cover_.load()) return;
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    constexpr float px = 0.5f; float y = 24.0f;
+    for (const auto& l : v) {
+      float x = 306.0f;
+      auto pon = [&](const std::string& t, std::uint32_t c) { if (t.empty()) return; x -= textWidth(t, px); menuText(t, x + 0.7f, y + 0.7f, px, 0, 0, 0); menuText(t, x, y, px, u_char(c >> 16), u_char(c >> 8), u_char(c)); };
+      auto punto = [&] { x -= 4.6f; menuRect(x, y + 2.0f, x + 1.4f, y + 3.4f, 120, 136, 200, false); x -= 3.2f; };
+      pon(l.b, l.cb); if (!l.arma.empty()) { if (!l.b.empty()) punto(); pon(l.arma, 0x7888c8u); } if (!l.a.empty()) { punto(); pon(l.a, l.ca); }
+      y += 9.0f;
+    }
+  }
+
+ public:
+  void marionetaBaja(std::uint32_t killerId) {
+    std::string kn, me;
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendKill(killerId); kn = online::net().nameOf(killerId); me = online::net().name(); }
+    onlineScore(killerId, kn, me, online::net().me());
+  }
+ private:
+
+  std::string nombreUnico(std::uint32_t id, const std::string& nom) {
+    if (id == kGirId) return L3("GIRDEUX", "GIRDEUX", "ЖИРДО");
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    auto& N = online::net(); const auto se = N.seats(); int iguales = 0, asiento = -1;
+    for (std::size_t q = 0; q < se.size(); ++q) { if (N.nameOf(se[q]) == nom) ++iguales; if (se[q] == id) asiento = int(q); }
+    return (iguales > 1 && asiento >= 0) ? nom + " " + std::to_string(asiento + 1) : nom;
+  }
+  void onlineScore(std::uint32_t killerId, const std::string& killer0, const std::string& victim0, std::uint32_t victimId = 0, int arma = 0, int modo = 0) {
+    const bool lista = bajasLista() && victimId;
+    if (victimId && killerId == victimId) {
+      { std::lock_guard<std::mutex> g(on_osd_mtx_); ++on_deaths_[std::to_string(victimId)]; }
+      std::fprintf(log, "multijugador: %08x murio por su cuenta\n", victimId);
+      if (lista) bajaLinea({"", L3("HA MUERTO", "DIED", "ПОГИБ"), nombreUnico(victimId, victim0), 0, bajaColor(victimId)});
+      else onlineOsd(nombreUnico(victimId, victim0) + L3(" HA MUERTO", " DIED", " ПОГИБ"));
+      mjAvisoEliminado(victimId, victim0); return; }
+    if (on_mj_.load() && on_modo_.load() == 1 && victimId && killerId != victimId) {
+      auto eqDe = [&](std::uint32_t id) { return id == online::net().me() ? mjMiEquipo() : online::net().equipoOf(id); };
+      const int ek = eqDe(killerId);
+      if (ek > 0 && ek == eqDe(victimId)) {
+        { std::lock_guard<std::mutex> g(on_osd_mtx_); ++on_deaths_[std::to_string(victimId)]; }
+        std::fprintf(log, "multijugador: %08x mato a su companero %08x: sin punto\n", killerId, victimId);
+        if (lista) bajaLinea({nombreUnico(killerId, killer0), bajaCon(arma, modo), nombreUnico(victimId, victim0), bajaColor(killerId), bajaColor(victimId)});
+        else onlineOsd(nombreUnico(killerId, killer0) + L3(" ELIMINÓ A SU COMPAÑERO ", " KILLED TEAMMATE ", " УБИЛ СОЮЗНИКА ") + nombreUnico(victimId, victim0));
+        mjAvisoEliminado(victimId, victim0); return; } }
+    if (killerId == online::net().me()) ++on_my_kills_;
+    if (victimId) { std::lock_guard<std::mutex> g(on_osd_mtx_); ++on_deaths_[std::to_string(victimId)]; }
+    std::fprintf(log, "multijugador: marcador: %08x (yo %08x) -> mis bajas %d\n", killerId, online::net().me(), on_my_kills_.load());
+    const std::string killer = nombreUnico(killerId, killer0), victim = victimId ? nombreUnico(victimId, victim0) : victim0;
+    int k = 0;
+    { std::lock_guard<std::mutex> g(on_osd_mtx_); k = ++on_score_[std::to_string(killerId)]; }
+    if (lista) { bajaLinea({killer, bajaCon(arma, modo), victim, bajaColor(killerId), bajaColor(victimId)});
+      if (killerId == online::net().me()) { const bool ult = mjEliminado(victimId); std::lock_guard<std::mutex> g(online_hit_mtx_); if (mj_bajas_.size() < 6) mj_bajas_.push_back({victim, modo, ult}); } }
+    else onlineOsd(killer + " ELIMINÓ A " + victim + "  (" + std::to_string(k) + ")");
+    if (victimId) mjAvisoEliminado(victimId, victim0);
+    const int lim = on_kills_.load();
+    if (lim > 0 && k == lim && on_vidas_.load() == 0) { if (!(on_mj_.load() && mj_reloj_t0_.load() > 0))   onlineOsd(killer + " GANA LA PARTIDA", 12.0); }
+  }
+
+ public:
+  std::atomic<int> on_health_{100}, on_team_{3};
+  std::atomic<bool> on_head_{true}, on_ready_{false}, on_mar_{false};
+  std::atomic<int> on_equipo_{0}, on_ffpct_{100}, on_nombres_{1}; std::atomic<bool> on_ff_{true}, on_cuadro_{true};
+
+  std::atomic<int> on_modo_{0}, on_blindaje_{100}, on_tiempo_{0}, on_vidas_{0}, on_respawn_{0}; std::atomic<bool> on_municion_{false}, on_barra_{true};
+  std::atomic<std::uint64_t> on_armas_{~0ull};
+
+  std::atomic<std::uint64_t> on_especiales_{~0ull};
+  void armasJuego(std::uint64_t& ids, std::uint64_t& gobernadas, std::uint64_t& especiales) const {
+    ids = 0; gobernadas = 0; especiales = 0; const std::uint64_t m = salaArmasMascara(), e = salaEspeciales() & m;
+    for (int i = 0; i < int(salaArmas().size()); ++i) { const int id = salaArmaId(i);
+      gobernadas |= 1ull << id; if (m >> i & 1ull) ids |= 1ull << id; if (e >> i & 1ull) especiales |= 1ull << id; }
+    if (lms()) { ids |= 1ull << kGirGasId; especiales |= 1ull << kGirGasId; }
+  }
+  void pedirArma(int id) { if (weapon_target_.load() < 0) { weapon_target_ = id; weapon_deadline_ = 0; } }
+
+  std::atomic<double> mj_reloj_t0_{0}, fin_t0_{0}; bool fin_salido_ = false; std::string fin_motivo_;
+  void partidaEmpieza() { mj_reloj_t0_ = nowSeconds(); fin_t0_ = 0; fin_salido_ = false;
+    if (envC("SF3O_DIAG_NOMBRES_ARMAS")) { const auto nm = weaponNames(); std::fprintf(log, "NOMBRES DE ARMAS del juego (%zu):", nm.size()); for (std::size_t i = 0; i < nm.size(); ++i) std::fprintf(log, " [%zu]%s", i, nm[i].c_str()); std::fprintf(log, "\n"); } }
+
+  int muertesDe(std::uint32_t id) { std::lock_guard<std::mutex> g(on_osd_mtx_); const auto it = on_deaths_.find(std::to_string(id)); return it == on_deaths_.end() ? 0 : it->second; }
+  bool mjEliminado(std::uint32_t id) { return on_mj_.load() && on_vidas_.load() > 0 && mj_reloj_t0_.load() > 0 && muertesDe(id) >= on_vidas_.load(); }
+  bool yoEliminado() { return mjEliminado(online::net().me()); }
+
+  std::uint32_t espect_id_ = 0; bool espect_yaw_ok_ = false; std::string espect_nom_; std::size_t espectVivosN_ = 0;
+  std::atomic<bool> espect_activo_{false}; mutable std::atomic<int> espect_cambio_{0}; mutable std::uint32_t espect_bits_prev_ = 0;
+  std::vector<std::uint32_t> espectVivos() {
+    std::vector<std::uint32_t> v; auto& N = online::net(); const double now = nowSeconds();
+    for (const auto& [id, r] : N.remotes()) if (id != kGirId && r.h.nparts && (r.h.present & 1u) && now - r.when < 2.0 && !mjEliminado(id) && !mjMuerto(N, id, r, now)) v.push_back(id);
+    std::sort(v.begin(), v.end()); return v; }
+  std::array<std::atomic<int>, 6> espect_ojo_{}; std::atomic<double> espect_ojo_t_{-1e9};
+  bool espectOjo(std::int32_t* ojo, std::int32_t* pto) const { if (!espect_activo_.load() || nowSeconds() - espect_ojo_t_.load() > 0.5) return false;
+    for (std::size_t j = 0; j < 3; ++j) { const int s = j == 1 ? -1 : 1; ojo[j] = s * espect_ojo_[j].load(); pto[j] = s * espect_ojo_[3 + j].load(); } return true; }
+  bool camaraEspectador(Camera& cam) {
+if (!on_mj_.load() || on_vidas_.load() <= 0 || fin_t0_.load() > 0 || envC("SF3O_SIN_ESPECTADOR") || !yoEliminado()) { espect_id_ = 0; espect_yaw_ok_ = false; espect_activo_ = false; return false; }
+    if (lmsPartida()) if (const double t = gir_mi_fin_.load(); t <= 0 || nowSeconds() - t < 4.5) { espect_id_ = 0; espect_yaw_ok_ = false; espect_activo_ = false; return false; }
+    std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net();
+    const auto vivos = espectVivos(); espectVivosN_ = vivos.size(); if (vivos.empty()) { espect_activo_ = false; return false; }
+    espect_activo_ = true;
+    auto it = std::find(vivos.begin(), vivos.end(), espect_id_);
+    if (it == vivos.end()) { it = vivos.begin(); if (on_modo_.load() == 1) for (auto q = vivos.begin(); q != vivos.end(); ++q) if (N.equipoOf(*q) == mjMiEquipo()) { it = q; break; } espect_yaw_ok_ = false; }
+    if (const int c = espect_cambio_.exchange(0); c) { const long n = long(vivos.size()); it = vivos.begin() + ((long(it - vivos.begin()) + c) % n + n) % n; espect_yaw_ok_ = false; }
+    if (*it != espect_id_) { espect_id_ = *it; espect_nom_ = nombreUnico(espect_id_, N.nameOf(espect_id_)); std::fprintf(log, "multijugador: espectador: miro a %08x (%s)\n", espect_id_, espect_nom_.c_str()); }
+    const auto rit = N.remotes().find(espect_id_); if (rit == N.remotes().end() || rit->second.parts.size() < 12) return false;
+
+    double T[3] = {0, 0, 0}, ax = 0, az = 0; bool hay = false;
+    { auto centro = [&](const auto& foto, double* o, double* r) { for (const auto& a : foto.actors) if (a.a0 == (0xf0000000u | (espect_id_ & 0xffffu))) {
+          int n = 0; o[0] = o[1] = o[2] = 0; for (const auto& q : a.parts) if (q) { for (int j = 0; j < 3; ++j) o[j] += q->b[std::size_t(j)]; ++n; }
+          if (!n || a.parts.empty() || !a.parts[0]) return false; for (int j = 0; j < 3; ++j) o[j] /= n; r[0] = a.parts[0]->a[6]; r[1] = a.parts[0]->a[8]; return true; } return false; };
+      double c1[3], r1[2], c0[3], r0[2]; if (centro(cur(), c1, r1)) { hay = true; for (int j = 0; j < 3; ++j) T[j] = c1[j]; ax = r1[0]; az = r1[1];
+        if (prv().camera.valid && centro(prv(), c0, r0) && std::hypot(c1[0] - c0[0], c1[2] - c0[2]) < 300.0) { for (int j = 0; j < 3; ++j) T[j] = c0[j] + (c1[j] - c0[j]) * alpha_; ax = r0[0] + (r1[0] - r0[0]) * alpha_; az = r0[1] + (r1[1] - r0[1]) * alpha_; } } }
+    if (!hay) { const auto& R = rit->second; const float* q = R.parts.data(); int nT = 0; const double tn = nowSeconds();
+      const double u = !R.prev.empty() && R.when > R.prev_when ? std::clamp((tn - R.when) / (R.when - R.prev_when), 0.0, 1.0) : 1.0;
+      for (std::size_t k = 0; k < R.h.nparts && k * 12 + 11 < R.parts.size(); ++k) if (R.h.present & (1u << k)) { const bool dos = u < 1.0 && (R.prev_present & (1u << k)) && R.prev.size() > k * 12 + 11;
+        for (std::size_t j = 0; j < 3; ++j) { const double c = q[k * 12 + 9 + j], a = dos ? double(R.prev[k * 12 + 9 + j]) : c; T[j] += a + (c - a) * u; } ++nT; }
+      if (nT == 0) return false; for (double& x : T) x /= nT; ax = q[6]; az = q[8]; }
+    const double kPi = 3.14159265358979; camaraMirar(cam, T, kPi - std::atan2(ax, az), !espect_yaw_ok_); espect_yaw_ok_ = true; return true;
+  }
+  void mjAvisoEliminado(std::uint32_t id, const std::string& nom) {
+    mj_muerte_t_[id] = nowSeconds();
+    if (!mjEliminado(id)) return;
+    std::fprintf(log, "multijugador: %08x eliminado (%d muertes, %d vidas)\n", id, muertesDe(id), on_vidas_.load());
+    if (bajasLista()) bajaLinea({"", L3("ELIMINADO", "ELIMINATED", "ВЫБЫЛ"), nombreUnico(id, nom), 0, bajaColor(id)});
+    else onlineOsd(nombreUnico(id, nom) + L3(" QUEDA ELIMINADO", " IS ELIMINATED", " ВЫБЫВАЕТ")); }
+
+  struct FinGana { std::uint32_t id = 0; std::string nom; int skin = 0, eq = 0; };
+  std::vector<FinGana> fin_gana_; int fin_tipo_ = 0, fin_porque_ = 0;
+  std::map<std::uint32_t, double> mj_muerte_t_; double fin_cond_t_ = 0, fin_env_t_ = 0; online::FinMsg fin_msg_{};
+  void partidaFin(int tipo, int porque, int equipo, const std::vector<std::uint32_t>& ids) {
+    if (mj_reloj_t0_.load() <= 0) return;
+    std::vector<FinGana> v; std::string m;
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); const auto& st = N.state();
+      for (const auto id : ids) { FinGana g; g.id = id; const bool yo = id == N.me(); g.nom = nombreUnico(id, yo ? N.name() : N.nameOf(id)); g.skin = -1;
+        for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) if (st.p[i].id == id) { g.skin = st.p[i].skin; g.eq = st.p[i].equipo; if (!yo) if (const std::string s(st.p[i].name, strnlen(st.p[i].name, 16)); !s.empty()) g.nom = nombreUnico(id, s); }
+        if (yo) { g.skin = on_char_.load(); g.eq = on_equipo_.load(); }
+        v.push_back(std::move(g)); } }
+    if (tipo == 1 && !v.empty()) m = v[0].nom + (porque == 2 && lms() ? L3(" ES EL ÚLTIMO EN PIE", " IS THE LAST MAN STANDING", " — ПОСЛЕДНИЙ ВЫЖИВШИЙ") : L3(" GANA LA PARTIDA", " WINS THE MATCH", " ПОБЕЖДАЕТ"));
+    else if (tipo == 2) m = L3("EL EQUIPO ", "TEAM ", "КОМАНДА ") + equipoNombre(equipo) + L3(" GANA LA PARTIDA", " WINS THE MATCH", " ПОБЕЖДАЕТ");
+    else m = L3("EMPATE", "DRAW", "НИЧЬЯ");
+    bool igual = false; { std::lock_guard<std::mutex> g(on_osd_mtx_); igual = fin_t0_.load() > 0 && fin_motivo_ == m && fin_gana_.size() == v.size(); fin_motivo_ = m; fin_gana_ = v; fin_tipo_ = tipo; fin_porque_ = porque; }
+    if (fin_t0_.load() <= 0) fin_t0_ = nowSeconds();
+    if (!igual) { std::string l; for (const auto& g : v) l += " " + g.nom + "(personaje " + std::to_string(g.skin) + ")"; std::fprintf(log, "multijugador: fin de la partida (%s) tipo %d porque %d:%s\n", m.c_str(), tipo, porque, l.c_str()); }
+  }
+  void finMira(double now) {
+    auto& N = online::net(); const auto se = N.seats(); const bool host = N.isHost();
+    if (online::FinMsg f{}; N.takeFin(f)) {
+      std::vector<std::uint32_t> ids; { std::lock_guard<std::mutex> g(on_osd_mtx_); for (int i = 0; i < f.n && i < 6; ++i) { on_score_[std::to_string(f.ids[i])] = f.bajas[i]; on_deaths_[std::to_string(f.ids[i])] = f.muertes[i]; if (f.gana & (1u << i)) ids.push_back(f.ids[i]); } }
+      partidaFin(f.tipo, f.porque, f.equipo, ids); return; }
+    if (fin_t0_.load() > 0) { if (host && fin_msg_.tipo && now - fin_env_t_ >= 0.4) { fin_env_t_ = now; N.sendFin(fin_msg_); } return; }
+    const bool eq = on_modo_.load() == 1; const int vidas = on_vidas_.load(), lim = on_kills_.load();
+    auto eqDe = [&](std::uint32_t id) { return id == N.me() ? mjMiEquipo() : N.equipoOf(id); };
+    auto bajasDe = [&](std::uint32_t id) { std::lock_guard<std::mutex> g(on_osd_mtx_); const auto it = on_score_.find(std::to_string(id)); return it == on_score_.end() ? 0 : it->second; };
+    std::vector<std::uint32_t> vivos; std::set<int> eqVivos, eqTodos; std::map<int, int> sumaEq; int mejor = 0;
+    for (const auto id : se) { if (!mjEliminado(id)) { vivos.push_back(id); eqVivos.insert(eqDe(id)); } eqTodos.insert(eqDe(id)); mejor = std::max(mejor, bajasDe(id)); sumaEq[eqDe(id)] += bajasDe(id); }
+    if (eq) for (const auto& [e, s] : sumaEq) mejor = std::max(mejor, s);
+    const double tl = demo_on_ ? double(demoEsc().segs) : envC("SF3O_PRUEBA_TIEMPO_S") ? std::atof(envC("SF3O_PRUEBA_TIEMPO_S")) : on_tiempo_.load() * 60.0;
+    int porque = -1;
+    if (vidas > 0 && (vivos.empty() ? (se.size() >= 2 || lms()) : se.size() >= 2 && (eq ? eqVivos.size() == 1 && eqTodos.size() >= 2 : vivos.size() == 1))) porque = 2;
+    else if (vidas == 0 && lim > 0 && mejor >= lim) porque = 0;
+    else if (tl > 0 && now - mj_reloj_t0_.load() >= tl) porque = 1;
+    if (porque < 0 || se.empty()) { fin_cond_t_ = 0; return; }
+    if (fin_cond_t_ <= 0) fin_cond_t_ = now;
+    if (now - fin_cond_t_ < (host ? 0.5 : 3.0)) return;
+
+    std::map<int, double> vE; std::map<std::uint32_t, double> vJ; double ultima = -1e18; for (const auto id : se) if (const auto it = mj_muerte_t_.find(id); it != mj_muerte_t_.end()) ultima = std::max(ultima, it->second);
+    for (const auto id : se) { double v = 0;
+      if (porque == 2) { if (!vivos.empty()) v = mjEliminado(id) ? 0 : 1; else { const auto it = mj_muerte_t_.find(id); v = it != mj_muerte_t_.end() && it->second >= ultima - 0.5 ? 1 : 0; } }
+      else v = bajasDe(id) + (vidas > 0 ? 1000.0 * std::max(0, vidas - muertesDe(id)) : 0.0);
+      vJ[id] = v; if (porque == 2) vE[eqDe(id)] = std::max(vE[eqDe(id)], v); else vE[eqDe(id)] += v; }
+    std::vector<std::uint32_t> ids; int tipo = 3, equipo = 0;
+    if (eq) { double mx = -1; for (const auto& [e, v] : vE) mx = std::max(mx, v); std::set<int> g; for (const auto& [e, v] : vE) if (v >= mx) g.insert(e); for (const auto id : se) if (g.count(eqDe(id))) ids.push_back(id); if (g.size() == 1) { tipo = 2; equipo = *g.begin(); } }
+    else { double mx = -1; for (const auto& [i, v] : vJ) mx = std::max(mx, v); for (const auto id : se) if (vJ[id] >= mx) ids.push_back(id); if (ids.size() == 1) tipo = 1; }
+    if (tipo == 2 && equipo < 1) tipo = 3;
+    fin_msg_ = online::FinMsg{}; fin_msg_.tipo = std::uint8_t(tipo); fin_msg_.porque = std::uint8_t(porque); fin_msg_.equipo = std::uint8_t(equipo);
+    for (std::size_t i = 0; i < se.size() && i < 6; ++i) { fin_msg_.ids[i] = se[i]; fin_msg_.bajas[i] = std::uint16_t(bajasDe(se[i])); fin_msg_.muertes[i] = std::uint16_t(muertesDe(se[i])); if (std::find(ids.begin(), ids.end(), se[i]) != ids.end()) fin_msg_.gana = std::uint8_t(fin_msg_.gana | (1u << i)); fin_msg_.n = std::uint8_t(i + 1); }
+    partidaFin(tipo, porque, equipo, ids); if (host) { fin_env_t_ = now; N.sendFin(fin_msg_); }
+  }
+  std::vector<std::vector<std::uint8_t>> on_char_rgb_;
+
+  std::atomic<bool> ol_menu_open_{false}; int ol_sel_ = 0; double ol_t0_ = 0; bool prueba_volvio_ = false; std::atomic<int> on_cuenta_{0}; double on_cuenta_t0_ = 0; std::atomic<bool> on_salir_req_{false};
+  std::map<std::string, int> on_deaths_;
+  bool mj_salida_hecha_ = false;
+  bool onlinePlaying() const { return on_rep_play_.load() || on_net_play_.load(); }
+
+  bool partidaOnlineSinMenus() const { static const bool viejo = envC("SF3O_MJ_MENUS_VIEJO") != nullptr; return onlinePlaying() || (on_mj_.load() && !viejo); }
+  std::array<std::atomic<bool>, 7> mar_usado_{};
+  bool marHuecoUsado(int k) const { return k >= 0 && k < 7 && mar_usado_[std::size_t(k)].load(); }
+
+  struct MarLbl { std::uint32_t id = 0; double p[3]{}; double t = 0; bool vivo = true; };
+  std::array<MarLbl, 7> mar_lbl_{}; std::mutex mar_lbl_mtx_;
+  void setMarLbl(int k, std::uint32_t id, std::int32_t x, std::int32_t y, std::int32_t z, bool vivo) {
+    if (k < 0 || k >= 7) return; std::lock_guard<std::mutex> g(mar_lbl_mtx_);
+    auto& l = mar_lbl_[std::size_t(k)]; l.id = id; l.p[0] = x; l.p[1] = y; l.p[2] = z; l.t = nowSeconds(); l.vivo = vivo;
+  }
+ private:
+  std::string on_ip_;
+
+  std::shared_ptr<std::atomic<double>> on_busca_ = std::make_shared<std::atomic<double>>(-10.0);
+  void onlineBuscaHilo() {
+    const double now = nowSeconds(); const bool vivo = now - on_busca_->load() < 0.3; if (vivo) { on_busca_->store(now); return; }
+    on_busca_ = std::make_shared<std::atomic<double>>(now);
+    std::thread([la = on_busca_] { while (nowSeconds() - la->load() < 0.3) {
+      { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); if (N.mode() == online::Net::Mode::None) { const double t = nowSeconds(); N.poll(t); N.lobbyTick(t, true); } }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2)); } }).detach();
+  }
+  std::vector<online::FoundRoom> on_lista_; double on_lista_t_ = 0; std::string on_salas_, on_sala_vista_;
+  void onlineListaTick() {
+    auto& N = online::net(); std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    if (N.mode() == online::Net::Mode::Member) {
+      if (const std::string h = N.hostTexto(); h != on_sala_vista_) { on_sala_vista_ = h;
+        std::string t = h; int k = 1; std::size_t a = 0; while (a < on_salas_.size() && k < 8) { auto b = on_salas_.find(',', a); if (b == std::string::npos) b = on_salas_.size(); const std::string u = on_salas_.substr(a, b - a); a = b + 1; if (!u.empty() && u != h) { t += "," + u; ++k; } }
+        if (t != on_salas_) { on_salas_ = t; iniSave("online_salas", t); N.setConocidas(t); } }
+    } else on_sala_vista_.clear();
+    const bool ver = menu_open_ && menu_page_ == 44; N.verConocidas(ver); if (!ver) return;
+    onlineBuscaHilo();
+    auto f = N.found(nowSeconds());
+    if (static const char* pr = envC("SF3O_PRUEBA_SALAS"); pr) for (int i = 0; i < std::atoi(pr); ++i) {
+      online::FoundRoom q; static const char* nm[] = {"Jugador Uno", "Halcon", "Zorro_77", "WWWWWWWWWWWWWWW", "Ana", "Nomad", "Teresa", "Kabul 1986", "ro", "Lince"}; std::snprintf(q.r.name, 16, "%s", nm[i % 10]);
+      q.r.host = 0x100u + unsigned(i); q.r.map = std::uint8_t((i * 7) % 20); q.r.max = 6; q.r.players = std::uint8_t(1 + (i * 5) % 6); q.r.playing = i % 3 == 1; q.r.modo = i & 1; q.r.kills = 10; q.r.vidas = i % 4 == 2 ? 3 : 0; q.r.tiempo = std::uint8_t(i % 2 * 10); q.r.blindaje = 100; q.r.opciones = std::uint8_t(i & 7); q.reglas = i != 4; q.eco[0] = i == 4 ? -1.0f : float(12 + i * 37); f.push_back(q); }
+    const std::uint32_t mia = menu_sel_ >= 0 && menu_sel_ < int(on_lista_.size()) ? on_lista_[std::size_t(menu_sel_)].r.host : 0u;
+    std::vector<online::FoundRoom> l;
+    for (const auto& v : on_lista_) for (const auto& n : f) if (n.r.host == v.r.host) { l.push_back(n); break; }
+    for (const auto& n : f) { bool ya = false; for (const auto& v : l) ya = ya || v.r.host == n.r.host; if (!ya) l.push_back(n); }
+    on_lista_ = std::move(l);
+    menu_sel_ = std::clamp(menu_sel_, 0, std::max(0, int(on_lista_.size()) - 1)); for (std::size_t i = 0; i < on_lista_.size(); ++i) if (mia && on_lista_[i].r.host == mia) menu_sel_ = int(i);
+  }
+  std::string on_notice_; double on_notice_until_ = 0;
+  int on_start_seen_ = 0;
+  static std::string onHealthName(int h) {
+    return std::to_string(h) + " POR CIENTO";
+  }
+
+  static int onLangCode() { return !g_idioma_actual ? 0 : *g_idioma_actual == "en" ? 1 : *g_idioma_actual == "ru" ? 2 : 0; }
+  static const char* onLangName(int t) { static const char* n[3] = {"ESPANOL", "INGLES", "RUSO"}; return n[((t % 3) + 3) % 3]; }
+  bool onlineSameLang() const { const auto& st = online::net().state(); for (int i = 1; i < st.n && i < online::kMaxPlayers; ++i) if (st.p[i].team != st.p[0].team) return false; return true; }
+public:
+
+  static const char* equipoNombre(int e) { static const char* n[3][4] = {{"SIN EQUIPO", "AMARILLO", "AZUL", "ROJO"}, {"NO TEAM", "YELLOW", "BLUE", "RED"}, {"БЕЗ КОМАНДЫ", "ЖЁЛТЫЕ", "СИНИЕ", "КРАСНЫЕ"}}; return n[std::clamp(uiLang(), 0, 2)][((e % 4) + 4) % 4]; }
+  static std::uint32_t equipoColor(int e) { static const std::uint32_t c[4] = {0x808080u, 0xf0cc28u, 0x3c78f0u, 0xe0342cu}; return c[((e % 4) + 4) % 4]; }
+private:
+  static const char* onTeamName(int t) { static const char* n[4] = {"ROJO", "AZUL", "VERDE", "TODOS CONTRA TODOS"}; return n[((t % 4) + 4) % 4]; }
+  std::string onCharName(int ci) const { return ci >= 0 && ci < int(on_chars_.size()) ? on_chars_[std::size_t(ci)] : std::string("?"); }
+  static bool N_esInvitado() { return online::net().mode() == online::Net::Mode::Member; }
+  void onlineSaveIni() {
+    if (vsc()) {
+      if (N_esInvitado()) return;
+      iniSave("online_modo", "3"); iniSave("online_vs_mapa", std::to_string(on_arena_.load())); iniSave("online_vs_puntos", std::to_string(on_kills_.load())); iniSave("online_vs_blindaje", std::to_string(on_blindaje_.load())); iniSave("online_vs_cabeza", on_head_.load() ? "1" : "0");
+      iniSave("online_personaje", std::to_string(on_char_.load())); if (!on_ip_.empty()) iniSave("online_ip", on_ip_);
+      return; }
+    if (lms()) {
+      if (N_esInvitado()) return;
+      iniSave("online_modo", "2"); iniSave("online_mapa_lms", std::to_string(lms_mapa_)); iniSave("online_personaje", std::to_string(on_char_.load())); iniSave("online_nombres", std::to_string(on_nombres_.load()));
+      if (!on_ip_.empty()) iniSave("online_ip", on_ip_);
+      return; }
+    iniSave("online_mapa", std::to_string(on_arena_.load())); iniSave("online_personaje", std::to_string(on_char_.load()));
+    iniSave("online_muertes", std::to_string(on_kills_.load())); iniSave("online_vida", std::to_string(on_health_.load()));
+    iniSave("online_cabeza", on_head_.load() ? "1" : "0"); iniSave("online_marionetas", on_mar_.load() ? "1" : "0"); iniSave("online_equipo", std::to_string(on_team_.load()));
+    iniSave("online_bando", std::to_string(on_equipo_.load())); iniSave("online_fuego_amigo", on_ff_.load() ? "1" : "0"); iniSave("online_fuego_amigo_pct", std::to_string(on_ffpct_.load()));
+    iniSave("online_nombres", std::to_string(on_nombres_.load())); iniSave("online_cuadro", on_cuadro_.load() ? "1" : "0");
+    iniSave("online_modo", std::to_string(on_modo_.load())); iniSave("online_blindaje", std::to_string(on_blindaje_.load())); iniSave("online_tiempo", std::to_string(on_tiempo_.load()));
+    iniSave("online_vidas", std::to_string(on_vidas_.load())); iniSave("online_municion", on_municion_.load() ? "1" : "0"); iniSave("online_respawn", std::to_string(on_respawn_.load())); iniSave("online_barra", on_barra_.load() ? "1" : "0"); { char hx[24]; std::snprintf(hx, sizeof hx, "%llx", (unsigned long long)on_armas_.load()); iniSave("online_armas", hx); iniSave("online_armas_v", "58"); std::snprintf(hx, sizeof hx, "%llx", (unsigned long long)salaEspeciales()); iniSave("online_especiales", hx);
+      if (sala_propia_[0]) { std::snprintf(hx, sizeof hx, "%llx", (unsigned long long)sala_propia_[0]); iniSave("online_armas_propias", hx); std::snprintf(hx, sizeof hx, "%llx", (unsigned long long)sala_propia_[1]); iniSave("online_especiales_propias", hx); } }
+    if (!on_ip_.empty()) iniSave("online_ip", on_ip_);
+  }
+  void onlinePushMine() {
+    auto& N = online::net();
+    online::Net::Mine m; m.skin = on_char_.load(); m.team = onLangCode(); m.ready = on_ready_.load(); m.equipo = on_equipo_.load();
+    N.setMine(m);
+    online::Net::Params p; p.map = on_arena_.load(); p.health = on_health_.load(); p.headshots = on_head_.load(); p.marionetas = on_mar_.load() && !envC("SF3O_MINIJUEGO"); p.kills = on_kills_.load(); p.type = on_type_.load(); p.diff = on_diff_.load();
+    p.ff = on_ff_.load(); p.ffPct = on_ffpct_.load(); p.nombres = on_nombres_.load(); p.cuadro = on_cuadro_.load(); p.cuenta = on_cuenta_.load();
+    p.modo = on_modo_.load(); p.blindaje = on_blindaje_.load(); p.tiempo = on_tiempo_.load(); p.vidas = on_vidas_.load(); p.municion = on_municion_.load(); p.respawn = on_respawn_.load(); p.barra = on_barra_.load(); p.armas = salaArmasMascara(); p.especiales = salaEspeciales();
+    N.setParams(p);
+  }
+  void onlineStartNow(const std::string& who) {
+    { std::lock_guard<std::mutex> g(on_osd_mtx_); on_score_.clear(); on_deaths_.clear(); on_bajas_.clear(); fin_gana_.clear(); }
+    mj_muerte_t_.clear(); fin_cond_t_ = 0; fin_env_t_ = 0;
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().marcasFuera(); }
+    ol_menu_open_ = false; on_cuenta_ = 0; on_cuenta_t0_ = 0;
+    if (on_rep_play_.exchange(false)) std::fprintf(log, "multijugador: otra partida durante la partida (reiniciar): se deja la arena\n");
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); on_jugadores_ = int(online::net().seats().size()); vs_pose_ = online::net().state().pad4[0] == 1; }
+on_net_host_ = online::net().isHost();
+    vs_partida_ = false;
+    if (vsc()) { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); const auto& st = N.state(); int k = 0;
+      for (int vuelta = 0; vuelta < 2 && k < 2; ++vuelta) for (int i = 0; i < st.n && i < online::kMaxPlayers && k < 2; ++i) if ((st.p[i].equipo == kVsJugador) == (vuelta == 0)) { vs_ids_[k] = st.p[i].id; vs_char_[k] = int(st.p[i].skin); ++k; }
+      vs_seat_ = vs_ids_[0].load() == N.me() ? 0 : vs_ids_[1].load() == N.me() ? 1 : -1; vs_partida_ = k == 2; vs_fin_campo_ = 0; on_jugadores_ = 2; mj_reloj_t0_ = 0; fin_t0_ = 0;
+      std::fprintf(log, "multijugador: vs clasico: juegan %08x (personaje %d) y %08x (personaje %d); yo %s\n", vs_ids_[0].load(), vs_char_[0].load(), vs_ids_[1].load(), vs_char_[1].load(), vs_seat_.load() < 0 ? "miro" : vs_seat_.load() ? "soy el 2" : "soy el 1"); }
+on_cover_ = (on_net_host_.load() || modoReplicas()) ? 1 : 2; on_cover_pct_ = 0;
+    on_net_play_ = vs_partida_.load() || (!modoReplicas() && !envC("SF3O_MINIJUEGO"));
+    on_my_kills_ = 0; online_deaths_ = 0;
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); const auto se = online::net().seats(); int k = 0; for (std::size_t q = 0; q < se.size(); ++q) if (se[q] == online::net().me()) k = int(q); on_seat_ = k; }
+    onlineOsd(who + " EMPIEZA LA PARTIDA");
+    on_start_req_ = true; on_menu_close_req_ = true;
+    std::fprintf(log, "multijugador: empezar (mapa %d vida %d%% cabeza %d muertes %d personaje %d equipo %d)\n", on_arena_.load(), on_health_.load(), int(on_head_.load()), on_kills_.load(), on_char_.load(), on_team_.load());
+  }
+
+  void onlineField() {
+    static bool loaded = false;
+    if (!loaded) {
+      loaded = true;
+      auto gi = [&](const char* k, int d) { const auto v = iniString(k, ""); return v.empty() ? d : std::atoi(v.c_str()); };
+      { const int am = gi("online_mapa", 0); on_arena_ = am == kArenaGeorgia ? am : std::clamp(am, 0, kArenaLms - 1); } lms_mapa_ = std::clamp(gi("online_mapa_lms", 0), 0, 1); on_type_ = std::clamp(gi("online_tipo", 3), 0, 4);
+      on_diff_ = std::clamp(gi("online_dificultad", 0), 0, 4); on_char_ = std::max(0, gi("online_personaje", 0));
+      on_dmg_ = std::clamp(gi("online_dano", 45), 5, 600); on_kills_ = std::clamp(gi("online_muertes", 10), 0, 99);
+      on_health_ = std::clamp(gi("online_vida", 100), 25, 400); on_head_ = gi("online_cabeza", 1) != 0; on_mar_ = (gi("online_marionetas", 0) != 0 && !envC("SF3O_MINIJUEGO")) || envC("SF3O_PRUEBA_SALA_MARIONETAS");     on_team_ = std::clamp(gi("online_equipo", 3), 0, 3);
+      on_salas_ = iniString("online_salas", ""); online::net().setConocidas(on_salas_);
+    on_ip_ = iniString("online_ip", "");
+      on_equipo_ = std::clamp(gi("online_bando", 0), 0, 3); on_ff_ = gi("online_fuego_amigo", 1) != 0; on_ffpct_ = std::clamp(gi("online_fuego_amigo_pct", 100), 0, 100);
+      on_nombres_ = std::clamp(gi("online_nombres", 1), 0, 2); on_cuadro_ = gi("online_cuadro", 1) != 0;
+      on_modo_ = std::clamp(gi("online_modo", 0), 0, 1); on_blindaje_ = std::clamp(gi("online_blindaje", 100), 0, 200); on_tiempo_ = std::clamp(gi("online_tiempo", 0), 0, 30);
+      on_vidas_ = std::clamp(gi("online_vidas", 0), 0, 10); on_municion_ = gi("online_municion", 0) != 0; on_respawn_ = std::clamp(gi("online_respawn", 0), 0, 5); on_barra_ = gi("online_barra", 1) != 0;
+      { const std::string ha = iniString("online_armas", ""); if (!ha.empty()) { const unsigned long long v = std::strtoull(ha.c_str(), nullptr, 16); on_armas_ = v ? std::uint64_t(v) : ~0ull; }
+        auto hexa = [&](const char* k, std::uint64_t d) { const std::string s = iniString(k, ""); return s.empty() ? d : std::uint64_t(std::strtoull(s.c_str(), nullptr, 16)); };
+        on_especiales_ = hexa("online_especiales", ~0ull); sala_propia_[0] = hexa("online_armas_propias", 0); sala_propia_[1] = hexa("online_especiales_propias", 0);
+        if (gi("online_armas_v", 0) < 58) {
+          constexpr std::uint64_t nuevas = 7ull << 32; std::uint64_t m = on_armas_.load(); bool todas = true;
+          for (const auto& g : salaArmaGrupos()) { bool una = false; for (int q : g) una |= ((m | nuevas) >> q & 1ull) != 0; todas &= una; }
+          if (todas) on_armas_ = m | nuevas; else on_armas_ = m & ~nuevas; }
+        salaListaVista(); }
+      if (const int mo = envC("SF3O_MODO") ? std::clamp(std::atoi(envC("SF3O_MODO")), 0, 3) : gi("online_modo", 0); true) {
+        vs_opc_ = {std::clamp(gi("online_vs_mapa", 10), 10, 19), std::clamp(gi("online_vs_puntos", 10), 1, 40), std::clamp(gi("online_vs_blindaje", 100), 50, 200), gi("online_vs_cabeza", 1) != 0};
+        on_modo_ = mo == 1 ? 1 : 0; if (mo == 2 && mapasSf1().ok()) lmsPon(true); else if (mo == 3) vsPon(true); }
+      if (const char* e = envC("SF3O_BANDO")) on_equipo_ = std::clamp(std::atoi(e), 0, 3);
+    }
+    if (static bool once = false; !once) {
+      once = true;
+      if (const char* c = envC("SF3O_CFG")) { int a = 0, t = 3, d = 0, ch = 0; if (std::sscanf(c, "%d,%d,%d,%d", &a, &t, &d, &ch) == 4) { if (vsc()) on_arena_ = std::clamp(a, 10, 19); else if (!lms()) on_arena_ = a == kArenaGeorgia ? a : std::min(a, kArenaLms - 1); else if (a >= kArenaLms) on_arena_ = a; on_type_ = t; on_diff_ = d; on_char_ = ch; } }
+      if (const char* c = envC("SF3O_EQUIPO")) on_team_ = std::atoi(c) % 4;
+    }
+    onlineNet();
+
+    if (!on_menu_auto_done_ && title_top_.load()) { on_menu_auto_done_ = true; on_menu_open_req_ = true; }
+  }
+  void onlineNet() {
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    onlineOpen();
+    auto& N = online::net();
+    if (!N.ok()) return;
+    if (static const char* pp = envC("SF3O_PRUEBA_PERSONAJE"); pp) for (std::size_t k = 0; k < on_chars_.size(); ++k) { std::string s = on_chars_[k]; for (char& ch : s) if (ch >= 'a' && ch <= 'z') ch = char(ch - 32); if (s.find(pp) != std::string::npos) { on_char_ = int(k); break; } }
+    const double now = nowSeconds();
+    N.poll(now);
+
+    if (N.isHost() && on_cuenta_t0_ > 0) {
+      const int rem = int(std::ceil(5.0 - (now - on_cuenta_t0_)));
+      if (rem != on_cuenta_.load() && rem > 0) { on_cuenta_ = rem; onlinePushMine(); if (envC("SF3O_DIAG_CUENTA")) screenshot(("cuenta_" + std::to_string(rem) + ".ppm").c_str()); }
+      if (rem <= 0) { on_cuenta_t0_ = 0; on_cuenta_ = 0; onlinePushMine(); N.hostStart(); on_start_seen_ = N.state().start; onlineStartNow(N.name()); }
+    }
+
+    {
+      static double t0 = 0; static int hecho = 0;
+      if (!partidaOnlineSinMenus() || on_cover_.load()) t0 = 0; else if (t0 == 0) t0 = now;
+      auto ev = [](const char* k) { const char* e = envC(k); return e ? std::atof(e) : -1.0; };
+      if (t0 > 0) {
+        if (!(hecho & 1) && ev("SF3O_PRUEBA_REINICIAR") >= 0 && now - t0 > ev("SF3O_PRUEBA_REINICIAR") && N.isHost()) { hecho |= 1; on_cuenta_t0_ = now; on_cuenta_ = 5; onlinePushMine(); std::fprintf(log, "multijugador (prueba): reiniciar en 5 s\n"); }
+        if (!(hecho & 2) && ev("SF3O_PRUEBA_CERRAR") >= 0 && now - t0 > ev("SF3O_PRUEBA_CERRAR") && N.isHost()) { hecho |= 2; std::fprintf(log, "multijugador (prueba): cerrar la sala\n"); N.leave(now); on_salir_req_ = true; }
+        if (!(hecho & 4) && ev("SF3O_PRUEBA_MENU") >= 0 && now - t0 > ev("SF3O_PRUEBA_MENU")) { hecho |= 4; ol_menu_open_ = true; ol_t0_ = now; ol_sel_ = 1; }
+        if (!(hecho & 8) && ev("SF3O_PRUEBA_VOLVER_SALA") >= 0 && now - t0 > ev("SF3O_PRUEBA_VOLVER_SALA") && N.isHost()) { hecho |= 8; prueba_volvio_ = true; std::fprintf(log, "multijugador (prueba): todos a la sala\n"); on_ready_ = false; N.hostFin(); onlinePushMine(); on_salir_req_ = true; }
+      }
+    }
+
+    if (vs_partida_.load() && on_net_play_.load() && !on_cover_.load() && mj_reloj_t0_.load() > 0 && fin_t0_.load() <= 0) if (const int q = vsFalta(); q >= 0) vsCorte(vsNombre(q) + L3(" SALIÓ DE LA PARTIDA", " LEFT THE MATCH", " ВЫШЕЛ ИЗ МАТЧА"));
+    if ((on_mj_.load() || vs_partida_.load()) && partidaOnlineSinMenus() && mj_reloj_t0_.load() > 0) {
+      if (!vs_partida_.load()) finMira(now);
+      const double ft = fin_t0_.load();
+      if (ft > 0 && !fin_salido_ && now - ft >= (N.isHost() ? 8.0 : 16.0)) {
+        fin_salido_ = true; mj_reloj_t0_ = 0; fin_t0_ = 0; std::fprintf(log, "multijugador: fin de la partida: a la sala\n");
+        on_ready_ = false; if (N.isHost()) N.hostFin(); onlinePushMine(); on_salir_req_ = true; }
+    }
+
+    if (!on_mj_.load()) mj_salida_hecha_ = false;
+    if (partidaOnlineSinMenus() && !mj_salida_hecha_ && !N.inRoom() && N.mode() != online::Net::Mode::Joining) { on_salir_req_ = false; onlineSalirAhora(); if (on_mj_.load()) mj_salida_hecha_ = true; }
+    if (mj_salida_hecha_) on_salir_req_ = false;
+    if (on_salir_req_.exchange(false)) onlineSalirAhora();
+
+    if (static const char* sp = envC("SF3O_SALA"); sp) {
+      static const double t0 = now; static bool done = false;
+      if (!done && now - t0 > 2.0) {
+        const std::string v = sp;
+        if (v == "crear") { done = true; onlinePushMine(); N.host(now); on_menu_page_req_ = 48; }
+        else if (v == "unirse") { if (static bool ab = false; !ab) { ab = true; on_menu_page_req_ = 44; }     auto f = N.found(now); if (!f.empty()) { done = true; onlinePushMine(); N.joinAddr(f[0].addr, now); on_menu_page_req_ = 48; } }
+        else { done = true; onlinePushMine(); N.joinText(v, now); on_menu_page_req_ = 48; }
+      }
+    }
+    if (static const char* lp = envC("SF3O_LISTO"); lp && N.inRoom() && !on_ready_.load()) {
+      static const double t0 = now;
+      if (now - t0 >= std::atof(lp)) { on_ready_ = true; std::fprintf(log, "multijugador (prueba): listo\n"); }
+    }
+    onlinePushMine();
+    N.lobbyTick(now, !N.inRoom() && N.mode() != online::Net::Mode::Joining);
+    if (std::string t = N.takeNotice(); !t.empty()) { on_notice_ = t; on_notice_until_ = now + 5.0; onlineOsd(t, 4.0); }
+    if (static const char* re = envC("SF3O_PRUEBA_REEMPEZAR"); re && N.isHost()) {
+      static double tv = 0; static bool done = false, jugo = false; if (N.state().start) jugo = true;
+      if ((prueba_volvio_ || jugo) && salaVisible() && N.state().start == 0) { if (tv == 0) { tv = now; if (const char* m2 = envC("SF3O_MODO2"); m2 && !done) { const int q = std::atoi(m2); if (q != 3) vsPon(false); if (q == 2) lmsPon(true); if (q == 3) { lmsPon(false); vsPon(true); } } } } else tv = 0;
+      if (!done && tv > 0 && now - tv >= std::atof(re) && onlineAllReady()) { done = true; N.hostStart(); on_start_seen_ = N.state().start; std::fprintf(log, "multijugador (prueba): EMPEZAR otra vez\n"); onlineStartNow(N.name()); }
+    }
+    if (static const char* ep = envC("SF3O_EMPEZAR_PRUEBA"); ep && N.isHost()) {
+      static const double t0 = now; static bool done = false;
+      if (!done && now - t0 >= std::atof(ep) && onlineAllReady() && (!vsc() || vsCuantos(N.state()) == 2)) { done = true; N.hostStart(); on_start_seen_ = N.state().start; std::fprintf(log, "multijugador (prueba): EMPEZAR\n"); onlineStartNow(N.name()); }
+    }
+    demoCampo(now);
+    if (N.inRoom() && N.state().n >= 2) on_p2_char_ = N.state().p[1].skin;
+    for (int q = 0; q < 6; ++q) on_extra_skin_[q] = (N.inRoom() && N.state().n > 2 + q) ? int(N.state().p[2 + q].skin) : -1;
+    if (modoMarionetas() && N.inRoom() && on_rep_play_.load()) {
+
+      const auto se = N.seats();
+      for (int k = 0; k < 7; ++k) { const std::uint32_t id = mar_ids_[std::size_t(k)].load();
+        if (id) mar_usado_[std::size_t(k)] = true;
+        if (id && std::find(se.begin(), se.end(), id) == se.end()) { mar_ids_[std::size_t(k)] = 0u; std::fprintf(log, "multijugador: MARIONETAS: el hueco %d (%08x) queda vacio (se fue)\n", k, id); } }
+    } else if (modoMarionetas() && N.inRoom() && N.seats().size() >= 2) {
+      for (auto& u : mar_usado_) u = false;
+      const std::uint32_t antes = mar_ids_[0].load() ^ (mar_ids_[1].load() * 3u) ^ (mar_ids_[2].load() * 7u);
+      for (auto& v : mar_ids_) v = 0u;
+      const auto se = N.seats(); int k = 0;
+      for (std::size_t q = 0; q < se.size() && k < 7; ++q) {
+        if (se[q] == N.me()) continue;
+        const int sk = q < std::size_t(N.state().n) ? int(N.state().p[q].skin) : 0;
+        if (k == 0) on_p2_char_ = sk; else on_extra_skin_[k - 1] = sk;
+        mar_ids_[std::size_t(k)] = se[q]; ++k;
+      }
+      for (int q = k - 1; q < 6; ++q) if (q >= 0) on_extra_skin_[q] = -1;
+      if (antes != (mar_ids_[0].load() ^ (mar_ids_[1].load() * 3u) ^ (mar_ids_[2].load() * 7u))) std::fprintf(log, "multijugador: MARIONETAS: %d jugadores mas (J2 = %08x, extra 1 = %08x)\n", k, mar_ids_[0].load(), mar_ids_[1].load());
+    }
+
+    if (!N.inRoom()) sala_eq_nueva_ = true;
+    if (N.inRoom() && !partidaOnlineSinMenus()) {
+
+      if (sala_eq_nueva_) { sala_eq_nueva_ = false; if (!envC("SF3O_BANDO")) on_equipo_ = 0; }
+      const int md = N.isHost() ? on_modo_.load() : N.params().modo; int eq = on_equipo_.load();
+      if (lmsVetado(on_char_.load())) { const bool dj = vsc(); on_char_ = 0; for (int g = 0; g < int(on_char_vs_.size()) && sinDosJ(on_char_.load()); ++g) ++on_char_; onlinePushMine(); on_notice_ = dj ? L3("ESE PERSONAJE NO ESTÁ EN EL MODO DE 2 JUGADORES", "THAT CHARACTER IS NOT IN THE 2-PLAYER MODE", "ЭТОГО ПЕРСОНАЖА НЕТ В РЕЖИМЕ НА ДВОИХ") : L3("GIRDEUX ES EL ENEMIGO: NO SE PUEDE ELEGIR", "GIRDEUX IS THE ENEMY: YOU CANNOT PICK HIM", "ЖИРДО — ВРАГ: ЕГО НЕЛЬЗЯ ВЫБРАТЬ"); on_notice_until_ = nowSeconds() + 3.0; }
+      if (static int mdAntes = -1; md != mdAntes) { mdAntes = md; if (eq >= kVsJugador && md != 3) eq = 0; }
+      if (md == 3) {
+        const auto& st = N.state(); int yo = -1, delante = 0, total = 0, sinPuesto = 0;
+        for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) if (st.p[i].id == N.me()) yo = i;
+        for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) { if (i == yo) continue; const int q = st.p[i].equipo; if (q == kVsJugador) { ++total; if (i < yo) ++delante; } else if (q != kVsEspect && i < yo) ++sinPuesto; }
+        if (yo >= 0) { if (eq != kVsJugador && eq != kVsEspect) { eq = total + sinPuesto < 2 ? kVsJugador : kVsEspect; if (static bool p1 = false; !p1 && envC("SF3O_VS_PUESTO")) { p1 = true; eq = std::atoi(envC("SF3O_VS_PUESTO")); } } else if (eq == kVsJugador && delante >= 2) eq = kVsEspect; }
+      } else if (md != 1 && eq != 0) eq = 0;
+      else if (md == 1 && (eq < 1 || eq > 3)) {
+
+        const auto& st = N.state(); int pred[online::kMaxPlayers] = {}, cnt[4] = {0, 0, 0, 0}, yo = -1;
+        for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) {
+          int q = st.p[i].id == N.me() ? 0 : st.p[i].equipo;
+          if (q < 1 || q > 3) { q = 1; for (int c = 2; c <= 3; ++c) if (cnt[c] < cnt[q]) q = c; }
+          pred[i] = q; ++cnt[q]; if (st.p[i].id == N.me()) yo = i;
+        }
+        if (yo >= 0) eq = pred[yo];
+      }
+      if (eq != on_equipo_.load()) { on_equipo_ = eq; onlinePushMine(); std::fprintf(log, "multijugador: equipo %s (modo %s)\n", eq == kVsJugador ? "JUGADOR" : eq == kVsEspect ? "ESPECTADOR" : equipoNombre(eq), md == 3 ? "vs clasico" : md ? "por equipos" : "todos contra todos"); }
+    }
+
+    if (N.mode() == online::Net::Mode::Member) {
+      const auto p = N.params();
+      on_arena_ = std::clamp(p.map, 0, kOnArenas - 1); on_health_ = std::clamp(p.health, 25, 400); on_head_ = p.headshots; on_mar_ = p.marionetas; on_kills_ = p.kills;
+      on_type_ = std::clamp(p.type, 0, 4); on_diff_ = std::clamp(p.diff, 0, 4);
+      on_ff_ = p.ff; on_ffpct_ = p.ffPct; on_nombres_ = p.nombres; on_cuadro_ = p.cuadro;
+      on_modo_ = p.modo; on_blindaje_ = p.blindaje; on_tiempo_ = p.tiempo; on_vidas_ = p.vidas; on_municion_ = p.municion; on_respawn_ = p.respawn; on_barra_ = p.barra; on_armas_ = p.armas; on_especiales_ = p.especiales & ~kEspBit;
+      if (p.cuenta != on_cuenta_.load()) { on_cuenta_ = p.cuenta; if (p.cuenta) std::fprintf(log, "multijugador: la partida se reinicia en %d\n", p.cuenta); }
+      const int st = N.state().start;
+      if (st != on_start_seen_) {
+        const bool first = on_start_seen_ < 0; const int antes = on_start_seen_;
+        on_start_seen_ = st;
+        if (st != 0 && !first) onlineStartNow(std::string(N.state().p[0].name, strnlen(N.state().p[0].name, 16)));
+        else if (st == 0 && antes > 0 && (partidaOnlineSinMenus() || on_cover_.load() || on_start_req_.load())) {
+          const bool porFin = fin_t0_.load() > 0; mj_reloj_t0_ = 0; fin_t0_ = 0;
+          on_ready_ = false; onlinePushMine(); on_salir_req_ = true; if (!porFin) { on_notice_ = L3("EL ANFITRIÓN VOLVIÓ A LA SALA", "THE HOST WENT BACK TO THE ROOM", "ХОСТ ВЕРНУЛСЯ В КОМНАТУ"); on_notice_until_ = now + 5.0; }
+          std::fprintf(log, "multijugador: el anfitrion volvio a la sala: a la sala\n"); }
+      }
+
+      if (N.takeStateArrived() && on_cover_.load() != 2 && !on_start_req_.load()) { std::fprintf(log, "multijugador: llega la partida sin el aviso de empezar\n"); onlineStartNow(std::string(N.state().p[0].name, strnlen(N.state().p[0].name, 16))); }
+    } else if (!N.isHost()) on_start_seen_ = -1;
+    mapaTick(N, now);
+    for (const auto& k : N.takeKills())
+      onlineScore(k.killer, N.nameOf(k.killer), std::string(k.name, strnlen(k.name, sizeof k.name)), k.victim, int(k.arma), int(k.modo));
+  }
+  bool onlineAllReady() const {
+    const auto& st = online::net().state();
+    for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) if (!st.p[i].ready) return false;
+    return online::net().mapaFaltan() == 0;
+  }
+  std::atomic<bool> on_menu_close_req_{false};
+  std::atomic<int> on_menu_page_req_{0};
+
+  void onlineInput(bool f10) {
+    onlineListaTick();
+    if ((on_menu_open_req_.exchange(false) || f10) && !menu_open_ && !launcher_) { openMenu(); goPage(online::net().inRoom() ? 48 : 45, 0); if (menu_page_ == 45) onlineVolverMenu(1110); if (envC("SF3O_DIAG_LATIDO")) std::fprintf(log, "menu multijugador: abierto (peticion o F10)\n"); }
+    if (static const char* pa = envC("SF3O_PRUEBA_ATRAS"); pa) {
+      static double t0 = nowSeconds(); static bool hecho = false;
+      if (!hecho && nowSeconds() - t0 > std::atof(pa) && menu_open_) { hecho = true; if (envC("SF3O_PRUEBA_CERRAR")) closeMenu(); else menuBack(false); std::fprintf(log, "PRUEBA: atras en la pagina %d -> pagina %d, menu %d\n", 45, menu_page_, int(menu_open_)); }
+    }
+    if (static const bool fb = envC("SF3O_FOTOS_BAJA") != nullptr; fb && baja_t_ > 0) {
+      static const double at[] = {0.25, 0.6, 1.2, 2.2, 3.4}; static double de = 0; static int k = 0, v = 0; if (de != baja_t_) { de = baja_t_; k = 0; ++v; }
+      if (k < 5 && nowSeconds() - baja_t_ > at[k]) { screenshot(("baja_" + std::to_string(online::net().isHost() ? 1 : 2) + "_" + std::to_string(v) + "_" + std::to_string(k) + ".ppm").c_str()); ++k; }
+    }
+    if (static const char* pf = envC("SF3O_PRUEBA_FOTOS"); pf) {
+      static double t1 = nowSeconds(); static int nf = 0;
+      if (nowSeconds() - t1 > std::atof(pf) * (nf + 1) && nf < 12) { screenshot(("prueba_" + std::to_string(nf) + ".ppm").c_str()); std::fprintf(log, "PRUEBA: foto %d menu %d pagina %d titulo %d\n", nf, int(menu_open_), menu_page_, int(title_top_.load())); ++nf; }
+    }
+
+    if (static const bool orig = envC("SF3O_MENU_ORIGINAL") != nullptr; !orig && on_menu_auto_done_ && !menu_open_ && !launcher_ && (title_top_.load() || title_sub_.load()) &&
+        on_cover_.load() == 0 && !on_net_play_.load() && !on_rep_play_.load() && !on_start_req_.load() && exit_fade_t_ <= 0) {
+      openMenu(); goPage(online::net().inRoom() ? 48 : 45, 0); if (menu_page_ == 45) onlineVolverMenu(1110); if (envC("SF3O_DIAG_LATIDO")) std::fprintf(log, "menu multijugador: abierto (titulo sin menu: cubierta %d)\n", on_cover_.load());
+    }
+    if (const int pg = on_menu_page_req_.exchange(0); pg && menu_open_) goPage(pg, 0);
+    if (static const char* pp = envC("SF3O_PRUEBA_PAGINA"); pp && menu_open_ && menu_page_ == 45) { static bool hecho = false; if (!hecho) { hecho = true; const int q = std::atoi(pp); if (q == 39) openExitConfirm(); else if (q >= 30 && q <= 37) { openTitleOptions(); goPage(q, 0); } else goPage(q, 0); } }
+    if (on_menu_close_req_.exchange(false) && menu_open_ && (menu_page_ == 44 || menu_page_ == 45 || menu_page_ == 47 || menu_page_ == 48 || menu_page_ == 49)) { on_edit_ = 0; closeMenu(); if (envC("SF3O_DIAG_LATIDO")) std::fprintf(log, "menu multijugador: cerrado para empezar\n"); }
+    if (static const char* mp = envC("SF3O_MENUFOTO_PARTIDA"); mp && ol_menu_open_.load()) {
+      static double t0 = nowSeconds(); static std::size_t shot = 0;
+      std::vector<double> at; { std::string v = mp; std::size_t a = 0; while (a < v.size()) { auto b = v.find(',', a); if (b == std::string::npos) b = v.size(); at.push_back(std::atof(v.substr(a, b - a).c_str())); a = b + 1; } }
+      if (shot < at.size() && nowSeconds() - t0 > at[shot]) { screenshot(("menu_partida_" + std::to_string(shot) + ".ppm").c_str()); std::fprintf(log, "PRUEBA: foto del menu de la partida %zu (opcion %d)\n", shot, ol_sel_); ++shot; }
+    }
+    if (static const char* mf = envC("SF3O_MENUFOTO"); mf && menu_open_) {
+      static double t0 = nowSeconds(); static std::size_t shot = 0;
+      std::vector<double> at; { std::string v = mf; std::size_t a = 0; while (a < v.size()) { auto b = v.find(',', a); if (b == std::string::npos) b = v.size(); at.push_back(std::atof(v.substr(a, b - a).c_str())); a = b + 1; } }
+      if (shot < at.size() && nowSeconds() - t0 > at[shot]) { screenshot(("menu_multijugador_" + std::to_string(shot) + ".ppm").c_str()); ++shot; }
+    }
+  }
+
+  std::vector<std::pair<std::string, int>> onlineMenuItems() const {
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    const bool en = uiLang() != 0;
+    auto& N = online::net();
+    const double now = nowSeconds();
+    auto lr = [](const std::string& a, const std::string& b) { return a + ": < " + b + " >"; };
+    std::vector<std::pair<std::string, int>> v;
+    if (menu_page_ == 44) {
+      for (std::size_t i = 0; i < on_lista_.size(); ++i) v.push_back({std::string(on_lista_[i].r.name, strnlen(on_lista_[i].r.name, 16)), 1200 + int(i)});
+      if (v.empty()) v.push_back({"", 1190});
+      return v; }
+    if (now < on_notice_until_) v.push_back({"AVISO: " + on_notice_, 1190});
+    if (menu_page_ == 47) {
+      v.push_back({L3("IP DE LA SALA: ", "ROOM IP: ", "IP КОМНАТЫ: ") + on_ip_ + "_", 1120});
+      v.push_back({N.mode() == online::Net::Mode::Joining ? L3("CONECTANDO...", "CONNECTING...", "ПОДКЛЮЧЕНИЕ...") : L3("UNIRSE", "JOIN", "ВОЙТИ"), 1121});
+      v.push_back({L3("(ESCRIBE LA IP CON LOS NÚMEROS Y EL PUNTO; PUERTO: IP:27961)", "(TYPE THE IP WITH THE NUMBERS AND THE DOT; PORT: IP:27961)", "(ВВЕДИТЕ IP ЦИФРАМИ И ТОЧКОЙ; ПОРТ: IP:27961)"), 1190});
+      v.push_back({L3("VOLVER", "BACK", "НАЗАД"), 1122});
+      return v;
+    }
+    if (menu_page_ == 49) {
+      v.push_back({L3("NOMBRE: ", "NAME: ", "ИМЯ: ") + (on_edit_ == 1 ? on_edit_txt_ + "_" : N.name()), 1160});
+      v.push_back({lr(L3("PERSONAJE", "CHARACTER", "ПЕРСОНАЖ"), onCharName(on_char_.load())), 1130});
+      v.push_back({L3("PUERTO: ", "PORT: ", "ПОРТ: ") + (on_edit_ == 2 ? on_edit_txt_ + "_" : std::to_string(N.port())), 1162});
+      v.push_back({L3("VOLVER", "BACK", "НАЗАД"), 1163});
+      return v;
+    }
+    if (menu_page_ == 48) {
+      if (N.mode() == online::Net::Mode::Joining) { v.push_back({"CONECTANDO CON LA SALA...", 1190}); v.push_back({"SALIR", 1138}); return v; }
+      if (!N.inRoom()) { v.push_back({"NO ESTAS EN NINGUNA SALA", 1190}); v.push_back({"VOLVER", 1138}); return v; }
+      const auto& st = N.state();
+      for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) {
+        const auto& p = st.p[i];
+        std::string line = std::to_string(i + 1) + ". " + std::string(p.name, strnlen(p.name, 16)) + (p.id == N.me() ? " (TU)" : "");
+        line += "  -  " + onCharName(p.skin) + ((N.params().marionetas || envC("SF3O_MINIJUEGO")) ? std::string("  -  ") + equipoNombre(p.equipo) : std::string()) + "  -  " + onLangName(p.team) + "  -  " + (i == 0 ? "ANFITRION" : (p.ready ? "LISTO" : "NO ESTA LISTO"));
+        v.push_back({line, 1300 + i});
+      }
+      v.push_back({"JUGADORES: " + std::to_string(st.n) + " DE " + std::to_string(online::maxJugadores()), 1190});
+
+v.push_back({lr("PERSONAJE", onCharName(on_char_.load())), 1130});
+      if (N.params().marionetas || envC("SF3O_MINIJUEGO")) v.push_back({lr("EQUIPO", equipoNombre(on_equipo_.load())), 1140});
+      if (!N.isHost()) v.push_back({lr("LISTO", on_ready_.load() ? "SI" : "NO"), 1132});
+      const auto p = N.params();
+      const bool h = N.isHost();
+      auto opt = [&](const std::string& a, const std::string& b, int id) { v.push_back({h ? lr(a, b) : a + ": " + b, id}); };
+      if (envC("SF3O_MINIJUEGO")) v.push_back({"MODO: ELIMINACION (HASTA 6 JUGADORES)", 1190});
+      else opt("MODO DE JUEGO", p.marionetas ? "HASTA 6 JUGADORES" : "CLASICO (2 JUGADORES)", 1139);
+      opt("MAPA", onArenaName(p.map, en), 1133);
+      opt("BLINDAJE", onHealthName(p.health), 1134);
+      opt("DISPAROS A LA CABEZA", p.headshots ? "SI" : "NO", 1135);
+      opt(envC("SF3O_MINIJUEGO") ? "ELIMINACIONES PARA GANAR" : "PUNTOS PARA GANAR", std::to_string(std::max(1, p.kills)), 1136);
+      if (p.marionetas) {
+        static const char* nom[3] = {"NO", "NOMBRE DEL JUGADOR", "NOMBRE DEL EQUIPO"};
+        opt("FUEGO AMIGO", p.ff ? "SI" : "NO", 1141);
+        if (p.ff) opt("DANO DEL FUEGO AMIGO", std::to_string(p.ffPct) + "%", 1142);
+        opt("NOMBRES SOBRE LOS PERSONAJES", nom[std::clamp(p.nombres, 0, 2)], 1143);
+        opt("CUADRO DEL COLOR DEL EQUIPO", p.cuadro ? "SI" : "NO", 1144);
+      }
+      if (h) {
+        int notReady = 0; for (int i = 1; i < st.n; ++i) if (!st.p[i].ready) ++notReady;
+        v.push_back({notReady ? "EMPEZAR PARTIDA (FALTAN " + std::to_string(notReady) + " POR ESTAR LISTOS)" : std::string("EMPEZAR PARTIDA"), 1137});
+      } else v.push_back({"EL ANFITRION EMPIEZA LA PARTIDA CUANDO TODOS ESTEN LISTOS", 1190});
+      v.push_back({h ? "CERRAR LA SALA" : "SALIR DE LA SALA", 1138});
+      return v;
+    }
+
+    v.push_back({L3("CREAR PARTIDA", "CREATE GAME", "СОЗДАТЬ ИГРУ"), 1110});
+    v.push_back({L3("BUSCAR SALAS", "FIND ROOMS", "НАЙТИ КОМНАТУ"), 1166});
+    v.push_back({L3("UNIRSE POR IP", "JOIN BY IP", "ВОЙТИ ПО IP"), 1111});
+    v.push_back({L3("PERFIL", "PROFILE", "ПРОФИЛЬ"), 1161});
+    v.push_back({L3("OPCIONES", "OPTIONS", "НАСТРОЙКИ"), 1164});
+    v.push_back({L3("SALIR DEL JUEGO", "QUIT GAME", "ВЫЙТИ ИЗ ИГРЫ"), 1109});
+    return v;
+  }
+  bool onlineMenuActivate(int id, int dir) {
+    if (id < 1100 || id >= 1400) return false;
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    auto& N = online::net();
+    const double now = nowSeconds();
+    const int d = dir == 0 ? 1 : dir;
+    auto cyc = [&](std::atomic<int>& a, int n) { a = ((a.load() + d) % n + n) % n; };
+    switch (id) {
+      case 1109: if (dir == 0) openExitConfirm(); return true;
+      case 1110: if (dir == 0) { onlinePushMine(); N.host(now); on_ready_ = false; goPage(48, 0); } return true;
+      case 1111: if (dir == 0) goPage(47, 0); return true;
+      case 1166: if (dir == 0) { on_lista_.clear(); goPage(44, 0); on_lista_t_ = now; } return true;
+      case 1121: if (dir == 0 && !on_ip_.empty()) { onlinePushMine(); on_ready_ = false; if (N.joinText(on_ip_, now)) { onlineSaveIni(); goPage(48, 0); } else { on_notice_ = "DIRECCION NO VALIDA"; on_notice_until_ = now + 4.0; } } return true;
+      case 1122: if (dir == 0) onlineVolverMenu(1111); return true;
+      case 1160: if (dir == 0) { on_edit_ = 1; on_edit_txt_ = N.name(); on_edit_pad_ = 0xffffffffu; } return true;
+      case 1161: if (dir == 0) goPage(49, 0); return true;
+      case 1162: if (dir == 0) { on_edit_ = 2; on_edit_txt_ = std::to_string(N.port()); on_edit_pad_ = 0xffffffffu; } return true;
+      case 1163: if (dir == 0) onlineVolverMenu(1161); return true;
+      case 1164: if (dir == 0) openTitleOptions(); return true;
+      case 1130: cyc(on_char_, std::max<int>(1, int(on_chars_.size()))); for (int g = 0; g < 8 && lmsVetado(on_char_.load()); ++g) cyc(on_char_, std::max<int>(1, int(on_chars_.size()))); break;
+      case 1131: cyc(on_team_, 4); break;
+      case 1132: on_ready_ = !on_ready_.load(); break;
+      case 1133: if (N.isHost()) { if (lms()) { lms_mapa_ = 1 - (on_arena_.load() - kArenaLms); on_arena_ = kArenaLms + lms_mapa_; } else if (vsc()) on_arena_ = 10 + ((on_arena_.load() - 10 + d) % 10 + 10) % 10; else { const auto v = onArenasLista(); const int n = int(v.size()), k = int(std::find(v.begin(), v.end(), on_arena_.load()) - v.begin()); on_arena_ = v[std::size_t(((k >= n ? 0 : k + d) % n + n) % n)]; } } break;
+      case 1134: if (N.isHost()) { static const int o[] = {50, 75, 100, 125, 150, 200}; int i = 2; for (int k = 0; k < 6; ++k) if (o[k] == on_health_.load()) i = k; on_health_ = o[((i + d) % 6 + 6) % 6]; } break;
+      case 1135: if (N.isHost()) on_head_ = !on_head_.load(); break;
+      case 1139: if (N.isHost() && !envC("SF3O_MINIJUEGO")) on_mar_ = !on_mar_.load(); break;
+      case 1140: cyc(on_equipo_, 4); break;
+      case 1141: if (N.isHost()) on_ff_ = !on_ff_.load(); break;
+      case 1142: if (N.isHost()) { static const int o[] = {10, 25, 50, 75, 100}; int i = 4; for (int k = 0; k < 5; ++k) if (o[k] == on_ffpct_.load()) i = k; on_ffpct_ = o[((i + d) % 5 + 5) % 5]; } break;
+      case 1143: if (N.isHost()) on_nombres_ = on_nombres_.load() ? 0 : 1; break;
+      case 1150: if (N.isHost()) { int m = on_modo_.load(); do m = ((m + d) % 4 + 4) % 4; while (m == 2 && !mapasSf1().ok()); if (vsc()) vsPon(false); if (m == 3) vsPon(true); else if (m == 2) lmsPon(true); else lmsPon(false, m); } break;
+      case 1151: if (N.isHost()) on_municion_ = !on_municion_.load(); break;
+      case 1155: if (N.isHost()) on_barra_ = !on_barra_.load(); break;
+      case 1157: if (N.isHost()) { static const int o[] = {0, 1, 3, 5, 10}; int i = 0; for (int k = 0; k < 5; ++k) if (o[k] == on_vidas_.load()) i = k; on_vidas_ = o[((i + d) % 5 + 5) % 5]; } break;
+      case 1156: if (N.isHost()) on_ff_ = !on_ff_.load(); break;
+      case 1154: if (N.isHost()) { static const int o[] = {0, 3, 5, 10, 15, 20}; int i = 0; for (int k = 0; k < 6; ++k) if (o[k] == on_tiempo_.load()) i = k; on_tiempo_ = o[((i + d) % 6 + 6) % 6]; } break;
+      case 1153: if (N.isHost()) { static const int o[] = {0, 10, 15, 20}; int i = 0; for (int k = 0; k < 4; ++k) if (o[k] == on_respawn_.load()) i = k; on_respawn_ = o[((i + d) % 4 + 4) % 4]; } break;
+      case 1152: if (N.isHost()) { if (vsc()) { static const int o[] = {50, 75, 100, 125, 150, 200}; int i = 2; for (int k = 0; k < 6; ++k) if (o[k] == on_blindaje_.load()) i = k; on_blindaje_ = o[((i + d) % 6 + 6) % 6]; break; }     static const int o[] = {0, 25, 50, 75, 100, 200}; int i = 4; for (int k = 0; k < 6; ++k) if (o[k] == on_blindaje_.load()) i = k; on_blindaje_ = o[((i + d) % 6 + 6) % 6]; } break;
+      case 1144: if (N.isHost()) on_cuadro_ = !on_cuadro_.load(); break;
+      case 1136: if (N.isHost()) { static const int o[] = {3, 5, 7, 10, 15, 20, 40}; int i = 3; for (int k = 0; k < 7; ++k) if (o[k] == on_kills_.load()) i = k; on_kills_ = o[((i + d) % 7 + 7) % 7]; } break;
+      case 1137:
+        if (dir != 0 || !N.isHost()) return true;
+        if (!onlineAllReady()) { bool listos = true; for (int i = 0; i < N.state().n && i < online::kMaxPlayers; ++i) listos = listos && N.state().p[i].ready;
+          on_notice_ = listos ? L3("ENVIANDO EL MAPA A LOS DEMÁS JUGADORES...", "SENDING THE MAP TO THE OTHER PLAYERS...", "ОТПРАВКА КАРТЫ ДРУГИМ ИГРОКАМ...") : std::string("TODAVIA HAY JUGADORES QUE NO ESTAN LISTOS"); on_notice_until_ = now + 4.0; return true; }
+        if (vsc() && vsCuantos(N.state()) != 2) { on_notice_ = L3("HACEN FALTA DOS JUGADORES (CUADRADO: JUGADOR O ESPECTADOR)", "TWO PLAYERS ARE NEEDED (SQUARE: PLAYER OR SPECTATOR)", "НУЖНЫ ДВА ИГРОКА (КВАДРАТ: ИГРОК ИЛИ ЗРИТЕЛЬ)"); on_notice_until_ = now + 4.0; return true; }
+        onlinePushMine(); N.hostStart(); on_start_seen_ = N.state().start; onlineSaveIni();
+        onlineStartNow(N.name()); closeMenu();
+        return true;
+      case 1138: if (dir == 0) { N.leave(now); on_ready_ = false; goPage(45, 0); } return true;
+      default:
+        if (id >= 1200 && id < 1300 && dir == 0) {
+          const std::size_t i = std::size_t(id - 1200);
+          if (i < on_lista_.size()) { const auto& r = on_lista_[i].r;
+            if (r.players >= r.max) { on_notice_ = L3("LA SALA ESTÁ LLENA", "THE ROOM IS FULL", "КОМНАТА ЗАПОЛНЕНА"); on_notice_until_ = now + 3.0; }
+            else { onlinePushMine(); on_ready_ = false; N.joinAddr(on_lista_[i].addr, now); goPage(48, 0); } }
+        }
+        return true;
+    }
+    onlineSaveIni(); onlinePushMine();
+    return true;
+  }
+
+  void onlineVolverMenu(int id) {
+    goPage(45, 0); const auto it = menuItems(); for (std::size_t i = 0; i < it.size(); ++i) if (it[i].id == id) menu_sel_ = int(i);
+    prev_menu_rb_ = 0xffff;
+  }
+  int on_edit_ = 0; std::string on_edit_txt_; std::uint32_t on_edit_pad_ = 0;
+  template <class Edge>
+  bool onlineEditInput(Edge& edge, const Uint8* k) {
+    if (!menu_open_ || menu_page_ != 49) { on_edit_ = 0; return false; }
+    std::uint32_t pad = 0; if (pad_) for (int b : {int(SDL_CONTROLLER_BUTTON_A), int(SDL_CONTROLLER_BUTTON_START), int(SDL_CONTROLLER_BUTTON_B)}) if (SDL_GameControllerGetButton(pad_, SDL_GameControllerButton(b))) pad |= 1u << b;
+    const std::uint32_t pe = pad & ~on_edit_pad_; on_edit_pad_ = pad;
+    const bool guardar = edge(SDL_SCANCODE_RETURN) | edge(SDL_SCANCODE_KP_ENTER) | bool(pe & ((1u << SDL_CONTROLLER_BUTTON_A) | (1u << SDL_CONTROLLER_BUTTON_START)));
+    const bool cancelar = edge(SDL_SCANCODE_ESCAPE) | bool(pe & (1u << SDL_CONTROLLER_BUTTON_B));
+    const std::size_t maxc = on_edit_ == 1 ? 15u : 5u; bool any = false;
+    if (edge(SDL_SCANCODE_BACKSPACE)) { if (!on_edit_txt_.empty()) on_edit_txt_.pop_back(); any = true; }
+    const bool may = (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) != ((SDL_GetModState() & KMOD_CAPS) != 0);
+    for (int sc = SDL_SCANCODE_A; sc < SDL_NUM_SCANCODES; ++sc) {
+      if (sc >= SDL_SCANCODE_RETURN && sc <= SDL_SCANCODE_TAB) continue;
+      char c = 0;
+      if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_0) c = sc == SDL_SCANCODE_KP_0 ? '0' : char('1' + (sc - SDL_SCANCODE_KP_1));
+      else { const SDL_Keycode kc = SDL_GetKeyFromScancode(SDL_Scancode(sc)); if ((kc >= 'a' && kc <= 'z') || (kc >= '0' && kc <= '9') || kc == ' ' || kc == '-' || kc == '.' || kc == '_') c = char(kc); }
+      if (!c || !edge(SDL_Scancode(sc))) continue;
+      if (on_edit_ == 2 && (c < '0' || c > '9')) continue;
+      if (on_edit_txt_.size() < maxc) on_edit_txt_ += c >= 'a' && c <= 'z' && may ? char(c - 32) : c;
+      any = true; }
+    if (any) menuSound(false);
+    if (!guardar && !cancelar) return true;
+    menuSound(guardar);
+    if (guardar) {
+      std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); std::string t = on_edit_txt_;
+      while (!t.empty() && t.back() == ' ') t.pop_back(); while (!t.empty() && t[0] == ' ') t.erase(0, 1);
+      if (on_edit_ == 1) { if (!t.empty()) { N.setName(t); iniSave("online_nombre", t); onlinePushMine(); } }
+      else if (const int p = std::atoi(t.c_str()); p >= 1024 && p <= 65535) {
+        if (N.cambiaPuerto(p, iniString("online_conectar", ""))) iniSave("online_puerto", std::to_string(p));
+        else { on_notice_ = L3("NO SE PUDO ABRIR ESE PUERTO", "COULD NOT OPEN THAT PORT", "НЕ УДАЛОСЬ ОТКРЫТЬ ЭТОТ ПОРТ"); on_notice_until_ = nowSeconds() + 4.0; } }
+      else { on_notice_ = L3("EL PUERTO VA DE 1024 A 65535", "THE PORT GOES FROM 1024 TO 65535", "ПОРТ: ОТ 1024 ДО 65535"); on_notice_until_ = nowSeconds() + 4.0; }
+    }
+    on_edit_ = 0; prev_menu_rb_ = 0xffff; prev_pad_menu_ = 0xffffffffu;
+    return true;
+  }
+
+  template <class Edge>
+  bool onlineTextInput(Edge& edge, const Uint8* k) {
+    if (on_edit_) return onlineEditInput(edge, k);
+    if (!menu_open_ || menu_page_ != 47) return false;
+    auto items = menuItems();
+    if (menu_sel_ < 0 || menu_sel_ >= int(items.size()) || items[std::size_t(menu_sel_)].id != 1120) return false;
+    bool any = false;
+    for (int sc = SDL_SCANCODE_1; sc <= SDL_SCANCODE_0; ++sc) if (edge(SDL_Scancode(sc))) { on_ip_ += sc == SDL_SCANCODE_0 ? '0' : char('1' + (sc - SDL_SCANCODE_1)); any = true; }
+    for (int sc = SDL_SCANCODE_KP_1; sc <= SDL_SCANCODE_KP_0; ++sc) if (edge(SDL_Scancode(sc))) { on_ip_ += sc == SDL_SCANCODE_KP_0 ? '0' : char('1' + (sc - SDL_SCANCODE_KP_1)); any = true; }
+    const bool shift = k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT];
+    if (edge(SDL_SCANCODE_PERIOD) || edge(SDL_SCANCODE_KP_PERIOD)) { on_ip_ += shift ? ':' : '.'; any = true; }
+    if (edge(SDL_SCANCODE_SEMICOLON)) { on_ip_ += ':'; any = true; }
+    if (edge(SDL_SCANCODE_BACKSPACE)) { if (!on_ip_.empty()) on_ip_.pop_back(); any = true; }
+    if (on_ip_.size() > 40) on_ip_.resize(40);
+    if (any) menuSound(false);
+    return any;
+  }
+
+ public:
+  std::atomic<int> on_cover_{0};
+  std::atomic<bool> on_yo_fundido_{false};
+  std::atomic<int> mj_negro_{0};
+
+  struct MjMarca { char tipo; std::int32_t p[3]; int rumbo; int cont = -1; };
+  std::mutex mj_marcas_mtx_; std::vector<MjMarca> mj_marcas_; std::string mj_marcas_arena_;
+  std::atomic<bool> mj_grabar_punto_{false}, mj_borrar_punto_{false}, mj_debug_{false};
+  std::atomic<bool> mj_probar_{false};
+  std::atomic<int> mj_cont_{-1};
+  std::mutex mj_armas_mtx_; std::vector<std::pair<int, std::string>> mj_armas_;
+  std::atomic<int> mj_tipo_{0}; std::atomic<std::int32_t> mj_yo_[3] = {0, 0, 0}; std::atomic<bool> mj_yo_ok_{false};
+  static constexpr char kMjTipos[4] = {'J', 'C', 'A', 'V'};
+  static const char* mjTipoNombre(char t) { return t == 'J' ? "SALIDA DE JUGADOR" : t == 'C' ? "CAJA" : t == 'A' ? "ARMA SUELTA" : t == 'V' ? "CHALECO" : "?"; }
+  static std::uint32_t mjTipoColor(char t) { return t == 'J' ? 0xffa030u : t == 'C' ? 0x20d0ffu : t == 'A' ? 0x3030ffu : t == 'V' ? 0x50ff30u : 0xffffffu; }
+
+  static inline std::array<std::atomic<int>, 44> mj_mapa_src{};
+  static std::string mjMapaCarpetaDe(const std::string& ar, int src) {
+    if (src == 0) return envC("SF3O_SIN_MAPAS_EDITOR") ? std::string() : (envC("SF3O_MAPAS_EDITOR") ? std::string(envC("SF3O_MAPAS_EDITOR")) + "/" : dataDir() + "mapas_editor/") + ar + "/";
+    if (src == 1) return (envC("SF3O_MAPAS_RECIBIDOS") ? std::string(envC("SF3O_MAPAS_RECIBIDOS")) + "/" : dataDir() + "mapas_recibidos/") + ar + "/";
+    return std::string(); }
+  static int mjMapaSrc(const std::string& ar) { const int k = ar.size() >= 7 ? std::atoi(ar.c_str() + 5) : 0; return k >= 1 && k <= 43 ? mj_mapa_src[std::size_t(k)].load() : 0; }
+  static std::string mjMapaCarpeta(const std::string& ar) { return mjMapaCarpetaDe(ar, mjMapaSrc(ar)); }
+  struct MjMapaTxt { bool f1 = false; std::string bin = "original", dlf = "original", wld = "original", sal = "salidas.txt"; };
+  static MjMapaTxt mjMapaTxt(const std::string& carpeta) {
+    MjMapaTxt t; if (carpeta.empty()) return t; std::ifstream m(carpeta + "mapa.txt"); std::string ln;
+    while (m && std::getline(m, ln)) { if (!ln.empty() && ln.back() == '\r') ln.pop_back(); if (ln.empty() || ln[0] == '#') continue; char k[32] = {}, v[96] = {};
+      if (std::sscanf(ln.c_str(), "%31s %95s", k, v) == 2) { const std::string q = k; if (q == "formato" && !std::strcmp(v, "1")) t.f1 = true; else if (q == "salidas") t.sal = v; else if (q == "bin") t.bin = v; else if (q == "dlf") t.dlf = v; else if (q == "wld") t.wld = v; } }
+    return t; }
+  static std::string mjMarcasRutaDe(const std::string& ar, int src) {
+    if (!ar.empty()) { const std::string ed = mjMapaCarpetaDe(ar, src); const auto t = mjMapaTxt(ed); std::error_code ec;
+      if (t.f1 && std::filesystem::exists(ed + t.sal, ec)) return ed + t.sal; }
+    return src == 0 ? dataDir() + "puntos_salida.txt" : std::string(); }
+  static std::string mjMarcasRuta(const std::string& ar = std::string()) { return mjMarcasRutaDe(ar, mjMapaSrc(ar)); }
+
+  static std::vector<char> mjMapaPaquete(const std::string& ar, int src) {
+    const std::string ed = mjMapaCarpetaDe(ar, src); const auto t = mjMapaTxt(ed); std::vector<char> z[4];
+    auto lee = [](const std::string& r, std::vector<char>& o) { std::ifstream f(r, std::ios::binary); if (!f) return false; o.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()); return !o.empty(); };
+    { std::ifstream f(mjMarcasRutaDe(ar, src)); std::string ln; while (f && std::getline(f, ln)) { while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back(); if (ln.rfind(ar + " ", 0) == 0) { z[0].insert(z[0].end(), ln.begin(), ln.end()); z[0].push_back('\n'); } } }
+    if (t.f1) { bool ok = true; const std::string* n[3] = {&t.bin, &t.dlf, &t.wld}; for (int k = 0; k < 3; ++k) if (*n[k] != "original") ok = lee(ed + *n[k], z[k + 1]) && ok;
+      if (!ok) for (int k = 1; k < 4; ++k) z[k].clear(); }
+    std::vector<char> o; if (z[0].empty() && z[1].empty() && z[2].empty() && z[3].empty()) return o;
+    const char mg[] = "SF3MAPA1"; o.insert(o.end(), mg, mg + 8);
+    for (const auto& q : z) { const auto n = std::uint32_t(q.size()); const char* c = reinterpret_cast<const char*>(&n); o.insert(o.end(), c, c + 4); o.insert(o.end(), q.begin(), q.end()); }
+    return o; }
+  static std::uint64_t mjMapaHuella(const std::vector<char>& d) { if (d.empty()) return 0; std::uint64_t h = 1469598103934665603ull; for (const char c : d) { h ^= std::uint8_t(c); h *= 1099511628211ull; } return h ? h : 1; }
+  static bool mjMapaEscribe(const std::string& ar, const std::vector<char>& d) {
+    if (d.size() < 24 || std::memcmp(d.data(), "SF3MAPA1", 8) != 0) return false;
+    std::span<const char> z[4]; std::size_t o = 8;
+    for (auto& q : z) { std::uint32_t n = 0; if (o + 4 > d.size()) return false; std::memcpy(&n, d.data() + o, 4); o += 4; if (n > d.size() - o) return false; q = std::span<const char>(d.data() + o, n); o += n; }
+    if (o != d.size()) return false;
+    const std::string c = mjMapaCarpetaDe(ar, 1); std::error_code ec; std::filesystem::create_directories(c, ec);
+    auto pon = [&](const std::string& n, std::span<const char> q) { std::ofstream f(c + n, std::ios::binary | std::ios::trunc); if (!f) return false; f.write(q.data(), std::streamsize(q.size())); f.flush(); return bool(f); };
+    const std::string nb[4] = {"salidas.txt", ar + ".BIN", "DLF.RFF", "WLDEMD.HOG"};
+    std::filesystem::remove(c + "mapa.txt", ec);
+    for (int k = 0; k < 4; ++k) if ((k == 0 || !z[k].empty()) && !pon(nb[k], z[k])) return false;
+    std::string m = "# Mapa recibido del anfitrion (lo escribe el juego)\r\nformato 1\r\nbin " + (z[1].empty() ? std::string("original") : nb[1]) + "\r\ndlf " + (z[2].empty() ? std::string("original") : nb[2]) + "\r\nwld " + (z[3].empty() ? std::string("original") : nb[3]) + "\r\nsalidas salidas.txt\r\n";
+    return pon("mapa.txt", m); }
+  static std::uint64_t mjMapaSello(const std::string& ar) {
+    std::uint64_t h = 7; std::error_code ec; auto mas = [&](const std::filesystem::path& p) { std::error_code e; const auto n = std::filesystem::file_size(p, e); if (e) return; const auto w = std::filesystem::last_write_time(p, e); h = h * 1000003ull + std::uint64_t(n) + std::uint64_t(w.time_since_epoch().count()); };
+    const std::string c = mjMapaCarpetaDe(ar, 0); if (!c.empty()) for (std::filesystem::directory_iterator it(c, ec), fin; !ec && it != fin; it.increment(ec)) mas(it->path());
+    mas(dataDir() + "puntos_salida.txt"); return h; }
+  static std::string mjArenaNom(int k) { char b[16]; std::snprintf(b, sizeof b, "ARENA%02d", k); return b; }
+  std::atomic<int> on_mapa_pct_{-1}, on_mapa_faltan_{0};
+  int mapa_ar_ = -1; std::uint64_t mapa_hash_ = 0;
+  std::uint64_t mapaClave(int k) {
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    if (online::net().inRoom() && mapa_ar_ == k - 1) return mapa_hash_;
+    const std::string ar = mjArenaNom(k); return mjMapaHuella(mjMapaPaquete(ar, mjMapaSrc(ar))); }
+  void mjMarcasOlvida() { std::lock_guard<std::mutex> lk(mj_marcas_mtx_); mj_marcas_arena_.clear(); }
+  double sf2_aviso_ = 0;
+  void mapaTick(online::Net& N, double now) {
+    if (!N.inRoom()) { if (mapa_ar_ != -1) { mapa_ar_ = -1; mapa_hash_ = 0; for (auto& s : mj_mapa_src) s = 0; } on_mapa_pct_ = -1; on_mapa_faltan_ = 0; return; }
+    if (N.isHost() && lms() && !mapasSf1().ok()) lmsPon(false);
+    if (!onArenaVale(on_arena_.load())) {
+      if (N.isHost()) on_arena_ = lms() ? kArenaLms : 0; else { if (on_ready_.exchange(false) || now > sf2_aviso_) { sf2_aviso_ = now + 8.0; const std::string f = "data.pak"; notify(L3("Falta ", "", "НЕТ ФАЙЛА ") + f + L3(": sin él no puedes jugar en este mapa", " is missing: you cannot play this map without it", ": ЭТА КАРТА НЕДОСТУПНА")); } return; } }
+    const int a = on_arena_.load(); const std::string ar = mjArenaNom(a + 1);
+    static double t = -10; static std::uint64_t sello = 0;
+    if (N.isHost()) {
+      if (mapa_ar_ != a || N.mapaDe() != a || (N.state().start == 0 && now - t > 1.0)) { t = now; const auto s = mjMapaSello(ar);
+        if (mapa_ar_ != a || N.mapaDe() != a || s != sello) { sello = s; auto d = mjMapaPaquete(ar, 0); mapa_hash_ = mjMapaHuella(d); mapa_ar_ = a;
+          if (mapa_hash_) std::fprintf(log, "multijugador: mapa propio de %s: %zu bytes, huella %016llx (se manda a quien no lo tenga)\n", ar.c_str(), d.size(), (unsigned long long)mapa_hash_);
+          N.mapaPon(a, mapa_hash_, std::move(d)); } }
+      on_mapa_faltan_ = N.mapaFaltan(); return; }
+    on_mapa_faltan_ = 0;
+    int m = -1; std::uint64_t h = 0; std::uint32_t tam = 0; if (!N.mapaInfo(m, h, tam) || m != a) return;
+    if (mapa_ar_ == a && mapa_hash_ == h) { N.mapaTengo(h); on_mapa_pct_ = -1; return; }
+    auto listo = [&](int src, const char* que) { mj_mapa_src[std::size_t(a + 1)] = src; mapa_ar_ = a; mapa_hash_ = h; N.mapaTengo(h); on_mapa_pct_ = -1; std::fprintf(log, "multijugador: mapa del anfitrion %s (huella %016llx): %s\n", ar.c_str(), (unsigned long long)h, que); };
+    if (h == 0) { if (mjMapaHuella(mjMapaPaquete(ar, 0)) == 0) listo(0, "el del disco"); else listo(2, "el del disco (el anfitrion no tiene copia; la mia no se usa en esta sala)"); return; }
+    static std::uint64_t pido = 0; static int pidoAr = -1; static double t0 = 0;
+    if (pido != h || pidoAr != a) {
+      if (mjMapaHuella(mjMapaPaquete(ar, 0)) == h) { listo(0, "es igual que el mio"); return; }
+      if (mjMapaHuella(mjMapaPaquete(ar, 1)) == h) { listo(1, "ya lo tenia de otra vez"); return; }
+      pido = h; pidoAr = a; t0 = now; std::fprintf(log, "multijugador: mapa del anfitrion %s: no lo tengo, pido %u bytes\n", ar.c_str(), tam); }
+    N.mapaPide(h, tam, now); on_mapa_pct_ = N.mapaPct();
+    if (std::vector<char> d; N.mapaLlego(h, d)) { pido = 0;
+      if (mjMapaHuella(d) == h && mjMapaEscribe(ar, d) && mjMapaHuella(mjMapaPaquete(ar, 1)) == h) { char b[64]; std::snprintf(b, sizeof b, "recibido en %.1f s", now - t0); listo(1, b); }
+      else std::fprintf(log, "multijugador: mapa del anfitrion %s: llego mal o no se pudo guardar; lo pido otra vez\n", ar.c_str()); }
+  }
+
+  void mjMarcasCarga(const std::string& ar) {
+    std::vector<MjMarca> v; std::ifstream f(mjMarcasRuta(ar)); std::string ln;
+    while (std::getline(f, ln)) { if (ln.empty() || ln[0] == '#') continue; char nm[32] = {}, tp[8] = {}; int x = 0, y = 0, z = 0, r = -1;
+      int ct = -1;
+      if (std::sscanf(ln.c_str(), "%31s %7s %d %d %d %d %d", nm, tp, &x, &y, &z, &r, &ct) >= 5 && ar == nm && std::isalpha(static_cast<unsigned char>(tp[0]))) v.push_back({char(std::toupper(static_cast<unsigned char>(tp[0]))), {x, y, z}, r < 0 ? -1 : (r & 4095), ct});
+      else if (std::sscanf(ln.c_str(), "%31s %d %d %d %d", nm, &x, &y, &z, &r) >= 4 && ar == nm) v.push_back({'J', {x, y, z}, r < 0 ? -1 : (r & 4095)}); }
+    std::lock_guard<std::mutex> lk(mj_marcas_mtx_); mj_marcas_ = std::move(v); mj_marcas_arena_ = ar;
+  }
+
+  void mjMarcasGuarda() {
+    if (mjMapaSrc(mj_marcas_arena_) != 0) { std::fprintf(log, "MODO PUNTOS: %s es el mapa del anfitrion: no se guarda en los mios\n", mj_marcas_arena_.c_str()); return; }
+    std::vector<std::string> otras; { std::ifstream f(mjMarcasRuta(mj_marcas_arena_)); std::string ln; while (std::getline(f, ln)) { if (!ln.empty() && ln.back() == '\r') ln.pop_back(); char nm[32] = {};
+      if (std::sscanf(ln.c_str(), "%31s", nm) == 1 && mj_marcas_arena_ == nm) continue; otras.push_back(ln); } }
+    if (otras.empty()) { otras.push_back("# Puntos propios del minijuego multijugador: ARENA tipo x y z rumbo [contenido]"); otras.push_back("# tipo: J salida de jugador, C caja, A arma suelta, V chaleco. contenido (C y A): -1 vacia, 0 chaleco, n = arma n del juego");
+      otras.push_back("# En el juego: F4 modo puntos, 1-4 tipo, 5 probar la salida mas cercana, 6/7 contenido, 8 marcar, 9 borrar, 0 ayuda"); }
+    if (FILE* f = std::fopen(mjMarcasRuta(mj_marcas_arena_).c_str(), "wb")) { for (const auto& l : otras) std::fprintf(f, "%s\r\n", l.c_str());
+      for (const auto& m : mj_marcas_) { if (m.tipo == 'C' || m.tipo == 'A') std::fprintf(f, "%s %c %d %d %d %d %d\r\n", mj_marcas_arena_.c_str(), m.tipo, m.p[0], m.p[1], m.p[2], m.rumbo, m.cont);
+        else std::fprintf(f, "%s %c %d %d %d %d\r\n", mj_marcas_arena_.c_str(), m.tipo, m.p[0], m.p[1], m.p[2], m.rumbo); } std::fclose(f); }
+  }
+  int mjMarcaAnade(char tipo, std::int32_t x, std::int32_t y, std::int32_t z, int rumbo, int cont = -1) {
+    std::lock_guard<std::mutex> lk(mj_marcas_mtx_); if (mj_marcas_arena_.empty()) return -1;
+    mj_marcas_.push_back({tipo, {x, y, z}, rumbo, cont}); mjMarcasGuarda();
+    return int(std::count_if(mj_marcas_.begin(), mj_marcas_.end(), [&](const MjMarca& m) { return m.tipo == tipo; }));
+  }
+  bool mjMarcaBorraCerca(std::int32_t x, std::int32_t y, std::int32_t z, MjMarca& quitada) {
+    std::lock_guard<std::mutex> lk(mj_marcas_mtx_); std::size_t b = mj_marcas_.size(); double bd = 300.0;
+    for (std::size_t i = 0; i < mj_marcas_.size(); ++i) { const auto& m = mj_marcas_[i]; const double d = std::hypot(double(m.p[0] - x), double(m.p[2] - z)) + 0.5 * std::fabs(double(m.p[1] - y)); if (d < bd) { bd = d; b = i; } }
+    if (b == mj_marcas_.size()) return false;
+    quitada = mj_marcas_[b]; mj_marcas_.erase(mj_marcas_.begin() + std::ptrdiff_t(b)); mjMarcasGuarda(); return true;
+  }
+  std::vector<MjMarca> mjMarcasDe(char tipo) { std::lock_guard<std::mutex> lk(mj_marcas_mtx_); std::vector<MjMarca> v; for (const auto& m : mj_marcas_) if (m.tipo == tipo) v.push_back(m); return v; }
+
+  std::vector<std::pair<int, std::string>> mjOpciones(char tipo) {
+    std::vector<std::pair<int, std::string>> o; if (tipo == 'C') { o.push_back({-1, "VACIA"}); o.push_back({0, "CHALECO"}); }
+    if (tipo == 'C' || tipo == 'A') { std::lock_guard<std::mutex> lk(mj_armas_mtx_); o.insert(o.end(), mj_armas_.begin(), mj_armas_.end()); }
+    return o; }
+  std::string mjContNombre(char tipo, int c) { for (const auto& [n, t] : mjOpciones(tipo)) if (n == c) return t; return tipo == 'A' && c < 1 ? std::string("SIN ELEGIR") : std::string("?"); }
+  void mjCambiaCont(int paso) {
+    const char tp = kMjTipos[mj_tipo_.load() & 3]; const auto o = mjOpciones(tp); if (o.empty()) { notify("Solo las cajas y las armas sueltas llevan contenido"); return; }
+    int i = -1; for (std::size_t k = 0; k < o.size(); ++k) if (o[k].first == mj_cont_.load()) i = int(k);
+    i = i < 0 ? 0 : (i + paso + int(o.size())) % int(o.size()); mj_cont_ = o[std::size_t(i)].first; mjAvisoModo(); }
+  void mjAvisoModo() {
+    const char tp = kMjTipos[mj_tipo_.load() & 3];
+    if (tp == 'C' || tp == 'A') { const auto o = mjOpciones(tp); if (!o.empty() && std::none_of(o.begin(), o.end(), [&](const auto& q) { return q.first == mj_cont_.load(); })) mj_cont_ = o.front().first; }
+    char b[200];
+    if (tp == 'C' || tp == 'A') std::snprintf(b, sizeof b, "MODO PUNTOS - %s con %s  (6/7 contenido, 8 marcar, 9 borrar, 0 ayuda)", mjTipoNombre(tp), mjContNombre(tp, mj_cont_.load()).c_str());
+    else std::snprintf(b, sizeof b, "MODO PUNTOS - %s  (1-4 tipo, 5 probar, 8 marcar, 9 borrar, 0 ayuda)", mjTipoNombre(tp));
+    notify(b); }
+
+  void drawMjMarcas() {
+    if (!mj_debug_.load() || !on_mj_.load() || !disp_cam_.valid || disp_cam_.fx <= 1 || disp_cam_.fy <= 1) return;
+    std::vector<MjMarca> v; { std::lock_guard<std::mutex> lk(mj_marcas_mtx_); v = mj_marcas_; }
+    if (mj_yo_ok_.load()) v.push_back({char('a' + mj_tipo_.load()), {mj_yo_[0].load(), mj_yo_[1].load(), mj_yo_[2].load()}, -2});
+    HudMap m; m.ox = 192.0; m.oy = HudMap::center_y;
+    auto pr = [&](double wx, double wy, double wz, double& sx, double& sy) {
+      const double w[3] = {wx, -wy, wz}; double c[3];
+      for (int i = 0; i < 3; ++i) c[i] = disp_cam_.rot[std::size_t(i) * 3] * (w[0] - disp_cam_.eye[0]) + disp_cam_.rot[std::size_t(i) * 3 + 1] * (w[1] - disp_cam_.eye[1]) + disp_cam_.rot[std::size_t(i) * 3 + 2] * (w[2] - disp_cam_.eye[2]);
+      if (c[2] < 60) return false; sx = disp_cam_.fx * c[0] / c[2]; sy = disp_cam_.fy * c[1] / c[2]; return std::fabs(sx) < 400 && std::fabs(sy) < 300; };
+    for (const auto& q : v) {
+      const bool cursor = q.rumbo == -2; const char t = cursor ? kMjTipos[(q.tipo - 'a') & 3] : q.tipo; const std::uint32_t col = mjTipoColor(t);
+      const double fy = double(q.p[1]) - 95.0, rad = cursor ? 45.0 : 80.0; const int n = cursor ? 12 : 20;
+      for (int ring = 0; ring < (cursor ? 1 : 2); ++ring) { const double r = rad - ring * 12.0;
+        for (int k = 0; k < n; ++k) { if (cursor && (k & 1)) continue;
+          const double a0 = k * 6.283185307179586 / n, a1 = (k + 1) * 6.283185307179586 / n; double x0, y0, x1, y1;
+          if (pr(q.p[0] + r * std::sin(a0), fy, q.p[2] + r * std::cos(a0), x0, y0) && pr(q.p[0] + r * std::sin(a1), fy, q.p[2] + r * std::cos(a1), x1, y1)) hudLineF(m.x(x0), m.y(y0), m.x(x1), m.y(y1), col, col, false); } }
+      if (!cursor) { double x0, y0, x1, y1;
+        if (pr(q.p[0], fy, q.p[2], x0, y0) && pr(q.p[0], fy + 160.0, q.p[2], x1, y1)) hudLineF(m.x(x0), m.y(y0), m.x(x1), m.y(y1), col, col, false);
+        if (t == 'J' && q.rumbo >= 0) { const double a = q.rumbo * 6.283185307179586 / 4096.0;
+          if (pr(q.p[0], fy, q.p[2], x0, y0) && pr(q.p[0] + 160.0 * std::sin(a), fy, q.p[2] + 160.0 * std::cos(a), x1, y1)) hudLineF(m.x(x0), m.y(y0), m.x(x1), m.y(y1), col, col, false); } }
+    }
+  }
+  bool losListo() { los_emu_.build(mission_.get()); return !los_emu_.tris.empty(); }
+  std::atomic<bool> on_mj_{false};
+  std::atomic<int> on_cover_pct_{0};
+  std::atomic<int> on_p2_char_{0};
+  std::atomic<bool> on_net_host_{false};
+  std::atomic<int> on_carga_fase_{0};
+  std::atomic<int> on_jugadores_{0};
+ private:
+
+  double cover_t0_ = 0, cover_fin_t_ = 0, cover_barra_ = 0; int cover_prev_ = 0; static constexpr float kCoverCierre = 0.83f;
+  bool coverVisible() {
+    const int c = demo_tapa_.load() ? 1 : on_cover_.load(); const double now = nowSeconds();
+    if (c && !cover_prev_) { cover_t0_ = now; cover_barra_ = 0; cover_fin_t_ = 0; }
+    if (!c && cover_prev_) cover_fin_t_ = now;
+    cover_prev_ = c;
+    return c || (cover_fin_t_ > 0 && now - cover_fin_t_ < kCoverCierre);
+  }
+  void drawOnlineCover() {
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    const double now = nowSeconds(); const int c = demo_tapa_.load() ? 1 : on_cover_.load();
+    float edad = float(now - cover_t0_);
+    const float L = 82, T = 44, R = 302, B = 198;
+    if (!c) {
+
+      const float tc = float(now - cover_fin_t_); if (tc >= kCoverCierre) return;
+      const float kf = std::clamp((tc - 0.33f) / 0.5f, 0.0f, 1.0f);
+      { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 2, 0, 0)); DrawPrim(&tp); }
+      const u_char v = u_char(sf3_lround(255.0f * (1.0f - kf * kf * (3.0f - 2.0f * kf))));
+      if (v) { menuRect(-2000, -100, 2400, 400, v, v, v, true); menuRect(-2000, -100, 2400, 400, v, v, v, true); }
+      const float k = std::clamp(tc / 0.18f, 0.0f, 1.0f); if (k >= 1.0f) return;
+      const float s = 1.0f - k * k, cx = (L + R) * 0.5f, cy = (T + B) * 0.5f;
+      { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp); }
+      menuGamePanel(cx - (cx - L) * s, cy - (cy - T) * s, cx + (R - cx) * s, cy + (B - cy) * s, 12.0f * s, 5.0f * s, 10.0f * s, 1);
+      return; }
+    menuRect(-2000, -100, 2400, 400, 0, 0, 0, false);
+    { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp); }
+    const float a = salaPanel(L, T, R, B, 12.0f, 5.0f, 10.0f, edad, 1); if (a < 0.0f) return;
+    const bool mj = envC("SF3O_MINIJUEGO") != nullptr && !vs_partida_.load();
+    const int fase = std::clamp(on_carga_fase_.load(), 0, 2);
+
+    const std::string ti = L3("PREPARANDO LA PARTIDA", "PREPARING THE MATCH", "ПОДГОТОВКА МАТЧА");
+    menuText(ti, 192.0f - textWidth(ti, 0.8f) * 0.5f, T + 11.0f, 0.8f, kSelR, kSelG, kSelB);
+
+    const int m = on_arena_.load(); const float iw = 132.0f, ih = 70.0f, iy = T + 27.0f;
+    if (const TextureID tx = salaMapa(m)) salaImagen(tx, 192.0f - iw * 0.5f, iy, 192.0f + iw * 0.5f, iy + ih, std::clamp(a / 0.3f, 0.0f, 1.0f));
+    else menuRect(192.0f - iw * 0.5f, iy, 192.0f + iw * 0.5f, iy + ih, 10, 12, 22, false);
+    salaMarco(192.0f - iw * 0.5f - 1.0f, iy - 1.0f, 192.0f + iw * 0.5f + 1.0f, iy + ih + 1.0f, 1.0f, 0x5a6aa6u);
+    std::string nm = onArenaName(m, uiLang() != 0); float pn = 0.62f; while (pn > 0.42f && textWidth(nm, pn) > (R - L) - 30.0f) pn -= 0.02f;
+    menuText(nm, 192.0f - textWidth(nm, pn) * 0.5f, iy + ih + 7.0f, pn, 245, 245, 245);
+    if (mj || vs_partida_.load()) { const std::string mo = modoNombre(on_modo_.load());
+      menuText(mo, 192.0f - textWidth(mo, 0.5f) * 0.5f, iy + ih + 18.0f, 0.5f, kNoR, kNoG, kNoB); }
+
+    const double tope = mj ? (fase == 0 ? 0.30 : fase == 1 ? 0.70 : 0.95) : 0.90;
+    static double tUlt = 0; const double dt = std::clamp(now - tUlt, 0.0, 0.1); tUlt = now;
+    cover_barra_ += (tope - cover_barra_) * (1.0 - std::exp(-dt * 1.6));
+    const float bx0 = L + 26.0f, bx1 = R - 26.0f, by = B - 30.0f, bh = 4.0f;
+    menuRect(bx0, by, bx1, by + bh, 14, 16, 30, false);
+    { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(1, 0, 0, 0)); DrawPrim(&tp); }
+    const float bf = bx0 + (bx1 - bx0) * float(std::clamp(cover_barra_, 0.0, 1.0));
+    menuRect(bx0, by, bf, by + bh, 40, 50, 90, true); menuRect(bx0, by, bf, by + bh, 40, 50, 90, true);
+    { const float br = float(std::fmod(now * 0.8, 1.0)); const float gx = bx0 + (bf - bx0) * br;
+      if (bf - bx0 > 12.0f) menuRect(std::max(bx0, gx - 10.0f), by, std::min(bf, gx + 10.0f), by + bh, 40, 50, 90, true); }
+    { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp); }
+    salaMarco(bx0 - 1.0f, by - 1.0f, bx1 + 1.0f, by + bh + 1.0f, 1.0f, 0x3c4878u);
+
+    std::string fs;
+    if (mj) fs = fase == 0 ? L3("PREPARANDO", "PREPARING", "ПОДГОТОВКА") : fase == 1 ? L3("CARGANDO EL MAPA", "LOADING THE MAP", "ЗАГРУЗКА КАРТЫ") : L3("COLOCANDO A LOS JUGADORES", "PLACING THE PLAYERS", "РАССТАНОВКА ИГРОКОВ");
+    else fs = c == 1 ? L3("PREPARANDO", "PREPARING", "ПОДГОТОВКА") : c == 2 ? L3("RECIBIENDO LA PARTIDA DEL ANFITRIÓN", "RECEIVING THE MATCH FROM THE HOST", "ПОЛУЧЕНИЕ МАТЧА") + " " + std::to_string(on_cover_pct_.load()) + "%" : L3("ESPERANDO AL OTRO JUGADOR", "WAITING FOR THE OTHER PLAYER", "ОЖИДАНИЕ ИГРОКА");
+    const int pts = int(now * 2.5) % 4; const float fw = textWidth(fs, 0.5f);
+    menuText(fs, 192.0f - fw * 0.5f, by + 10.0f, 0.5f, kNoR, kNoG, kNoB);
+    for (int q = 0; q < pts; ++q) menuRect(192.0f + fw * 0.5f + 3.0f + 4.0f * float(q), by + 14.0f, 192.0f + fw * 0.5f + 5.0f + 4.0f * float(q), by + 16.0f, kNoR, kNoG, kNoB, false);
+  }
+  void onlineSalirAhora() {
+    on_rep_play_ = false; on_net_play_ = false; ol_menu_open_ = false; on_cuenta_ = 0; on_cuenta_t0_ = 0; on_cover_ = 0; vs_partida_ = false; mj_reloj_t0_ = 0; fin_t0_ = 0;
+requestLoad(titlePath()); on_menu_auto_done_ = false;
+    std::fprintf(log, "multijugador: fuera de la partida (al menu multijugador)\n");
+  }
+  std::vector<std::pair<std::string, int>> olMenuItems() const {
+    std::vector<std::pair<std::string, int>> v;
+    bool host = false; { std::lock_guard<std::recursive_mutex> lk(online::mtx()); host = online::net().isHost(); }
+    v.push_back({L3("VOLVER AL JUEGO", "BACK TO THE GAME", "ВЕРНУТЬСЯ В ИГРУ"), 1});
+
+    if (host && !on_mj_.load() && !vs_partida_.load()) v.push_back({on_cuenta_.load() > 0 ? L3("REINICIANDO EN ", "RESTARTING IN ", "ПЕРЕЗАПУСК ЧЕРЕЗ ") + std::to_string(on_cuenta_.load()) + "..." : L3("REINICIAR LA PARTIDA", "RESTART THE MATCH", "ПЕРЕЗАПУСТИТЬ МАТЧ"), 2});
+
+    v.push_back({host ? L3("VOLVER TODOS A LA SALA", "EVERYONE BACK TO THE ROOM", "ВСЕМ В КОМНАТУ") : L3("SALIR A LA SALA", "LEAVE TO THE ROOM", "ВЫЙТИ В КОМНАТУ"), 5});
+    v.push_back({host ? L3("SALIR AL MENÚ PRINCIPAL (SE CIERRA LA SALA)", "MAIN MENU (CLOSES THE ROOM)", "В ГЛАВНОЕ МЕНЮ (КОМНАТА ЗАКРОЕТСЯ)") : L3("SALIR AL MENÚ PRINCIPAL", "MAIN MENU", "В ГЛАВНОЕ МЕНЮ"), 4});
+    return v;
+  }
+  void olMenuInput(bool openE, bool upE, bool downE, bool okE, bool backE) {
+    if (!ol_menu_open_.load()) { if (openE) { ol_menu_open_ = true; ol_sel_ = 0; ol_t0_ = nowSeconds(); menuSound(false); } return; }
+    const auto it = olMenuItems(); const int n = int(it.size());
+    if (backE) { ol_menu_open_ = false; menuSound(false); return; }
+    if (upE) { ol_sel_ = (ol_sel_ + n - 1) % n; menuSound(false); }
+    if (downE) { ol_sel_ = (ol_sel_ + 1) % n; menuSound(false); }
+    if (!okE) return;
+    ol_sel_ = std::clamp(ol_sel_, 0, n - 1); menuSound(true);
+    std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net();
+    switch (it[std::size_t(ol_sel_)].second) {
+      case 1: ol_menu_open_ = false; break;
+      case 2: if (N.isHost() && on_cuenta_t0_ <= 0) { on_cuenta_t0_ = nowSeconds(); on_cuenta_ = 5; onlinePushMine(); std::fprintf(log, "multijugador: reiniciar la partida en 5 s\n"); } ol_menu_open_ = false; break;
+      case 3: case 4: N.leave(nowSeconds()); on_ready_ = false; on_salir_req_ = true; break;
+      case 5:
+        on_ready_ = false; if (N.isHost()) N.hostFin(); onlinePushMine(); on_salir_req_ = true;
+        std::fprintf(log, "multijugador: %s\n", N.isHost() ? "todos a la sala (anfitrion)" : "salgo a la sala"); break;
+    }
+  }
+
+  bool sala_eq_nueva_ = true;
+  int sala_panel_ = 1, sala_fila_[4] = {0, 0, 0, 0}, sala_popup_ = 0, sala_grid_ = 0, sala_grid_top_ = 0; bool sala_si_ = false;
+  int sala_mapa_ = 0, sala_mapa_top_ = 0;
+  static constexpr int kSalaMapasCols = 4;
+  std::vector<int> salaMapasLista() const {
+    return onArenasLista();
+  }
+  std::map<int, TextureID> sala_ret_tex_, sala_map_tex_; std::set<int> sala_map_falta_;
+  bool salaVisible() const {
+    if (!menu_open_ || menu_page_ != 48) return false;
+    static const bool vieja = envC("SF3O_SALA_VIEJA") != nullptr; if (vieja) return false;
+    std::lock_guard<std::recursive_mutex> lk(online::mtx()); return online::net().inRoom();
+  }
+  static bool salaLeerBmp(const std::string& path, int& w, int& h, std::vector<u_char>& rgba) {
+    std::vector<unsigned char> b; if (!pakfs::read(path, b) || b.size() < 54 || b[0] != 'B' || b[1] != 'M') return false;
+    auto u16 = [&](std::size_t o) { return unsigned(b[o] | (b[o + 1] << 8)); };
+    auto u32 = [&](std::size_t o) { return std::uint32_t(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (std::uint32_t(b[o + 3]) << 24)); };
+    const std::uint32_t off = u32(10); const int sw = int(std::int32_t(u32(18))), hraw = int(std::int32_t(u32(22))), sh = hraw < 0 ? -hraw : hraw;
+    const unsigned bpp = u16(28), comp = u32(30);
+    if (sw <= 0 || sh <= 0 || (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3)) return false;
+    const std::size_t stride = (std::size_t(sw) * (bpp / 8) + 3) & ~std::size_t(3);
+    if (off + stride * std::size_t(sh) > b.size()) return false;
+    w = std::min(sw, 512); h = std::min(sh, 512); rgba.assign(std::size_t(w) * h * 4, 255);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+      const int sx = x * sw / w, sy = y * sh / h, row = hraw > 0 ? sh - 1 - sy : sy;
+      const std::size_t o = off + std::size_t(row) * stride + std::size_t(sx) * (bpp / 8); u_char* d = &rgba[(std::size_t(y) * w + x) * 4];
+      d[0] = b[o + 2]; d[1] = b[o + 1]; d[2] = b[o]; d[3] = 255;
+    }
+    return true;
+  }
+  TextureID salaRetrato(int ci) {
+    if (ci < 0 || ci >= int(on_char_rgb_.size()) || on_char_rgb_[std::size_t(ci)].size() != 64u * 56u * 3u) return 0;
+    if (auto it = sala_ret_tex_.find(ci); it != sala_ret_tex_.end()) return it->second;
+    const auto& s = on_char_rgb_[std::size_t(ci)]; std::vector<u_char> px(64u * 56u * 4u);
+    for (std::size_t i = 0; i < 64u * 56u; ++i) { px[i * 4] = s[i * 3]; px[i * 4 + 1] = s[i * 3 + 1]; px[i * 4 + 2] = s[i * 3 + 2]; px[i * 4 + 3] = 255; }
+    return sala_ret_tex_[ci] = GR_CreateRGBATexture(64, 56, px.data());
+  }
+  TextureID salaMapa(int m) {
+    if (auto it = sala_map_tex_.find(m); it != sala_map_tex_.end()) return it->second;
+    if (sala_map_falta_.count(m)) return 0;
+    char nm[32]; std::snprintf(nm, sizeof nm, "ARENA%02d.bmp", m + 1);
+    int w = 0, h = 0; std::vector<u_char> px;
+    if (m >= 20) { px = m == kArenaGeorgia ? mapasSf1b().miniRgba(1) : m >= kArenaLms ? mapasSf1().miniRgba(m - kArenaLms + 1) : mapasSf2().miniRgba(m - 19); w = 106; h = 56; if (px.empty()) { sala_map_falta_.insert(m); return 0; } }
+    else if (!salaLeerBmp((std::filesystem::path(pakfs::dataPath("sala_mapas")) / nm).string(), w, h, px)) { sala_map_falta_.insert(m); std::fprintf(log, "sala: sin imagen del mapa %d (sala_mapas\\%s)\n", m + 1, nm); return 0; }
+    sala_map_px_[m] = {w, h, px};
+    return sala_map_tex_[m] = GR_CreateRGBATexture(w, h, px.data());
+  }
+  void salaImagen(TextureID tex, float x0, float y0, float x1, float y1, float luz = 1.0f) {
+    DR_TPAGE page{}; SetDrawTPage(&page, 1, 0, GetTPage(2, 0, 0, 0)); DrawPrim(&page);
+    DR_PSYX_TEX tx{}; SetPsyXTexture(&tx, tex, 255, 255); DrawPrim(&tx);
+    const u_char lz = u_char(128.0f * std::clamp(luz, 0.0f, 1.0f)); POLY_FT4 q{}; setPolyFT4(&q); setRGB0(&q, lz, lz, lz); setXY4(&q, x0, y0, x1, y0, x0, y1, x1, y1); setUV4(&q, 0, 0, 255, 0, 0, 255, 255, 255); DrawPrim(&q);
+    DR_PSYX_TEX rs{}; SetPsyXTexture(&rs, 0u, 0, 0); DrawPrim(&rs);
+    DR_TPAGE p2{}; SetDrawTPage(&p2, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&p2);
+  }
+  void salaCirculo(float cx, float cy, float r, std::uint32_t c) {
+    for (int i = 0; i < 12; ++i) {
+      const float a0 = float(i) * 0.5235988f, a1 = float(i + 1) * 0.5235988f;
+      POLY_F3 p{}; setPolyF3(&p); setRGB0(&p, u_char(c >> 16), u_char(c >> 8), u_char(c));
+      setXY3(&p, cx, cy, cx + r * std::cos(a0), cy + r * std::sin(a0), cx + r * std::cos(a1), cy + r * std::sin(a1)); DrawPrim(&p);
+    }
+  }
+  void salaFlecha(float cx, float cy, float s, bool der, std::uint32_t c) {
+    POLY_F3 p{}; setPolyF3(&p); setRGB0(&p, u_char(c >> 16), u_char(c >> 8), u_char(c));
+    if (der) setXY3(&p, cx - s * 0.6f, cy - s, cx - s * 0.6f, cy + s, cx + s * 0.6f, cy); else setXY3(&p, cx + s * 0.6f, cy - s, cx + s * 0.6f, cy + s, cx - s * 0.6f, cy);
+    DrawPrim(&p);
+  }
+  void salaMarco(float x0, float y0, float x1, float y1, float w, std::uint32_t c) {
+    menuLine(x0, y0, x1, y0, w, c); menuLine(x0, y1, x1, y1, w, c); menuLine(x0, y0, x0, y1, w, c); menuLine(x1, y0, x1, y1, w, c);
+  }
+
+  struct SalaFila { int id; std::string txt, val; bool on; };
+
+  public:
+  static std::string L3(const char* es, const char* en, const char* ru) { const int l = uiLang(); return l == 1 ? en : l == 2 ? ru : es; }
+private:
+  std::vector<SalaFila> salaFilas(int panel) const {
+    std::vector<SalaFila> v; const bool vs = vsc(), eq = on_modo_.load() == 1, lm = lms() || vs;
+    auto sn = [](bool b) { return b ? L3("SÍ", "YES", "ДА") : L3("NO", "NO", "НЕТ"); };
+    const std::string raya = "—";
+
+    if (panel == 2) {
+      v.push_back({1150, L3("MODO DE JUEGO", "GAME MODE", "РЕЖИМ ИГРЫ"), modoNombre(on_modo_.load()), true});
+      v.push_back({1136, L3("PUNTOS PARA GANAR", "POINTS TO WIN", "ОЧКИ ДО ПОБЕДЫ"), on_vidas_.load() ? raya : std::to_string(std::max(1, on_kills_.load())), on_vidas_.load() == 0 && (!lm || vs)});
+      v.push_back({1157, L3("VIDAS", "LIVES", "ЖИЗНИ"), lm ? raya : on_vidas_.load() ? std::to_string(on_vidas_.load()) : L3("SIN VIDAS", "OFF", "НЕТ"), !lm});
+      v.push_back({1154, L3("TIEMPO LÍMITE", "TIME LIMIT", "ЛИМИТ ВРЕМЕНИ"), lm ? raya : on_tiempo_.load() ? std::to_string(on_tiempo_.load()) + L3(" MIN", " MIN", " МИН") : L3("SIN LÍMITE", "NONE", "НЕТ"), !lm});
+      v.push_back({1153, L3("ESPERA AL REAPARECER", "RESPAWN DELAY", "ВОЗРОЖДЕНИЕ"), lm ? raya : on_respawn_.load() ? std::to_string(on_respawn_.load()) + L3(" S", " S", " С") : L3("NORMAL", "NORMAL", "ОБЫЧНОЕ"), !lm});
+      v.push_back({1152, L3("BLINDAJE", "ARMOR", "БРОНЯ"), lm && !vs ? raya : on_blindaje_.load() ? std::to_string(on_blindaje_.load()) + "%" : L3("SIN BLINDAJE", "NONE", "НЕТ"), !lm || vs});
+      v.push_back({1156, L3("FUEGO AMIGO", "FRIENDLY FIRE", "ОГОНЬ ПО СВОИМ"), eq ? sn(on_ff_.load()) : raya, eq});
+    } else {
+      v.push_back({1135, L3("DISPAROS A LA CABEZA", "HEADSHOTS", "ВЫСТРЕЛЫ В ГОЛОВУ"), lm && !vs ? raya : sn(on_head_.load()), !lm || vs});
+      v.push_back({1151, L3("MUNICIÓN INFINITA", "INFINITE AMMO", "БЕСКОНЕЧНЫЕ ПАТРОНЫ"), lm ? raya : sn(on_municion_.load()), !lm});
+      v.push_back({1143, L3("VER NOMBRES", "SHOW NAMES", "ПОКАЗЫВАТЬ ИМЕНА"), vs ? raya : sn(on_nombres_.load() != 0), !vs});
+      v.push_back({1144, L3("VER EQUIPOS", "SHOW TEAMS", "ПОКАЗЫВАТЬ КОМАНДЫ"), eq ? sn(on_cuadro_.load()) : raya, eq});
+      v.push_back({1155, L3("BARRA DEL OBJETIVO", "TARGET BAR", "ПОЛОСА ЦЕЛИ"), lm ? raya : sn(on_barra_.load()), !lm});
+    }
+    return v;
+  }
+  int salaFilaN(int panel) const { return int(salaFilas(panel).size()) + (panel == 3 ? 2 : 0); }
+
+  int salaMover(int panel, int f, int d) const {
+    const auto v = salaFilas(panel); const int n = salaFilaN(panel);
+    for (int k = 0; k < n; ++k) { f = ((f + d) % n + n) % n; if (f >= int(v.size()) ? !((lms() || vsc()) && f == int(v.size())) : v[std::size_t(f)].on) return f; }
+    return f;
+  }
+  void salaInput(std::uint16_t e, bool escE, bool enterE, bool spaceE) {
+    const bool up = e & 0x0010, down = e & 0x0040, left = e & 0x0080, right = e & 0x0020, cross = (e & 0x4000) || enterE, circle = e & 0x2000,
+               tri = (e & 0x1000) || escE, square = e & 0x8000, l1 = e & 0x0400, r1 = e & 0x0800, start = spaceE || ((e & 0x0008) && !enterE), select = e & 0x0001;
+    std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); const bool host = N.isHost();
+    const int nc = std::max(1, int(on_chars_.size()));
+    if (sala_popup_ == 2) {
+      if (left || right || up || down) { sala_si_ = !sala_si_; menuSound(false); }
+      if (cross) { menuSound(true); sala_popup_ = 0; if (sala_si_) { N.leave(nowSeconds()); on_ready_ = false; goPage(45, 0); } }
+      else if (tri || circle) { sala_popup_ = 0; menuSound(false); }
+      return;
+    }
+    if (sala_popup_ == 3) {
+      const auto lista = salaArmasVista(host); const int n = std::max(1, int(lista.size())), cols = kSalaArmasCols; const int g0 = sala_arma_;
+      sala_arma_ = std::clamp(sala_arma_, 0, n - 1);
+      if (left) sala_arma_ = std::max(0, sala_arma_ - 1);
+      if (right) sala_arma_ = std::min(n - 1, sala_arma_ + 1);
+      if (up && sala_arma_ >= cols) sala_arma_ -= cols;
+      if (down) sala_arma_ = std::min(n - 1, sala_arma_ + cols);
+      if (sala_arma_ != g0) menuSound(false);
+      if (host && (l1 || r1) && !lista.empty()) {
+        const int gr = lista[std::size_t(sala_arma_)]; const auto vs = salaArmaVersiones(gr, true);
+        if (vs.size() > 1) { const int cur = salaArmaEnsenada(gr, true); int p = 0; for (int q = 0; q < int(vs.size()); ++q) if (vs[std::size_t(q)] == cur) p = q;
+          p = (p + (r1 ? 1 : int(vs.size()) - 1)) % int(vs.size()); const int nueva = vs[std::size_t(p)]; sala_arma_ver_[gr] = nueva; menuSound(false);
+          std::uint64_t m = salaArmasMascara(); if (m >> cur & 1ull) { m &= ~(1ull << cur); m |= 1ull << nueva; on_armas_ = m; salaListaVista(); onlineSaveIni(); onlinePushMine(); } }
+      }
+      if (host && (e & 0x0300)) { menuSound(false); salaListaCambia(e & 0x0200 ? 1 : -1); onlineSaveIni(); onlinePushMine(); return; }
+      if (host && circle && !lista.empty()) {
+        const int gr = lista[std::size_t(sala_arma_)], w = salaArmaEnsenada(gr, true); std::uint64_t m = salaArmasMascara(), s = salaEspeciales();
+        if ((1ull << w) & salaArmasFijas()) { menuSound(false); on_notice_ = L3("EL CUCHILLO SIEMPRE ESTÁ HABILITADO", "THE KNIFE IS ALWAYS ENABLED", "НОЖ ВСЕГДА ВКЛЮЧЁН"); on_notice_until_ = nowSeconds() + 2.0; return; }
+        const bool era = (m >> w & 1ull) && (s >> w & 1ull); for (int v : salaArmaGrupos()[std::size_t(gr)]) { if (era) s &= ~(1ull << v); else s |= 1ull << v; }
+        menuSound(true); on_armas_ = m | 1ull << w; on_especiales_ = s; salaListaVista(); onlineSaveIni(); onlinePushMine(); return; }
+      if (host && cross && !lista.empty()) {
+        const int gr = lista[std::size_t(sala_arma_)], w = salaArmaEnsenada(gr, true); std::uint64_t m = salaArmasMascara();
+        if ((1ull << w) & salaArmasFijas()) { menuSound(false); on_notice_ = L3("EL CUCHILLO SIEMPRE ESTÁ HABILITADO", "THE KNIFE IS ALWAYS ENABLED", "НОЖ ВСЕГДА ВКЛЮЧЁН"); on_notice_until_ = nowSeconds() + 2.0; }
+        else { menuSound(true); if (m >> w & 1ull) { for (int v : salaArmaGrupos()[std::size_t(gr)]) m &= ~(1ull << v); } else m |= 1ull << w; on_armas_ = m; salaListaVista(); onlineSaveIni(); onlinePushMine(); }
+      } else if (host && square) {
+        std::uint64_t m = salaArmasFijas(); for (int k = 0; k < int(salaArmaGrupos().size()); ++k) m |= 1ull << salaArmaEnsenada(k, true);
+        menuSound(true); on_armas_ = m; salaListaVista(); onlineSaveIni(); onlinePushMine(); }
+      else if (tri || circle || select || (!host && cross)) { sala_popup_ = 0; menuSound(false); }
+      return;
+    }
+    if (select && vsc()) { menuSound(false); on_notice_ = L3("LAS ARMAS SON LAS DEL MODO DE 2 JUGADORES: NO SE PUEDEN CAMBIAR", "WEAPONS ARE THOSE OF THE 2-PLAYER MODE: THEY CANNOT BE CHANGED", "ОРУЖИЕ КАК В РЕЖИМЕ НА ДВОИХ: ИЗМЕНИТЬ НЕЛЬЗЯ"); on_notice_until_ = nowSeconds() + 3.0; return; }
+    if (select && lms()) { menuSound(false); on_notice_ = L3("EN ESTE MODO TODOS LLEVAN EL JYG REVOLVER .357", "IN THIS MODE EVERYONE CARRIES THE JYG REVOLVER .357", "В ЭТОМ РЕЖИМЕ У ВСЕХ JYG REVOLVER .357"); on_notice_until_ = nowSeconds() + 3.0; return; }
+    if (select) { sala_popup_ = 3; sala_arma_ = 0; menuSound(true); return; }
+    if (sala_popup_ == 1) {
+      const int cols = 6; const int g0 = sala_grid_;
+      if (left) sala_grid_ = std::max(0, sala_grid_ - 1);
+      if (right) sala_grid_ = std::min(nc - 1, sala_grid_ + 1);
+      if (up && sala_grid_ >= cols) sala_grid_ -= cols;
+      if (down && sala_grid_ + cols < nc) sala_grid_ += cols;
+      if (sala_grid_ != g0) menuSound(false);
+      if (cross && lmsVetado(sala_grid_)) { menuSound(false); return; }
+      if (cross) { menuSound(true); on_char_ = sala_grid_; sala_popup_ = 0; onlineSaveIni(); onlinePushMine(); }
+      else if (tri || circle) { sala_popup_ = 0; menuSound(false); }
+      return;
+    }
+    if (sala_popup_ == 4) {
+      const auto lista = salaMapasLista(); const int n = int(lista.size()), cols = kSalaMapasCols, g0 = sala_mapa_;
+      sala_mapa_ = std::clamp(sala_mapa_, 0, n - 1);
+      if (left) sala_mapa_ = std::max(0, sala_mapa_ - 1);
+      if (right) sala_mapa_ = std::min(n - 1, sala_mapa_ + 1);
+      if (up && sala_mapa_ >= cols) sala_mapa_ -= cols;
+      if (down) { if (sala_mapa_ + cols < n) sala_mapa_ += cols; else if (sala_mapa_ / cols < (n - 1) / cols) sala_mapa_ = n - 1; }
+      if (sala_mapa_ != g0) menuSound(false);
+      if (!host) sala_popup_ = 0;
+      else if (cross) { menuSound(true); const int m = lista[std::size_t(sala_mapa_)]; if (lms()) lms_mapa_ = m - kArenaLms; on_arena_ = m; sala_popup_ = 0; onlineSaveIni(); onlinePushMine(); }
+      else if (tri || circle) { sala_popup_ = 0; menuSound(false); }
+      return;
+    }
+    if (tri) { sala_popup_ = 2; sala_si_ = false; menuSound(false); return; }
+    if (circle && !host) { on_ready_ = !on_ready_.load(); onlinePushMine(); menuSound(true); }
+    if (square && vsc()) {
+      if (on_equipo_.load() == kVsJugador) { on_equipo_ = kVsEspect; menuSound(true); }
+      else { int otros = 0; const auto& st = N.state(); for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) otros += st.p[i].id != N.me() && st.p[i].equipo == kVsJugador;
+        if (otros < 2) { on_equipo_ = kVsJugador; menuSound(true); } else { menuSound(false); on_notice_ = L3("LOS DOS PUESTOS DE JUGADOR ESTÁN OCUPADOS", "BOTH PLAYER SLOTS ARE TAKEN", "ОБА МЕСТА ИГРОКОВ ЗАНЯТЫ"); on_notice_until_ = nowSeconds() + 3.0; } }
+      onlinePushMine(); }
+    if (square && on_modo_.load() == 1) { on_equipo_ = on_equipo_.load() % 3 + 1; onlineSaveIni(); onlinePushMine(); menuSound(true); }
+    if (!host) sala_panel_ = 1;
+    else {
+      if (l1) { sala_panel_ = (sala_panel_ + 3) % 4; menuSound(false); }
+      if (r1) { sala_panel_ = (sala_panel_ + 1) % 4; menuSound(false); }
+      if (start) { (void)onlineMenuActivate(1137, 0); return; }
+    }
+    switch (sala_panel_) {
+      case 0:
+        if (left || right) { menuSound(false); (void)onlineMenuActivate(1133, left ? -1 : 1); }
+        if (cross) { menuSound(true); sala_popup_ = 4; sala_mapa_ = sala_mapa_top_ = 0; const auto l = salaMapasLista(); for (int k = 0; k < int(l.size()); ++k) if (l[std::size_t(k)] == on_arena_.load()) sala_mapa_ = k; }
+        break;
+      case 1:
+        if (left || right) { menuSound(false); (void)onlineMenuActivate(1130, left ? -1 : 1); }
+        if (cross) { menuSound(true); sala_popup_ = 1; sala_grid_ = std::clamp(on_char_.load(), 0, nc - 1); }
+        break;
+      default: {
+        int& f = sala_fila_[sala_panel_];
+        if (up) { f = salaMover(sala_panel_, f, -1); menuSound(false); }
+        if (down) { f = salaMover(sala_panel_, f, +1); menuSound(false); }
+        const auto v = salaFilas(sala_panel_);
+        if (f < int(v.size())) { if ((left || right || cross) && v[std::size_t(f)].on && v[std::size_t(f)].id) { menuSound(false); (void)onlineMenuActivate(v[std::size_t(f)].id, left ? -1 : 1); } }
+        else if (cross && f == int(v.size())) { sala_popup_ = 3; sala_arma_ = 0; menuSound(true); }
+        else if (cross) (void)onlineMenuActivate(1137, 0);
+      } break;
+    }
+  }
+
+  double sala_t0_ = 0, sala_vis_t_ = -10, sala_pop_t0_ = 0, sala_selt_ = 0; int sala_pop_prev_ = 0, sala_selkey_ = -1;
+  static std::string salaPrefijo(const std::string& s, int n) {
+    if (n <= 0) return {};
+    std::size_t i = 0; int k = 0;
+    for (; i < s.size(); ++i) { const unsigned char c = (unsigned char)s[i]; if ((c & 0xC0) != 0x80) { if (k == n) break; ++k; } }
+    return s.substr(0, i);
+  }
+  void salaEscribe(const std::string& s, float x, float y, float px, u_char r, u_char g, u_char b, float t) {
+    const int n = int(t * 32.0f); if (n <= 0) return;
+    menuText(salaPrefijo(pctext::translateLang(s, uiLang()), n), x, y, px, r, g, b);
+  }
+  void salaBoton(float x0, float y0, float x1, float y1, bool sel) {
+    if (!sel) return;
+    float g = std::clamp(float(nowSeconds() - sala_selt_) / 0.12f, 0.0f, 1.0f); g = 1.0f - (1.0f - g) * (1.0f - g);
+    const float xm = (x0 + x1) * 0.5f, hw = (x1 - x0) * 0.5f * g; if (hw < 1.0f) return;
+    menuGameButton(xm - hw, y0, xm + hw, y1, true);
+  }
+
+  struct SalaArma { const char* tim; const char* es; const char* en; const char* ru; };
+  static const std::vector<SalaArma>& salaArmas() {
+    static const std::vector<SalaArma> v = {
+      {"GLOCK17", "9 MM", "9MM", "9ММ"}, {"GLOKSIL", "9 MM SILENCIADOR", "SILENCED 9MM", "9ММ СГ"},
+      {"COLT45", ".45", ".45", ".45"}, {"FALCON", "FALCON", "FALCON", "ФАЛКОН"}, {"GLOCK18", "G-18", "G-18", "G-18"},
+      {"MP5", "HK-5", "HK-5", "НК-5"}, {"MP5S", "HK-5 SILENCIADOR", "SILENCED HK-5", "НК-5 СГ"}, {"AK102", "PK-102", "PK-102", "PK-102"},
+      {"M16", "M-16", "M-16", "M-16"}, {"BIZON2", "BIZ-2", "BIZ-2", "БИЗ-2"}, {"H11", "H11", "H11", "H11"}, {"AU300", "AU300", "AU300", "АВ300"},
+      {"MARS", "MARS", "MARS", "МАРС"}, {"SPYDER", "SPYDER", "SPYDER", "СКОРПИ"}, {"G3", "K3G4", "K3G4", "K3G4"}, {"BERELLI", "ESCOPETA", "SHOTGUN", "КАРАБИН"},
+      {"UAS12", "UAS-12", "UAS-12", "УАС-12"}, {"MIL15", "MIL15", "MIL15", "МИЛ15"}, {"MAKS", "MAKS", "MAKS", "МАКС"},
+      {"SUPERG", "RIFLE DE PRECISIÓN", "SNIPER RIFLE", "С РУЖЬЕ"}, {"SUPERGS", "RIFLE PRECISIÓN SILENCIADOR", "SILENCED SNIPER RIFLE", "СНАЙПЕР РУЖЬЕ СГ"},
+      {"DRAGSVD", "RIFLE VISIÓN NOCTURNA", "NIGHTVISION RIFLE", "РУЖЬЕ НВ"}, {"TASER", "TÁSER DE AIRE", "AIR TASER", "А ТАЗЕР"},
+      {"GRENLAUN", "M-79", "M-79", "M-79"}, {"FLAMETRK", "LANZALLAMAS", "FLAMETHROWER", "ОГНЕМЁТ"},
+      {"CHNGUN", "AMETRALLADORA", "CHAIN GUN", "ПУЛЕМЁТ"}, {"TEARGUN", "LANZADOR GAS LACRIMÓGENO", "TEAR GAS LAUNCHER", "РУЖЬЕ СТ ГАЗ"},
+      {"CROSSBOW", "BALLESTA", "CROSSBOW", "АРБАЛЕТ"}, {"TASERH", "TÁSER DE MANO", "HAND TASER", "Р ТАЗЕР"}, {"KNIFE", "CUCHILLO", "KNIFE", "НОЖ"},
+      {"GRENADE", "GRANADA", "GRENADE", "ГРАНАТА"}, {"GASGREN", "GRANADA DE GAS", "GAS GRENADE", "ГАЗ ГРАНАТА"},
+      {"COMBATSG", "ESCOPETA DE COMBATE", "COMBAT SHOTGUN", "БОЕВОЙ ДРОБОВИК"}, {"REVOLVER", "JYG REVOLVER .357", "JYG REVOLVER .357", "JYG REVOLVER .357"},
+      {"SUPERG1", "SUPER-G SF1", "SUPER-G SF1", "SUPER-G SF1"}};
+    return v;
+  }
+  static int salaArmaId(int i) { return i < 32 ? i + 1 : i == 32 ? 37 : i == 33 ? 36 : 35; }
+  static int salaArmaDeId(int id) { return id >= 1 && id <= 32 ? id - 1 : id == 37 ? 32 : id == 36 ? 33 : id == 35 ? 34 : -1; }
+  static constexpr int kSalaArmasCols = 7;
+
+  static bool salaArmaQuitada(int i) { const std::string s = salaArmas()[std::size_t(i)].tim; return s == "TASER" || s == "TASERH" || s == "FLAMETRK" || s == "CHNGUN" || s == "AU300" || s == "G3" || s == "CROSSBOW"; }
+  static int salaArmaCuchillo() { static const int k = [] { for (int i = 0; i < int(salaArmas().size()); ++i) if (std::string(salaArmas()[std::size_t(i)].tim) == "KNIFE") return i; return -1; }(); return k; }
+  static std::uint64_t salaArmasFijas() { return salaArmaCuchillo() >= 0 ? 1ull << salaArmaCuchillo() : 0ull; }
+  static std::uint64_t salaArmasTodas() { std::uint64_t m = 0; for (int i = 0; i < int(salaArmas().size()); ++i) if (!salaArmaQuitada(i)) m |= 1ull << i; return m; }
+  std::uint64_t salaArmasMascara() const {
+    if (lms()) return 1ull << salaArmaDeId(36);
+    std::uint64_t m = (on_armas_.load() & salaArmasTodas()) | salaArmasFijas();
+    for (const auto& g : salaArmaGrupos()) { bool una = false; for (int w : g) if (m >> w & 1ull) { if (una) m &= ~(1ull << w); una = true; } }
+    return m;
+  }
+
+  static constexpr std::uint64_t kEspBit = 1ull << 63;
+  static std::uint64_t salaTims(std::initializer_list<const char*> l) { std::uint64_t m = 0; for (const char* t : l) for (int i = 0; i < int(salaArmas().size()); ++i) if (std::string(salaArmas()[std::size_t(i)].tim) == t) m |= 1ull << i; return m; }
+  static std::uint64_t salaEspecialesDef() { static const std::uint64_t m = salaTims({"GRENLAUN", "TEARGUN", "UAS12", "MIL15"}); return m; }
+  std::uint64_t salaEspeciales() const { if (lms()) return 0; const std::uint64_t e = on_especiales_.load(); return (e & kEspBit ? salaEspecialesDef() : e) & salaArmasTodas() & ~salaArmasFijas(); }
+
+  struct SalaLista { const char* es; const char* en; const char* ru; std::uint64_t armas; };
+  static const std::vector<SalaLista>& salaListas() {
+    static const std::vector<SalaLista> v = {
+      {"TODAS", "ALL", "ВСЕ", 0},
+      {"SIGILO", "STEALTH", "СКРЫТНОСТЬ", salaTims({"GLOKSIL", "SUPERGS", "MP5S", "GASGREN", "TEARGUN", "H11"})},
+      {"CLÁSICO", "CLASSIC", "КЛАССИКА", salaTims({"COLT45", "FALCON", "MAKS", "GRENADE", "MIL15", "GRENLAUN"})},
+      {"AGENTE ESPECIAL", "SPECIAL AGENT", "СПЕЦАГЕНТ", salaTims({"GLOCK18", "MARS", "SPYDER", "UAS12", "MIL15", "GRENADE"})},
+      {"AGENTE I", "AGENT I", "АГЕНТ I", salaTims({"GLOKSIL", "M16", "BERELLI", "GRENLAUN", "DRAGSVD", "GRENADE"})},
+      {"AGENTE II", "AGENT II", "АГЕНТ II", salaTims({"GLOCK17", "BIZON2", "H11", "GASGREN", "BERELLI", "COLT45", "GRENLAUN", "UAS12"})},
+      {"AGENTE III", "AGENT III", "АГЕНТ III", salaTims({"FALCON", "MP5", "BERELLI", "MIL15", "GRENADE", "SUPERGS"})},
+      {"ELEGANTE", "ELEGANT", "ЭЛЕГАНТНЫЙ", salaTims({"COLT45", "SPYDER", "MARS", "MIL15", "GRENADE"})},
+      {"DESIERTO", "DESERT", "ПУСТЫНЯ", salaTims({"COLT45", "AK102", "BERELLI", "UAS12", "GRENLAUN", "SUPERGS", "GASGREN"})}};
+    return v;
+  }
+  std::uint64_t sala_propia_[2] = {0, 0};
+  std::string salaListaNombre(int k) const { if (k < 0 || k >= int(salaListas().size())) return L3("PERSONALIZADA", "CUSTOM", "СВОЙ"); const auto& l = salaListas()[std::size_t(k)]; return L3(l.es, l.en, l.ru); }
+  int salaListaActual() const {
+    const std::uint64_t m = salaArmasMascara(), e = salaEspeciales() & m; const int n = int(salaListas().size());
+    if (e == (salaEspecialesDef() & m)) for (int k = 0; k < n; ++k) {
+      if (k) { if (m == (salaListas()[std::size_t(k)].armas | salaArmasFijas())) return k; continue; }
+      bool todas = true; for (const auto& g : salaArmaGrupos()) { bool una = false; for (int w : g) una |= (m >> w & 1ull) != 0; todas &= una; } if (todas) return 0; }
+    return n;
+  }
+  void salaListaVista() { if (salaListaActual() == int(salaListas().size())) { sala_propia_[0] = salaArmasMascara(); sala_propia_[1] = salaEspeciales(); } }
+  void salaListaPone(int k) {
+    const int n = int(salaListas().size()); if (k >= n) { if (sala_propia_[0]) { on_armas_ = sala_propia_[0]; on_especiales_ = sala_propia_[1]; } return; }
+    std::uint64_t m = salaListas()[std::size_t(k)].armas; if (k == 0) for (const auto& g : salaArmaGrupos()) m |= 1ull << g[0];
+    on_armas_ = m | salaArmasFijas(); on_especiales_ = salaEspecialesDef(); std::fprintf(log, "sala: lista de armas %s (%llx)\n", salaListas()[std::size_t(k)].es, (unsigned long long)salaArmasMascara());
+  }
+  void salaListaCambia(int d) { salaListaVista(); const int n = int(salaListas().size()) + (sala_propia_[0] ? 1 : 0); salaListaPone(((salaListaActual() + d) % n + n) % n); }
+  std::string salaArmaNombre(int i) const { const auto& a = salaArmas()[std::size_t(i)]; return L3(a.es, a.en, a.ru); }
+
+  static const std::vector<std::vector<int>>& salaArmaGrupos() {
+    static const std::vector<std::vector<int>> g = [] {
+      std::vector<std::vector<int>> v; auto idx = [](const char* t) { for (int i = 0; i < int(salaArmas().size()); ++i) if (std::string(salaArmas()[std::size_t(i)].tim) == t) return i; return -1; };
+      const std::pair<const char*, const char*> sil[] = {{"GLOCK17", "GLOKSIL"}, {"MP5", "MP5S"}, {"SUPERG", "SUPERGS"}};
+      for (int i = 0; i < int(salaArmas().size()); ++i) {
+        if (salaArmaQuitada(i)) continue;
+        bool esSil = false; for (const auto& [a, b] : sil) if (i == idx(b)) esSil = true;
+        if (esSil) continue;
+        std::vector<int> e{i}; for (const auto& [a, b] : sil) if (i == idx(a) && idx(b) >= 0) e.push_back(idx(b));
+        v.push_back(e);
+      }
+      return v; }();
+    return g;
+  }
+
+  std::vector<int> salaArmasVista(bool host) const {
+    std::vector<int> v; const std::uint64_t m = salaArmasMascara(); const auto& g = salaArmaGrupos();
+    for (int k = 0; k < int(g.size()); ++k) { bool alguna = host; for (int w : g[std::size_t(k)]) alguna |= (m >> w & 1ull) != 0; if (alguna) v.push_back(k); }
+    return v;
+  }
+
+  std::vector<int> salaArmaVersiones(int grupo, bool host) const {
+    std::vector<int> v; const std::uint64_t m = salaArmasMascara();
+    for (int w : salaArmaGrupos()[std::size_t(grupo)]) if (host || (m >> w & 1ull)) v.push_back(w);
+    return v;
+  }
+  int salaArmaEnsenada(int grupo, bool host) const {
+    const auto v = salaArmaVersiones(grupo, host); if (v.empty()) return salaArmaGrupos()[std::size_t(grupo)][0];
+    const std::uint64_t m = salaArmasMascara(); for (int w : v) if (m >> w & 1ull) return w;
+    auto it = sala_arma_ver_.find(grupo); const int q = it == sala_arma_ver_.end() ? -1 : it->second;
+    for (int w : v) if (w == q) return w;
+    return v[0];
+  }
+  std::map<int, int> sala_arma_ver_;
+  int sala_arma_ = 0, sala_arma_top_ = 0; std::map<int, TextureID> sala_arma_tex_;
+  TextureID salaArmaFoto(int i) {
+    if (auto it = sala_arma_tex_.find(i); it != sala_arma_tex_.end()) return it->second;
+    TextureID& tx = sala_arma_tex_[i]; tx = 0;
+    auto it = weaponMenuPics().find(std::string(salaArmas()[std::size_t(i)].tim) + ".TIM");
+    if (it == weaponMenuPics().end()) return 0;
+    const auto& pc = it->second; const int w = int(pc.w) * 4, h = int(pc.h);
+    if (w <= 0 || h <= 0 || pc.pix.size() < std::size_t(pc.w) * std::size_t(h) || pc.clut.size() < 16) return 0;
+    std::vector<u_char> px(std::size_t(w) * std::size_t(h) * 4u);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+      const std::uint16_t wd = pc.pix[std::size_t(y) * pc.w + std::size_t(x / 4)]; const int ci = (wd >> ((x & 3) * 4)) & 15; const std::uint16_t c = pc.clut[std::size_t(ci)];
+      u_char* o = &px[(std::size_t(y) * std::size_t(w) + std::size_t(x)) * 4u];
+      if (c == 0) { o[0] = 8; o[1] = 8; o[2] = 22; }
+      else { o[0] = u_char((c & 31) << 3); o[1] = u_char(((c >> 5) & 31) << 3); o[2] = u_char(((c >> 10) & 31) << 3); }
+      o[3] = 255;
+    }
+    return tx = GR_CreateRGBATexture(w, h, px.data());
+  }
+#endif
+
+  struct SalaCursor { float a[4] = {0, 0, 0, 0}, d[4] = {0, 0, 0, 0}; double t = -10, visto = -10; };
+  std::map<int, SalaCursor> sala_cur_;
+  void salaCursor(int zona, float x0, float y0, float x1, float y1) {
+    auto& c = sala_cur_[zona]; const double now = nowSeconds(); const float n[4] = {x0, y0, x1, y1};
+    auto ahora = [&](float* r) { float k = std::clamp(float(now - c.t) / 0.13f, 0.0f, 1.0f); k = 1.0f - (1.0f - k) * (1.0f - k) * (1.0f - k); for (int i = 0; i < 4; ++i) r[i] = c.a[i] + (c.d[i] - c.a[i]) * k; };
+    if (now - c.visto > 0.2) { const float xm = (x0 + x1) * 0.5f; c.a[0] = xm; c.a[1] = y0; c.a[2] = xm; c.a[3] = y1; for (int i = 0; i < 4; ++i) c.d[i] = n[i]; c.t = now; }
+    else if (std::abs(c.d[0] - n[0]) + std::abs(c.d[1] - n[1]) + std::abs(c.d[2] - n[2]) + std::abs(c.d[3] - n[3]) > 0.01f) { float r[4]; ahora(r); for (int i = 0; i < 4; ++i) { c.a[i] = r[i]; c.d[i] = n[i]; } c.t = now; }
+    c.visto = now;
+    float r[4]; ahora(r); if (r[2] - r[0] < 1.0f) return;
+    salaResalte(r[0], r[1], r[2], r[3]);
+  }
+
+  void salaResalte(float x0, float y0, float x1, float y1) {
+    DR_TPAGE a{}; SetDrawTPage(&a, 1, 0, GetTPage(0, 1, 0, 0)); DrawPrim(&a);
+    POLY_F4 q{}; setPolyF4(&q); setSemiTrans(&q, 1); setRGB0(&q, 40, 50, 90); setXY4(&q, x0, y0, x1, y0, x0, y1, x1, y1); DrawPrim(&q);
+    DR_TPAGE b{}; SetDrawTPage(&b, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&b);
+  }
+  static constexpr u_char kSelR = 150, kSelG = 178, kSelB = 255, kNoR = 92, kNoG = 106, kNoB = 166;
+
+  float salaPanel(float L, float T, float R, float B, float ch, float th, float grid, float edad, int estilo) {
+    if (edad < 0.0f) return -1.0f;
+    constexpr float dur = 0.15f;
+    if (edad < dur) {
+      float k = edad / dur; k = 1.0f - (1.0f - k) * (1.0f - k) * (1.0f - k);
+      const float s = 0.8f + 0.2f * k, cx = (L + R) * 0.5f, cy = (T + B) * 0.5f;
+      menuGamePanel(cx - (cx - L) * s, cy - (cy - T) * s, cx + (R - cx) * s, cy + (B - cy) * s, ch * s, th * s, grid * s, estilo);
+      return -1.0f;
+    }
+    menuGamePanel(L, T, R, B, ch, th, grid, estilo);
+    return edad - dur;
+  }
+
+  void salaOscurecer(float L, float T, float R, float B, float ch, u_char v) {
+    DR_TPAGE a{}; SetDrawTPage(&a, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&a);
+    const auto O = menuOct(L - 0.6f, T - 0.6f, R + 0.6f, B + 0.6f, ch); const float cx = (L + R) * 0.5f, cy = (T + B) * 0.5f;
+    for (int i = 0; i < 8; ++i) { POLY_F3 q{}; setPolyF3(&q); setSemiTrans(&q, 1); setRGB0(&q, v, v, u_char(v + 4)); setXY3(&q, cx, cy, O[i][0], O[i][1], O[(i + 1) % 8][0], O[(i + 1) % 8][1]); DrawPrim(&q); }
+    DR_TPAGE b{}; SetDrawTPage(&b, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&b);
+  }
+#ifdef SF3_MULTIJUGADOR
+
+  struct SalaPx { int w = 0, h = 0; std::vector<u_char> px; };
+  std::map<int, SalaPx> sala_map_px_;
+  struct SalaFundido { int antes = -1, ahora = -1; double t = 0; TextureID tex = 0; int tw = 0, th = 0; std::vector<u_char> mix; SalaPx desde; bool hayDesde = false; };
+  SalaFundido sala_fmapa_; std::map<std::uint32_t, SalaFundido> sala_fret_;
+  bool salaPixeles(bool mapa, int id, SalaPx& out) {
+    if (mapa) { (void)salaMapa(id); auto it = sala_map_px_.find(id); if (it == sala_map_px_.end()) return false; out = it->second; return true; }
+    if (id < 0 || id >= int(on_char_rgb_.size()) || on_char_rgb_[std::size_t(id)].size() != 64u * 56u * 3u) return false;
+    const auto& s = on_char_rgb_[std::size_t(id)]; out.w = 64; out.h = 56; out.px.resize(64u * 56u * 4u);
+    for (std::size_t i = 0; i < 64u * 56u; ++i) { out.px[i * 4] = s[i * 3]; out.px[i * 4 + 1] = s[i * 3 + 1]; out.px[i * 4 + 2] = s[i * 3 + 2]; out.px[i * 4 + 3] = 255; }
+    return true;
+  }
+
+  TextureID salaFundir(SalaFundido& f, int id, bool mapa) {
+    const double now = nowSeconds();
+    if (f.ahora != id) {
+
+      const bool aMitad = f.antes >= 0 && f.antes != f.ahora && now - f.t < 0.25 && !f.mix.empty() && f.tw > 0;
+      if (aMitad) { f.desde.w = f.tw; f.desde.h = f.th; f.desde.px = f.mix; f.hayDesde = true; }
+      else f.hayDesde = f.ahora >= 0 && salaPixeles(mapa, f.ahora, f.desde);
+      f.antes = f.ahora; f.ahora = id; f.t = now;
+    }
+    auto tex = [&](int i) { return mapa ? salaMapa(i) : salaRetrato(i); };
+    float k = float(now - f.t) / 0.25f;
+    if (f.antes < 0 || f.antes == f.ahora || k >= 1.0f) return tex(f.ahora);
+    k = k * k * (3.0f - 2.0f * k);
+    SalaPx b; const SalaPx& a = f.desde;
+    if (!f.hayDesde || !salaPixeles(mapa, f.ahora, b) || a.w != b.w || a.h != b.h || a.px.size() != b.px.size()) return tex(k < 0.5f ? f.antes : f.ahora);
+    f.mix.resize(b.px.size()); const int kk = int(k * 256.0f);
+    for (std::size_t i = 0; i < b.px.size(); ++i) f.mix[i] = u_char((int(a.px[i]) * (256 - kk) + int(b.px[i]) * kk) >> 8);
+    if (!f.tex || f.tw != b.w || f.th != b.h) { if (f.tex) GR_DestroyTexture(f.tex); f.tex = GR_CreateRGBATexture(b.w, b.h, f.mix.data()); f.tw = b.w; f.th = b.h; }
+    else GR_UpdateRGBATexture(f.tex, b.w, b.h, f.mix.data());
+    return f.tex;
+  }
+  void drawSala() {
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    DR_TPAGE t{}; SetDrawTPage(&t, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&t);
+    menuRect(-2000, -100, 2400, 400, 0, 0, 0, false);
+    online::StateMsg st; bool host = false; std::uint32_t me = 0;
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); st = N.state(); host = N.isHost(); me = N.me(); }
+    if (static bool prueba = false; !prueba) { prueba = true;
+      if (const char* pp = envC("SF3O_PRUEBA_SALA_POPUP")) sala_popup_ = std::atoi(pp);
+      if (const char* pn = envC("SF3O_PRUEBA_SALA_PANEL")) sala_panel_ = std::clamp(std::atoi(pn), 0, 3);
+      if (const char* pf = envC("SF3O_PRUEBA_SALA_FILA")) sala_fila_[sala_panel_] = std::atoi(pf);
+      if (const char* pa = envC("SF3O_PRUEBA_SALA_ARMAS")) on_armas_ = std::strtoull(pa, nullptr, 16);
+      if (const char* pl = envC("SF3O_PRUEBA_SALA_LISTA")) salaListaPone(std::atoi(pl));
+      if (const char* pe = envC("SF3O_PRUEBA_SALA_ESPECIALES")) on_especiales_ = std::strtoull(pe, nullptr, 16);
+      if (const char* pm = envC("SF3O_PRUEBA_SALA_MUNICION")) on_municion_ = std::atoi(pm) != 0;
+      if (const char* pb = envC("SF3O_PRUEBA_SALA_BLINDAJE")) on_blindaje_ = std::clamp(std::atoi(pb), 0, 200);
+      if (const char* pr = envC("SF3O_PRUEBA_SALA_RESPAWN")) on_respawn_ = std::clamp(std::atoi(pr), 0, 60);
+      if (const char* pt = envC("SF3O_PRUEBA_SALA_TIEMPO")) on_tiempo_ = std::clamp(std::atoi(pt), 0, 30);
+      if (const char* pq = envC("SF3O_PRUEBA_SALA_BARRA")) on_barra_ = std::atoi(pq) != 0;
+      if (const char* pv = envC("SF3O_PRUEBA_SALA_VIDAS")) on_vidas_ = std::clamp(std::atoi(pv), 0, 10);
+      if (const char* pf = envC("SF3O_PRUEBA_SALA_FUEGO")) { on_modo_ = 1; on_ff_ = std::atoi(pf) > 0; } }
+    if (!host) sala_panel_ = 1;
+    const double ahora = nowSeconds();
+    if (static const char* re = envC("SF3O_PRUEBA_SALA_REABRIR"); re) {
+      static bool hecho = false; static const double ini = ahora;
+      if (!hecho && ahora - ini > std::atof(re)) { hecho = true; sala_vis_t_ = -10; if (sala_popup_) sala_pop_prev_ = -1; }
+    }
+    if (static const char* cm = envC("SF3O_PRUEBA_SALA_MAPA"); cm && host) {
+      static bool hecho = false; static const double ini = ahora;
+      if (!hecho && ahora - ini > std::atof(cm)) { hecho = true; (void)onlineMenuActivate(1133, 1); }
+    }
+    if (ahora - sala_vis_t_ > 0.25) { sala_t0_ = ahora; sala_selt_ = ahora; }
+    sala_vis_t_ = ahora;
+    if (sala_popup_ != sala_pop_prev_) { sala_pop_prev_ = sala_popup_; sala_pop_t0_ = ahora; sala_selt_ = ahora; }
+    { const int k = sala_popup_ * 10000 + (sala_popup_ == 1 ? sala_grid_ : sala_popup_ == 4 ? sala_mapa_ : sala_popup_ == 2 ? int(sala_si_) : sala_panel_ * 100 + sala_fila_[std::clamp(sala_panel_, 0, 3)]);
+      if (k != sala_selkey_) { sala_selkey_ = k; sala_selt_ = ahora; } }
+    const float edad = float(ahora - sala_t0_);
+    const bool en = englishUi(), eqMode = on_modo_.load() == 1, vsM = vsc();
+
+    struct Pn { float L, T, R, B; } P[4] = {{8, 10, 186, 100}, {194, 10, 376, 120}, {8, 106, 186, 214}, {194, 126, 376, 214}};
+
+    auto elegida = [&](int i) { return sala_popup_ == 0 && i == sala_panel_; };
+    float age[4];
+    for (int i = 0; i < 4; ++i) age[i] = salaPanel(P[i].L, P[i].T, P[i].R, P[i].B, 10.0f, 4.0f, 9.0f, edad - 0.04f * float(i), elegida(i) ? 1 : 2);
+    auto luz = [](float a) { return std::clamp(a / 0.35f, 0.0f, 1.0f); };
+
+    if (const float a = age[0]; a >= 0.0f) {
+      const auto& p = P[0]; const int m = on_arena_.load(); const float cx = (p.L + p.R) * 0.5f, iw = 96.0f, ih = 48.0f, iy = p.T + 9.0f;
+      if (const TextureID tx = salaFundir(sala_fmapa_, m, true)) salaImagen(tx, cx - iw * 0.5f, iy, cx + iw * 0.5f, iy + ih, luz(a));
+      else { menuRect(cx - iw * 0.5f, iy, cx + iw * 0.5f, iy + ih, 4, 4, 14, false); const std::string s = L3("SIN IMAGEN", "NO IMAGE", "НЕТ ИЗОБРАЖЕНИЯ"); salaEscribe(s, cx - textWidth(s, 0.5f) * 0.5f, iy + ih * 0.5f - 2.0f, 0.5f, 90, 96, 160, a); }
+      salaMarco(cx - iw * 0.5f, iy, cx + iw * 0.5f, iy + ih, 0.5f, 0x7c82d8);
+      const std::string nm = onArenaName(m, en); float px = 0.62f; while (px > 0.4f && textWidth(nm, px) > (p.R - p.L) - 34.0f) px -= 0.02f;
+
+      const bool focoM = host && sala_panel_ == 0 && !sala_popup_;
+      { const float bw = std::min((p.R - p.L) - 24.0f, textWidth(nm, px) + 14.0f), by0 = iy + ih + 4.0f, by1 = by0 + 7.0f * px + 5.0f;
+        if (focoM && a > 0.0f) salaCursor(20, cx - bw * 0.5f, by0, cx + bw * 0.5f, by1); }
+      salaEscribe(nm, cx - textWidth(nm, px) * 0.5f, iy + ih + 6.5f, px, focoM ? kSelR : kNoR, focoM ? kSelG : kNoG, focoM ? kSelB : kNoB, a - 0.05f);
+      if (host && sala_panel_ == 0 && !sala_popup_) { salaFlecha(cx - iw * 0.5f - 9.0f, iy + ih * 0.5f, 4.0f, false, 0xd0d4ff); salaFlecha(cx + iw * 0.5f + 9.0f, iy + ih * 0.5f, 4.0f, true, 0xd0d4ff); }
+    }
+
+    if (const float a = age[1]; a >= 0.0f) {
+      const auto& p = P[1]; std::vector<int> orden; for (int i = 0; i < st.n && i < online::kMaxPlayers && i < 6; ++i) orden.push_back(i);
+      if (eqMode) std::stable_sort(orden.begin(), orden.end(), [&](int x, int y) { auto k = [&](int i) { const int q = st.p[i].equipo; return q >= 1 && q <= 3 ? q : 9; }; return k(x) < k(y); });
+      if (vsM) std::stable_sort(orden.begin(), orden.end(), [&](int x, int y) { return (st.p[x].equipo == kVsJugador) > (st.p[y].equipo == kVsJugador); });
+      int vsPuesto = 0; const float cw = (p.R - p.L - 16.0f) / 3.0f, chh = (p.B - p.T - 14.0f) / 2.0f;
+      for (int s = 0; s < 6; ++s) {
+        const float x0 = p.L + 8.0f + cw * float(s % 3), y0 = p.T + 7.0f + chh * float(s / 3), cx = x0 + cw * 0.5f, as = a - 0.04f * float(s);
+        const float pw = 38.0f, ph = 33.0f, px0 = cx - pw * 0.5f, py0 = y0 + 3.0f;
+        if (s >= int(orden.size())) { menuRect(px0, py0, px0 + pw, py0 + ph, 4, 4, 12, false); salaMarco(px0, py0, px0 + pw, py0 + ph, 0.4f, 0x2e3280); continue; }
+        auto pl = st.p[orden[std::size_t(s)]]; const bool yo = pl.id == me, esHost = orden[std::size_t(s)] == 0;
+        if (yo) { pl.skin = std::uint8_t(std::max(0, on_char_.load())); pl.ready = on_ready_.load() ? 1 : 0; if (eqMode || vsM) pl.equipo = std::uint8_t(on_equipo_.load()); }
+        const bool mira = vsM && pl.equipo == kVsEspect;
+        if (const TextureID tx = salaFundir(sala_fret_[pl.id], pl.skin, false)) salaImagen(tx, px0, py0, px0 + pw, py0 + ph, luz(as) * (mira ? 0.4f : 1.0f));
+        else { menuRect(px0, py0, px0 + pw, py0 + ph, 8, 8, 24, false); }
+        if (eqMode && pl.equipo >= 1 && pl.equipo <= 3) { salaMarco(px0 - 1.2f, py0 - 1.2f, px0 + pw + 1.2f, py0 + ph + 1.2f, 0.7f, equipoColor(pl.equipo)); }
+        else salaMarco(px0, py0, px0 + pw, py0 + ph, 0.4f, 0x7c82d8);
+        if (vsM && as > 0.1f && (mira || pl.equipo == kVsJugador)) { const std::string h = mira ? L3("ESPECTADOR", "SPECTATOR", "ЗРИТЕЛЬ") : L3("JUGADOR ", "PLAYER ", "ИГРОК ") + std::to_string(++vsPuesto);
+          menuRect(px0, py0, px0 + pw, py0 + 6.0f, 0, 0, 0, true); salaEscribe(h, cx - textWidth(h, 0.3f) * 0.5f, py0 + 1.2f, 0.3f, mira ? 140 : 168, mira ? 146 : 200, mira ? 190 : 255, as - 0.1f); }
+        std::string nm(pl.name, strnlen(pl.name, 16)); float tp = 0.5f; while (tp > 0.34f && textWidth(nm, tp) > cw - 10.0f) tp -= 0.02f;
+        const float ny = py0 + ph + 6.0f, nw = textWidth(nm, tp);
+        const bool focoJ = yo && sala_panel_ == 1 && !sala_popup_;
+        if (focoJ && as > 0.0f) salaCursor(21, cx - nw * 0.5f - 4.0f, ny - 2.4f, cx + nw * 0.5f + 4.0f, ny + 7.0f * tp + 2.0f);
+        salaEscribe(nm, cx - nw * 0.5f, ny, tp, focoJ ? kSelR : kNoR, focoJ ? kSelG : kNoG, focoJ ? kSelB : kNoB, as);
+        if (!esHost && pl.ready && as > 0.1f) salaCirculo(cx - nw * 0.5f - (yo ? 7.5f : 5.5f), ny + 7.0f * tp * 0.5f, 1.8f, 0x30e050);
+        if (esHost && as > 0.1f) { const std::string h = L3("ANFITRIÓN", "HOST", "ХОСТ"); menuRect(px0, py0 + ph - 6.0f, px0 + pw, py0 + ph, 0, 0, 0, true); salaEscribe(h, cx - textWidth(h, 0.3f) * 0.5f, py0 + ph - 5.0f, 0.3f, 230, 210, 120, as - 0.1f); }
+        if (yo && sala_panel_ == 1 && !sala_popup_) { salaFlecha(px0 - 6.0f, py0 + ph * 0.5f, 3.0f, false, 0xd0d4ff); salaFlecha(px0 + pw + 6.0f, py0 + ph * 0.5f, 3.0f, true, 0xd0d4ff); }
+      }
+    }
+
+    for (int pi = 2; pi <= 3; ++pi) {
+      const float a = age[pi]; if (a < 0.0f) continue;
+      const auto& p = P[pi]; const auto v = salaFilas(pi); const float px = 0.5f, ln = pi == 2 ? std::min(12.0f, (p.B - p.T - 22.0f) / float(std::max<std::size_t>(1, v.size()))) : 8.8f, y0 = p.T + (pi == 2 ? 12.0f : 10.0f);
+      const bool foco = host && sala_panel_ == pi && !sala_popup_;
+
+      const float cxp = (p.L + p.R) * 0.5f, by = p.B - 19.0f, ay = by - 13.0f;
+      const std::uint64_t am = salaArmasMascara(); int an = 0; for (std::uint64_t q = am; q; q &= q - 1) ++an;
+      const std::string ab = L3("ARMAS", "WEAPONS", "ОРУЖИЕ"); (void)an;
+      const float abw = textWidth(ab, 0.55f) + 16.0f;
+      const std::string b = host ? L3("EMPEZAR", "START", "НАЧАТЬ") : (on_ready_.load() ? L3("LISTO", "READY", "ГОТОВ") : L3("NO ESTÁS LISTO", "NOT READY", "НЕ ГОТОВ"));
+      const float bw = textWidth(b, 0.72f) + 18.0f;
+      if (pi == 3 && a > 0.2f) { salaBoton(cxp - abw * 0.5f, ay - 2.6f, cxp + abw * 0.5f, ay + 7.0f * 0.55f + 2.6f, false); salaBoton(cxp - bw * 0.5f, by - 3.0f, cxp + bw * 0.5f, by + 7.0f * 0.72f + 3.0f, false); }
+      if (foco && a > 0.0f) {
+        const int f = sala_fila_[pi];
+        if (f < int(v.size())) { const float y = y0 + ln * float(f); salaCursor(pi, p.L + 9.0f, y - 2.6f, p.R - 9.0f, y + 7.0f * px + 2.6f); }
+        else if (f == int(v.size())) salaCursor(pi, cxp - abw * 0.5f, ay - 2.6f, cxp + abw * 0.5f, ay + 7.0f * 0.55f + 2.6f);
+        else salaCursor(pi, cxp - bw * 0.5f, by - 3.0f, cxp + bw * 0.5f, by + 7.0f * 0.72f + 3.0f);
+      }
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        const float y = y0 + ln * float(i), ai = a - 0.03f * float(i); const bool sel = foco && sala_fila_[pi] == int(i);
+        const u_char r = !v[i].on ? 56 : sel ? kSelR : kNoR, g = !v[i].on ? 60 : sel ? kSelG : kNoG, b2 = !v[i].on ? 92 : sel ? kSelB : kNoB;
+        salaEscribe(v[i].txt + ":", p.L + 13.0f, y, px, r, g, b2, ai);
+        const u_char vg = !v[i].on ? 70 : sel ? 245 : 140;
+        const float hueco = p.R - p.L - 26.0f - textWidth(v[i].txt + ":", px) - 5.0f; float pv = px; while (pv > 0.3f && textWidth(v[i].val, pv) > hueco) pv -= 0.01f;
+        salaEscribe(v[i].val, p.R - 13.0f - textWidth(v[i].val, pv), y + 3.5f * (px - pv), pv, vg, vg, vg, ai - 0.08f);
+      }
+      if (pi == 3) {
+        int noListos = 0; for (int i = 1; i < st.n && i < online::kMaxPlayers; ++i) if (!st.p[i].ready) ++noListos;
+        const float cx = cxp, ab2 = a - 0.2f;
+        const bool selA = foco && sala_fila_[3] == int(v.size()), selB = foco && sala_fila_[3] > int(v.size());
+        if (lms() || vsM) salaEscribe(ab, cx - textWidth(ab, 0.55f) * 0.5f, ay, 0.55f, 52, 56, 86, ab2);
+        else salaEscribe(ab, cx - textWidth(ab, 0.55f) * 0.5f, ay, 0.55f, selA ? kSelR : kNoR, selA ? kSelG : kNoG, selA ? kSelB : kNoB, ab2);
+        const bool ok = host ? noListos == 0 && on_mapa_faltan_.load() == 0 : on_ready_.load();
+        salaEscribe(b, cx - textWidth(b, 0.72f) * 0.5f, by, 0.72f, !ok ? 70 : selB ? kSelR : kNoR, !ok ? 76 : selB ? kSelG : kNoG, !ok ? 120 : selB ? kSelB : kNoB, ab2);
+        if (host && noListos) { const std::string s = L3("FALTAN ", "WAITING FOR ", "НЕ ГОТОВЫ: ") + std::to_string(noListos) + L3(" POR ESTAR LISTOS", noListos == 1 ? " PLAYER" : " PLAYERS", ""); salaEscribe(s, cx - textWidth(s, 0.36f) * 0.5f, by + 9.0f, 0.36f, 150, 150, 200, ab2 - 0.1f); }
+        else {
+          const int pct = on_mapa_pct_.load(); std::string s;
+          if (host && on_mapa_faltan_.load() > 0) s = L3("ENVIANDO EL MAPA", "SENDING THE MAP", "ОТПРАВКА КАРТЫ");
+          else if (!host && pct >= 0) s = L3("RECIBIENDO EL MAPA: ", "RECEIVING THE MAP: ", "ПОЛУЧЕНИЕ КАРТЫ: ") + std::to_string(pct) + "%";
+          if (!s.empty()) salaEscribe(s, cx - textWidth(s, 0.36f) * 0.5f, by + 9.0f, 0.36f, 150, 150, 200, 99.0f); }
+      }
+    }
+
+    for (int i = 0; i < 4; ++i) if (edad - 0.04f * float(i) >= 0.0f && !elegida(i)) salaOscurecer(P[i].L, P[i].T, P[i].R, P[i].B, 10.0f, 34);
+
+    const std::string equipoH = vsM ? L3("CUADRADO: JUGADOR O ESPECTADOR  -  ", "SQUARE: PLAYER OR SPECTATOR  -  ", "КВАДРАТ: ИГРОК ИЛИ ЗРИТЕЛЬ  -  ") : eqMode ? L3("CUADRADO: EQUIPO  -  ", "SQUARE: TEAM  -  ", "КВАДРАТ: КОМАНДА  -  ") : std::string();
+    const std::string hint = host ? (L3("L1/R1: VENTANA  -  X: ELEGIR  -  SELECT: ARMAS  -  ", "L1/R1: WINDOW  -  X: CHOOSE  -  SELECT: WEAPONS  -  ", "L1/R1: ОКНО  -  X: ВЫБРАТЬ  -  SELECT: ОРУЖИЕ  -  ") + equipoH + L3("ESPACIO: EMPEZAR  -  ESC: ATRÁS", "SPACE: START  -  ESC: BACK", "ПРОБЕЛ: НАЧАТЬ  -  ESC: НАЗАД"))
+                                  : (L3("< >: PERSONAJE  -  X: PERSONAJES  -  CÍRCULO: LISTO  -  SELECT: ARMAS  -  ", "< >: CHARACTER  -  X: CHARACTERS  -  CIRCLE: READY  -  SELECT: WEAPONS  -  ", "< >: ПЕРСОНАЖ  -  X: ПЕРСОНАЖИ  -  КРУГ: ГОТОВ  -  SELECT: ОРУЖИЕ  -  ") + equipoH + L3("ESC: SALIR", "ESC: LEAVE", "ESC: ВЫЙТИ"));
+    if (sala_popup_ != 1 && sala_popup_ != 3 && sala_popup_ != 4) menuGameHint(hint, 226.0f, 0.42f);
+    if (sala_popup_ == 0 && !on_notice_.empty() && ahora < on_notice_until_) menuText(on_notice_, 192.0f - textWidth(on_notice_, 0.5f) * 0.5f, 217.0f, 0.5f, 255, 210, 120);
+
+    const float pe = float(ahora - sala_pop_t0_);
+    if (sala_popup_ == 1) {
+      const float L = 24, T = 16, R = 360, B = 218; const float a = salaPanel(L, T, R, B, 12.0f, 5.0f, 10.0f, pe, 1) >= 0.0f ? 99.0f : -1.0f;
+      if (a >= 0.0f) {
+        const std::string ti = L3("PERSONAJES", "CHARACTERS", "ПЕРСОНАЖИ"); menuText(ti, 192.0f - textWidth(ti, 0.8f) * 0.5f, T + 9.0f, 0.8f, 168, 178, 252);
+        const int nc = std::max(1, int(on_chars_.size())), cols = 6, filas = 3; const float cw = (R - L - 24.0f) / float(cols), chh = 54.0f, y00 = T + 24.0f;
+        const int fila = sala_grid_ / cols; if (fila < sala_grid_top_) sala_grid_top_ = fila; if (fila >= sala_grid_top_ + filas) sala_grid_top_ = fila - filas + 1;
+        for (int k = sala_grid_top_ * cols; k < nc && k < (sala_grid_top_ + filas) * cols; ++k) {
+          const int r = k / cols - sala_grid_top_, c = k % cols; const float x0 = L + 12.0f + cw * float(c), y0 = y00 + chh * float(r), cx = x0 + cw * 0.5f;
+          const float pw = 40.0f, ph = 35.0f, ak = a; const bool sel = k == sala_grid_;
+          if (sel && ak > 0.0f) salaCursor(10, x0 + 1.0f, y0 - 1.5f, x0 + cw - 1.0f, y0 + chh - 3.0f);
+          if (const TextureID tx = salaRetrato(k)) salaImagen(tx, cx - pw * 0.5f, y0 + 1.0f, cx + pw * 0.5f, y0 + 1.0f + ph, luz(ak)); else menuRect(cx - pw * 0.5f, y0 + 1.0f, cx + pw * 0.5f, y0 + 1.0f + ph, 8, 8, 24, false);
+          if (lmsVetado(k)) salaOscurecer(cx - pw * 0.5f, y0 + 1.0f, cx + pw * 0.5f, y0 + 1.0f + ph, 0.5f, 110);
+          salaMarco(cx - pw * 0.5f, y0 + 1.0f, cx + pw * 0.5f, y0 + 1.0f + ph, sel ? 0.7f : 0.4f, sel ? 0xe8ecff : 0x7c82d8);
+          const std::string nm = onCharName(k); float tp = 0.42f; while (tp > 0.28f && textWidth(nm, tp) > cw - 4.0f) tp -= 0.02f;
+          menuText(nm, cx - textWidth(nm, tp) * 0.5f, y0 + ph + 5.0f, tp, sel ? kSelR : kNoR, sel ? kSelG : kNoG, sel ? kSelB : kNoB);
+        }
+        if (sala_grid_top_ > 0) menuTriangle(192.0f, y00 - 4.0f, 3.0f, true, 0x9aa2f0);
+        if ((sala_grid_top_ + filas) * cols < nc) menuTriangle(192.0f, y00 + chh * float(filas) - 1.0f, 3.0f, false, 0x9aa2f0);
+        menuGameHint(L3("X: ELEGIR  -  TRIÁNGULO: VOLVER", "X: SELECT  -  TRIANGLE: BACK", "X: ВЫБРАТЬ  -  ТРЕУГОЛЬНИК: НАЗАД"), B - 8.0f, 0.42f);
+      }
+    } else if (sala_popup_ == 4) {
+      const auto lista = salaMapasLista(); const int n = int(lista.size()), cols = kSalaMapasCols, filas = std::clamp((n + cols - 1) / cols, 1, 3), cv = std::min(n, cols);
+      const float cw = 78.0f, chh = 54.0f, L = 192.0f - 12.0f - cw * 0.5f * float(cv), R = 384.0f - L, T = 117.0f - 20.0f - chh * 0.5f * float(filas), B = 234.0f - T;
+      const float a = salaPanel(L, T, R, B, 12.0f, 5.0f, 10.0f, pe, 1) >= 0.0f ? 99.0f : -1.0f;
+      if (a >= 0.0f) {
+        const std::string ti = L3("MAPAS", "MAPS", "КАРТЫ"); menuText(ti, 192.0f - textWidth(ti, 0.8f) * 0.5f, T + 9.0f, 0.8f, 168, 178, 252);
+        sala_mapa_ = std::clamp(sala_mapa_, 0, n - 1); const float y00 = T + 24.0f, pw = 68.0f, ph = 34.0f;
+const int fila = sala_mapa_ / cols; if (fila < sala_mapa_top_) sala_mapa_top_ = fila; if (fila >= sala_mapa_top_ + filas) sala_mapa_top_ = fila - filas + 1;
+for (int k = sala_mapa_top_ * cols; k < n && k < (sala_mapa_top_ + filas) * cols; ++k) {
+          const int m = lista[std::size_t(k)]; const float x0 = L + 12.0f + cw * float(k % cols), y0 = y00 + chh * float(k / cols - sala_mapa_top_), cx = x0 + cw * 0.5f; const bool sel = k == sala_mapa_;
+          if (sel) salaCursor(13, x0 + 1.0f, y0 - 1.5f, x0 + cw - 1.0f, y0 + chh - 3.0f);
+          if (const TextureID tx = salaMapa(m)) salaImagen(tx, cx - pw * 0.5f, y0 + 1.0f, cx + pw * 0.5f, y0 + 1.0f + ph); else menuRect(cx - pw * 0.5f, y0 + 1.0f, cx + pw * 0.5f, y0 + 1.0f + ph, 8, 8, 24, false);
+          salaMarco(cx - pw * 0.5f, y0 + 1.0f, cx + pw * 0.5f, y0 + 1.0f + ph, sel ? 0.7f : 0.4f, sel ? 0xe8ecff : 0x7c82d8);
+          std::string l1 = onArenaName(m, en), l2; const float wm = cw - 5.0f;
+          if (textWidth(l1, 0.44f) > wm) { std::size_t mj = std::string::npos; float me2 = 1e9f; for (std::size_t q = l1.find(' '); q != std::string::npos; q = l1.find(' ', q + 1)) { const float w = std::max(textWidth(l1.substr(0, q), 0.44f), textWidth(l1.substr(q + 1), 0.44f)); if (w < me2) { me2 = w; mj = q; } } if (mj != std::string::npos) { l2 = l1.substr(mj + 1); l1.resize(mj); } }
+          float tp = 0.44f; while (tp > 0.28f && std::max(textWidth(l1, tp), textWidth(l2, tp)) > wm) tp -= 0.02f;
+          for (int q = 0; q < (l2.empty() ? 1 : 2); ++q) { const std::string& s = q ? l2 : l1; menuText(s, cx - textWidth(s, tp) * 0.5f, y0 + ph + (l2.empty() ? 7.0f : 4.5f + 6.0f * float(q)), tp, sel ? kSelR : kNoR, sel ? kSelG : kNoG, sel ? kSelB : kNoB); }
+}
+        if (sala_mapa_top_ > 0) menuTriangle(192.0f, y00 - 4.0f, 3.0f, true, 0x9aa2f0);
+        if ((sala_mapa_top_ + filas) * cols < n) menuTriangle(192.0f, y00 + chh * float(filas) - 1.0f, 3.0f, false, 0x9aa2f0);
+        menuGameHint(L3("X: ELEGIR  -  TRIÁNGULO: VOLVER", "X: SELECT  -  TRIANGLE: BACK", "X: ВЫБРАТЬ  -  ТРЕУГОЛЬНИК: НАЗАД"), B - 8.0f, 0.42f);
+      }
+    } else if (sala_popup_ == 3) {
+      const float L = 24, T = 10, R = 360, B = 230; const float a = salaPanel(L, T, R, B, 12.0f, 5.0f, 10.0f, pe, 1) >= 0.0f ? 99.0f : -1.0f;
+      if (a >= 0.0f) {
+        const auto lista = salaArmasVista(host); const std::uint64_t m = salaArmasMascara();
+        int an = 0; for (std::uint64_t q = m; q; q &= q - 1) ++an; const int at = int(salaArmaGrupos().size());
+        const std::string cu = std::to_string(an) + L3(" DE ", " OF ", " ИЗ ") + std::to_string(at) + L3(" HABILITADAS", " ENABLED", " ВКЛЮЧЕНО");
+        menuText(cu, R - 14.0f - textWidth(cu, 0.42f), T + 10.0f, 0.42f, 130, 138, 200);
+        const std::uint64_t espM = salaEspeciales() & m;
+        {
+          const std::string ti = L3("ARMAS", "WEAPONS", "ОРУЖИЕ"); menuText(ti, L + 14.0f, T + 9.0f, 0.62f, 168, 178, 252);
+          const std::string ln = salaListaNombre(salaListaActual()); const float w = textWidth(ln, 0.62f), x = 192.0f - w * 0.5f, y = T + 9.0f;
+          menuText(ln, x, y, 0.62f, 232, 236, 255);
+          if (host) { const float xl = 192.0f - 58.0f, xr = 192.0f + 58.0f, yc = y + 3.0f; salaFlecha(xl, yc, 3.0f, false, 0xd0d4ff); salaFlecha(xr, yc, 3.0f, true, 0xd0d4ff);
+            menuText("L2", xl - 6.0f - textWidth("L2", 0.42f), y + 1.0f, 0.42f, 130, 138, 200); menuText("R2", xr + 6.0f, y + 1.0f, 0.42f, 130, 138, 200); }
+        }
+        const int cols = kSalaArmasCols, filas = 4, n = int(lista.size()); sala_arma_ = std::clamp(sala_arma_, 0, std::max(0, n - 1));
+        const float cw = (R - L - 24.0f) / float(cols), chh = 38.0f, y00 = T + 26.0f, pw = 42.0f, ph = 28.0f;
+        const int fila = sala_arma_ / cols; if (fila < sala_arma_top_) sala_arma_top_ = fila; if (fila >= sala_arma_top_ + filas) sala_arma_top_ = fila - filas + 1;
+        if (sala_arma_top_ * cols >= n) sala_arma_top_ = 0;
+        auto celda = [&](int k, float& x0, float& y0) { x0 = L + 12.0f + cw * float(k % cols); y0 = y00 + chh * float(k / cols - sala_arma_top_); };
+        if (n > 0) { float x0, y0; celda(sala_arma_, x0, y0); salaCursor(12, x0 + 0.5f, y0 - 1.5f, x0 + cw - 0.5f, y0 + chh - 2.5f); }
+        for (int k = sala_arma_top_ * cols; k < n && k < (sala_arma_top_ + filas) * cols; ++k) {
+          const int gr = lista[std::size_t(k)], w = salaArmaEnsenada(gr, host); const bool on = (m >> w) & 1ull, sel = k == sala_arma_; float x0, y0; celda(k, x0, y0); const float cx = x0 + cw * 0.5f, py = y0 + 2.0f;
+          if (const TextureID tx = salaArmaFoto(w)) salaImagen(tx, cx - pw * 0.5f, py, cx + pw * 0.5f, py + ph, on ? 1.0f : 0.28f);
+          else { menuRect(cx - pw * 0.5f, py, cx + pw * 0.5f, py + ph, 8, 8, 22, false); const std::string s = salaArmas()[std::size_t(w)].tim; menuText(s, cx - textWidth(s, 0.3f) * 0.5f, py + ph * 0.5f - 1.0f, 0.3f, on ? 170 : 80, on ? 176 : 84, on ? 230 : 120); }
+          salaMarco(cx - pw * 0.5f, py, cx + pw * 0.5f, py + ph, sel ? 0.7f : 0.4f, sel ? 0xe8ecff : (on ? 0x7c82d8 : 0x3a3e70));
+          const bool esp = (espM >> w) & 1ull;
+          if (host || esp) salaCirculo(cx - pw * 0.5f + 3.5f, py + 3.5f, 1.7f, esp ? 0xf0b820 : on ? 0x30e050 : 0xd03030);
+          if (const auto vs = salaArmaVersiones(gr, host); vs.size() > 1)
+            for (int q = 0; q < int(vs.size()); ++q) { const float dx = cx + (float(q) - 0.5f * float(vs.size() - 1)) * 4.0f; salaCirculo(dx, py + ph + 3.0f, vs[std::size_t(q)] == w ? 1.3f : 0.8f, vs[std::size_t(q)] == w ? 0xe0e4ff : 0x6a70b0); }
+        }
+        if (sala_arma_top_ > 0) menuTriangle(192.0f, y00 - 4.0f, 3.0f, true, 0x9aa2f0);
+        if ((sala_arma_top_ + filas) * cols < n) menuTriangle(192.0f, y00 + chh * float(filas) - 1.0f, 3.0f, false, 0x9aa2f0);
+        if (n > 0) {
+          const int gr = lista[std::size_t(sala_arma_)], w = salaArmaEnsenada(gr, host); const bool on = (m >> w) & 1ull; const std::string nm = salaArmaNombre(w);
+          const bool fija = ((salaArmasFijas() >> w) & 1ull) != 0, dos = salaArmaVersiones(gr, host).size() > 1;
+          const float ny = y00 + chh * float(filas) + 4.0f;
+          const bool espS = (espM >> w) & 1ull;
+          const std::string es = espS ? L3("ESPECIAL (SOLO EN CAJAS)", "SPECIAL (CRATES ONLY)", "ОСОБОЕ (ТОЛЬКО В ЯЩИКАХ)") : !host ? std::string() : fija ? L3("SIEMPRE HABILITADO", "ALWAYS ENABLED", "ВСЕГДА ВКЛЮЧЁН") : on ? L3("HABILITADA", "ENABLED", "ВКЛЮЧЕНО") : L3("DESHABILITADA", "DISABLED", "ВЫКЛЮЧЕНО");
+          const float tw = textWidth(nm, 0.62f) + (es.empty() ? 0.0f : 10.0f + textWidth(es, 0.45f)), x = 192.0f - tw * 0.5f;
+          menuText(nm, x, ny, 0.62f, 232, 236, 255);
+          if (!es.empty()) menuText(es, x + textWidth(nm, 0.62f) + 10.0f, ny + 1.0f, 0.45f, espS ? 240 : on ? 90 : 230, espS ? 184 : on ? 220 : 80, espS ? 60 : on ? 110 : 80);
+          if (dos) {
+            const float xl = x - 10.0f, xr = x + tw + 10.0f, yc = ny + 3.0f;
+            salaFlecha(xl, yc, 3.0f, false, 0xd0d4ff); salaFlecha(xr, yc, 3.0f, true, 0xd0d4ff);
+            menuText("L1", xl - 6.0f - textWidth("L1", 0.42f), ny + 1.0f, 0.42f, 130, 138, 200); menuText("R1", xr + 6.0f, ny + 1.0f, 0.42f, 130, 138, 200);
+          }
+        }
+        menuGameHint(host ? L3("X: SÍ / NO  -  CÍRCULO: ESPECIAL  -  L1/R1: SILENCIADOR  -  L2/R2: LISTA  -  TRIÁNGULO: VOLVER", "X: ON / OFF  -  CIRCLE: SPECIAL  -  L1/R1: SILENCER  -  L2/R2: SET  -  TRIANGLE: BACK", "X: ВКЛ / ВЫКЛ  -  КРУГ: ОСОБОЕ  -  L1/R1: ГЛУШИТЕЛЬ  -  L2/R2: НАБОР  -  ТРЕУГ.: НАЗАД")
+                          : L3("TRIÁNGULO: VOLVER", "TRIANGLE: BACK", "ТРЕУГОЛЬНИК: НАЗАД"), B - 8.0f, 0.37f);
+        if (!on_notice_.empty() && ahora < on_notice_until_) menuText(on_notice_, 192.0f - textWidth(on_notice_, 0.5f) * 0.5f, B - 17.0f, 0.5f, 255, 210, 120);
+      }
+    } else if (sala_popup_ == 2) {
+      const std::string q = host ? L3("¿SEGURO QUE QUIERES ELIMINAR LA SALA?", "DELETE THE ROOM?", "УДАЛИТЬ КОМНАТУ?") : L3("¿SEGURO QUE QUIERES ABANDONAR LA SALA?", "LEAVE THE ROOM?", "ПОКИНУТЬ КОМНАТУ?");
+      const float w = std::max(150.0f, textWidth(q, 0.62f) + 30.0f), L = 192.0f - w * 0.5f, R = 192.0f + w * 0.5f, T = 86.0f, B = 146.0f;
+      const float a = salaPanel(L, T, R, B, 10.0f, 4.0f, 9.0f, pe, 1) >= 0.0f ? 99.0f : -1.0f;
+      if (a >= 0.0f) {
+        menuText(q, 192.0f - textWidth(q, 0.62f) * 0.5f, T + 15.0f, 0.62f, 200, 206, 255);
+        const float yb = T + 34.0f;
+        for (int k = 0; k < 2; ++k) { const float cx = 192.0f + (k == 0 ? -34.0f : 34.0f); salaBoton(cx - 22.0f, yb - 3.0f, cx + 22.0f, yb + 7.0f * 0.62f + 3.0f, false); }
+        { const float cx = 192.0f + (sala_si_ ? -34.0f : 34.0f); salaCursor(11, cx - 22.0f, yb - 3.0f, cx + 22.0f, yb + 7.0f * 0.62f + 3.0f); }
+        for (int k = 0; k < 2; ++k) {
+          const std::string s = k == 0 ? L3("SÍ", "YES", "ДА") : L3("NO", "NO", "НЕТ"); const float cx = 192.0f + (k == 0 ? -34.0f : 34.0f); const bool sel = (k == 0) == sala_si_;
+          menuText(s, cx - textWidth(s, 0.62f) * 0.5f, yb, 0.62f, sel ? kSelR : kNoR, sel ? kSelG : kNoG, sel ? kSelB : kNoB);
+        }
+      }
+    }
+  }
+  void drawOnlineGameMenu() {
+    if (!ol_menu_open_.load()) return;
+    const auto it = olMenuItems();
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+
+    const float px = 0.62f, ln = 12.0f; const std::string ti = L3("PARTIDA MULTIJUGADOR", "MULTIPLAYER MATCH", "МАТЧ МУЛЬТИПЛЕЕРА");
+    float wmax = textWidth(ti, 0.8f);
+    for (const auto& e : it) wmax = std::max(wmax, textWidth(e.first, px));
+    const float h = 34.0f + ln * float(it.size()), y0 = 120.0f - h * 0.5f, hw = wmax * 0.5f + 18.0f;
+    { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp); }
+    if (salaPanel(192.0f - hw, y0, 192.0f + hw, y0 + h, 10.0f, 4.0f, 9.0f, float(nowSeconds() - ol_t0_), 1) < 0.0f) return;
+    menuText(ti, 192.0f - textWidth(ti, 0.8f) * 0.5f, y0 + 9.0f, 0.8f, 168, 178, 252);
+    for (std::size_t i = 0; i < it.size(); ++i) {
+      const bool sel = int(i) == ol_sel_; const float w = textWidth(it[i].first, px), y = y0 + 27.0f + ln * float(i);
+      if (sel) salaCursor(30, 192.0f - w * 0.5f - 8.0f, y - 3.0f, 192.0f + w * 0.5f + 8.0f, y + 7.0f * px + 3.0f);
+      menuText(it[i].first, 192.0f - w * 0.5f, y, px, sel ? kSelR : kNoR, sel ? kSelG : kNoG, sel ? kSelB : kNoB);
+    }
+  }
+
+  void drawOnlineScoreboard() {
+    const bool fin = fin_t0_.load() > 0;
+    if (!(onlinePlaying() || on_mj_.load()) || on_cover_.load() || !(fin || SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_TAB] || envC("SF3O_PRUEBA_TAB"))) return;
+    const bool tG = lms();
+    struct Fila { std::string nom; int eq, k, d; bool yo, gana; std::array<int, 3> m{}; };
+    std::vector<Fila> filas; std::string motivo; std::vector<FinGana> gana; int porque = 0;
+    { { std::lock_guard<std::mutex> g(on_osd_mtx_); motivo = fin_motivo_; if (fin) { gana = fin_gana_; porque = fin_porque_; } }
+      std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net();
+      const auto& st = N.state();
+      std::lock_guard<std::mutex> g(on_osd_mtx_);
+      for (int i = 0; i < st.n && i < online::kMaxPlayers; ++i) {
+        const auto& p = st.p[i]; const std::string id = std::to_string(p.id); if (vs_partida_.load() && p.id != vs_ids_[0].load() && p.id != vs_ids_[1].load()) continue;
+        const auto ik = on_score_.find(id); const auto id2 = on_deaths_.find(id);
+        filas.push_back({nombreUnico(p.id, std::string(p.name, strnlen(p.name, 16))), vsc() ? 0 : p.id == N.me() ? on_equipo_.load() : int(p.equipo), ik == on_score_.end() ? 0 : ik->second, id2 == on_deaths_.end() ? 0 : id2->second, p.id == N.me(), std::any_of(gana.begin(), gana.end(), [&](const FinGana& g) { return g.id == p.id; })});
+        if (tG) { auto& f = filas.back(); f.m = N.marcaDe(p.id); f.eq = 0; f.k = f.m[2]; f.d = -f.m[1]; }
+}
+    }
+    std::stable_sort(filas.begin(), filas.end(), [](const Fila& a, const Fila& b) { return a.gana != b.gana ? a.gana : a.eq != b.eq ? a.eq < b.eq : a.k != b.k ? a.k > b.k : a.d < b.d; });
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    const float px = 0.62f, ln = 11.0f, x0 = 62.0f, x1 = 322.0f, cN = x0 + 14.0f, cE = x0 + 112.0f, cK = x0 + 182.0f, cD = x0 + 228.0f;
+    const float exG = gana.empty() ? 0.0f : 48.0f, ex = (fin ? 12.0f + exG : 0.0f) + (tG ? 7.0f : 0.0f), h = 40.0f + ex + ln * float(filas.size()), y0 = fin ? 44.0f : 34.0f;
+    if (fin) { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp);
+      if (salaPanel(x0, y0, x1, y0 + h, 10.0f, 4.0f, 9.0f, float(nowSeconds() - fin_t0_.load()), 1) < 0.0f) return; }
+    else { menuRect(x0, y0, x1, y0 + h, 0, 0, 0, true); menuRect(x0, y0, x1, y0 + h, 0, 0, 0, true); }
+    const std::string tit = fin && porque == 1 ? L3("SE ACABÓ EL TIEMPO", "TIME IS UP", "ВРЕМЯ ВЫШЛО") : fin ? L3("FIN DE LA PARTIDA", "MATCH OVER", "МАТЧ ОКОНЧЕН") : L3("MARCADOR", "SCOREBOARD", "СЧЁТ");
+    menuText(tit, 192.0f - textWidth(tit, 0.8f) * 0.5f, y0 + 8.0f, 0.8f, fin ? 168 : 140, fin ? 178 : 170, fin ? 252 : 255);
+    if (fin) { float pm = 0.7f; while (pm > 0.4f && textWidth(motivo, pm) > x1 - x0 - 24.0f) pm -= 0.02f; menuText(motivo, 192.0f - textWidth(motivo, pm) * 0.5f, y0 + 20.0f, pm, 255, 210, 120); }
+    if (fin && !gana.empty()) {
+      const float edad = float(nowSeconds() - fin_t0_.load()); const int n = int(std::min<std::size_t>(6, gana.size())); const float pw = 38.0f, ph = 33.0f, paso = std::min(58.0f, (x1 - x0 - 16.0f) / float(n)), py = y0 + 31.0f;
+      for (int i = 0; i < n; ++i) { const auto& g = gana[std::size_t(i)]; const float cx = 192.0f + paso * (float(i) - float(n - 1) * 0.5f), qw = std::min(pw, paso - 4.0f), qh = ph * qw / pw, qx = cx - qw * 0.5f, qy = py + (ph - qh);
+        const float luz = std::clamp((edad - 0.15f - 0.08f * float(i)) / 0.35f, 0.0f, 1.0f);
+        if (const TextureID tx = salaRetrato(g.skin)) salaImagen(tx, qx, qy, qx + qw, qy + qh, luz); else menuRect(qx, qy, qx + qw, qy + qh, 8, 8, 24, false);
+        if (g.eq >= 1 && g.eq <= 3 && on_modo_.load() == 1) salaMarco(qx - 1.2f, qy - 1.2f, qx + qw + 1.2f, qy + qh + 1.2f, 0.7f, equipoColor(g.eq)); else salaMarco(qx, qy, qx + qw, qy + qh, 0.4f, 0x7c82d8);
+        float tp = n == 1 ? 0.6f : 0.5f; while (tp > 0.3f && textWidth(g.nom, tp) > (n == 1 ? 150.0f : paso - 3.0f)) tp -= 0.02f;
+        menuText(g.nom, cx - textWidth(g.nom, tp) * 0.5f, py + ph + 4.5f, tp, 245, 245, 245); } }
+    auto der = [&](const std::string& t, float xc, float y, u_char r, u_char g, u_char b) { menuText(t, xc - textWidth(t, px) * 0.5f, y, px, r, g, b); };
+    const float yh = y0 + 21.0f + ex;
+    menuText(L3("JUGADOR", "PLAYER", "ИГРОК"), cN, yh, px, 150, 165, 210); if (std::any_of(filas.begin(), filas.end(), [](const Fila& f) { return f.eq != 0; })) menuTextoCabe(L3("EQUIPO", "TEAM", "КОМАНДА"), cE, yh, 44.0f, px, 150, 165, 210);
+    const float cG[3] = {x0 + 114.0f, x0 + 170.0f, x0 + 226.0f};
+    if (tG) { const std::string tx[3][2] = {{L3("VECES", "TIMES", "ПОЛУЧЕНО"), L3("EMPUJADO", "PUSHED", "ТОЛЧКОВ")}, {L3("DISPAROS", "SHOTS", "МЕТКИХ"), L3("ACERTADOS", "LANDED", "ВЫСТРЕЛОВ")}, {L3("DISPAROS", "HITS ON", "ПОПАДАНИЙ"), L3("A GIRDEUX", "GIRDEUX", "В ЖИРДО")}};
+      for (int c = 0; c < 3; ++c) for (int l = 0; l < 2; ++l) menuTextoCabe(tx[c][l], cG[c], yh - 6.5f + 6.5f * float(l), 47.0f, 0.5f, 150, 165, 210, 1); }
+    else menuTextoCabe(L3("BAJAS", "KILLS", "УБИЛ"), cK, yh, 43.0f, px, 150, 165, 210, 1);
+    if (!tG) menuTextoCabe(L3("MUERTES", "DEATHS", "УМЕР"), cD, yh, 43.0f, px, 150, 165, 210, 1);
+    menuRect(x0 + 10.0f, yh + 7.6f, x1 - 10.0f, yh + 8.1f, 90, 100, 140, false);
+    for (std::size_t i = 0; i < filas.size(); ++i) {
+      const auto& f = filas[i]; const float y = yh + 13.0f + ln * float(i); const std::uint32_t c = equipoColor(f.eq);
+      if (f.yo) salaResalte(x0 + 6.0f, y - 3.0f, x1 - 6.0f, y + 7.3f);
+      if (f.eq) menuRect(x0 + 7.5f, y - 1.2f, x0 + 11.0f, y + 5.5f, u_char(c >> 16), u_char(c >> 8), u_char(c), false);
+      if (tG) menuTextoCabe(f.nom, cN, y, 72.0f, px, 255, 255, 255); else menuText(f.nom, cN, y, px, 255, 255, 255);
+if (f.eq) menuText(equipoNombre(f.eq), cE, y, px, u_char(f.eq ? (c >> 16) : 200), u_char(f.eq ? (c >> 8) : 200), u_char(f.eq ? c : 200));
+      if (tG) { for (int c = 0; c < 3; ++c) der(std::to_string(f.m[std::size_t(c)]), cG[c], y, 255, 255, 255); continue; }
+      der(std::to_string(f.k), cK, y, 255, 255, 255); der(std::to_string(f.d), cD, y, 255, 255, 255);
+    }
+  }
+
+  struct LosMundo {
+    const Mission* m = nullptr; bool hecho = false;
+    struct Sec { float mn[3], mx[3]; std::uint32_t t0, t1; int g = 0, r = 0, s = 0; };
+    std::vector<Sec> secs; std::vector<std::array<float, 9>> tris;
+    bool build(const Mission* mi) {
+      if (hecho && mi == m) return false;
+      m = mi; hecho = true; secs.clear(); tris.clear();
+      if (!mi) return true;
+      int gi = 0, ri = -1;
+      for (const auto& room : mi->rooms) { ++ri; int si = -1; for (const auto& sec : room.sections()) { ++si;
+        Sec ls{}; ls.t0 = std::uint32_t(tris.size()); ls.g = gi++; ls.r = ri; ls.s = si;
+        for (int c = 0; c < 3; ++c) { ls.mn[c] = 1e30f; ls.mx[c] = -1e30f; }
+        for (const auto& poly : sec.polygons) {
+          if (!poly.renderable || poly.degenerate) continue;
+          const unsigned cnt = poly.quad ? 4u : 3u; bool ok = true;
+          for (unsigned k = 0; k < cnt; ++k) ok &= poly.vertex_indices[k] < sec.vertices.size();
+          if (!ok) continue;
+          auto v = [&](unsigned k) { const auto& q = sec.vertices[poly.vertex_indices[k]]; return std::array<float, 3>{float(q.x), float(q.y), float(q.z)}; };
+          auto add = [&](unsigned a, unsigned b, unsigned c) {
+            const auto A = v(a), B = v(b), C = v(c);
+            tris.push_back({A[0], A[1], A[2], B[0], B[1], B[2], C[0], C[1], C[2]});
+            for (const auto& P : {A, B, C}) for (int q = 0; q < 3; ++q) { ls.mn[q] = std::min(ls.mn[q], P[std::size_t(q)]); ls.mx[q] = std::max(ls.mx[q], P[std::size_t(q)]); }
+          };
+          add(0, 1, 2); if (poly.quad) add(1, 3, 2);
+        }
+        ls.t1 = std::uint32_t(tris.size());
+        if (ls.t1 > ls.t0) secs.push_back(ls);
+      } }
+      return true;
+    }
+    bool libre(const double a[3], const double b[3]) const {
+      const double d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+      for (const auto& ls : secs) {
+        double t0 = 0.0, t1 = 1.0; bool fuera = false;
+        for (int c = 0; c < 3 && !fuera; ++c) {
+          const double mn = double(ls.mn[c]) - 2.0, mx = double(ls.mx[c]) + 2.0;
+          if (std::abs(d[c]) < 1e-9) { if (a[c] < mn || a[c] > mx) fuera = true; continue; }
+          double u0 = (mn - a[c]) / d[c], u1 = (mx - a[c]) / d[c]; if (u0 > u1) std::swap(u0, u1);
+          t0 = std::max(t0, u0); t1 = std::min(t1, u1); if (t0 > t1) fuera = true;
+        }
+        if (fuera) continue;
+        for (std::uint32_t i = ls.t0; i < ls.t1; ++i) {
+          const auto& T = tris[i];
+          const double e1[3] = {T[3] - T[0], T[4] - T[1], T[5] - T[2]}, e2[3] = {T[6] - T[0], T[7] - T[1], T[8] - T[2]};
+          const double p[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+          const double det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+          if (std::abs(det) < 1e-9) continue;
+          const double inv = 1.0 / det, s3[3] = {a[0] - T[0], a[1] - T[1], a[2] - T[2]};
+          const double u = (s3[0] * p[0] + s3[1] * p[1] + s3[2] * p[2]) * inv; if (u < 0.0 || u > 1.0) continue;
+          const double q[3] = {s3[1] * e1[2] - s3[2] * e1[1], s3[2] * e1[0] - s3[0] * e1[2], s3[0] * e1[1] - s3[1] * e1[0]};
+          const double w = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv; if (w < 0.0 || u + w > 1.0) continue;
+          const double t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+          if (t > 0.002 && t < 0.97) return false;
+        }
+      }
+      return true;
+    }
+  };
+  LosMundo los_dib_, los_emu_;
+  std::map<std::uint32_t, std::pair<double, bool>> lbl_dif_y_;
+  struct LosEst { double t = -1, visto = -1; int libres = 0; bool sale = false; };
+  std::map<std::uint32_t, LosEst> los_est_;
+ public:
+
+  bool losJuego(std::int32_t ax, std::int32_t ay, std::int32_t az, std::int32_t bx, std::int32_t by, std::int32_t bz) {
+    los_emu_.build(mission_.get());
+    if (los_emu_.tris.empty()) return true;
+    const double a[3] = {double(ax), double(-ay), double(az)}, b[3] = {double(bx), double(-by), double(bz)};
+    return los_emu_.libre(a, b);
+  }
+
+  std::int32_t dePieEn(std::int32_t x, std::int32_t y, std::int32_t z, int raiz = 95) {
+    los_emu_.build(mission_.get());
+    if (los_emu_.tris.empty()) return y;
+    const double px = x, pz = z; double mejor = -1e18;
+    for (const auto& ls : los_emu_.secs) {
+      if (px < ls.mn[0] - 1 || px > ls.mx[0] + 1 || pz < ls.mn[2] - 1 || pz > ls.mx[2] + 1) continue;
+      for (std::uint32_t i = ls.t0; i < ls.t1; ++i) {
+        const auto& t = los_emu_.tris[i];
+        const double e1[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, e2[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+        const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (ln < 1e-6 || std::abs(n[1]) / ln < 0.7) continue;
+        const double d = e1[0] * e2[2] - e1[2] * e2[0]; if (std::abs(d) < 1e-9) continue;
+        const double qx = px - t[0], qz = pz - t[2], u = (qx * e2[2] - qz * e2[0]) / d, v = (e1[0] * qz - e1[2] * qx) / d;
+        if (u < -1e-4 || v < -1e-4 || u + v > 1.0001) continue;
+        const double fy = -(t[1] + u * e1[1] + v * e2[1]);
+        if (fy >= double(y) - 300.0 && fy <= double(y) + 60.0) mejor = std::max(mejor, fy);
+      }
+    }
+    if (mejor < -1e17) return INT32_MIN;
+    return std::int32_t(sf3_lround(mejor)) + raiz;
+  }
+
+  std::array<int, 3> salaEn(std::int32_t x, std::int32_t y, std::int32_t z) {
+    los_emu_.build(mission_.get()); std::array<int, 3> res{-1, -1, -1};
+    const double px = x, pz = z; double mejor = -1e18;
+    for (const auto& ls : los_emu_.secs) {
+      if (px < ls.mn[0] - 1 || px > ls.mx[0] + 1 || pz < ls.mn[2] - 1 || pz > ls.mx[2] + 1) continue;
+      for (std::uint32_t i = ls.t0; i < ls.t1; ++i) {
+        const auto& t = los_emu_.tris[i];
+        const double e1[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, e2[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+        const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (ln < 1e-6 || std::abs(n[1]) / ln < 0.7) continue;
+        const double d = e1[0] * e2[2] - e1[2] * e2[0]; if (std::abs(d) < 1e-9) continue;
+        const double qx = px - t[0], qz = pz - t[2], u = (qx * e2[2] - qz * e2[0]) / d, v = (e1[0] * qz - e1[2] * qx) / d;
+        if (u < -1e-4 || v < -1e-4 || u + v > 1.0001) continue;
+        const double fy = -(t[1] + u * e1[1] + v * e2[1]) + 95.0;
+        if (fy >= double(y) - 300.0 && fy <= double(y) + 60.0 && fy > mejor) { mejor = fy; res = {ls.g, ls.r, ls.s}; }
+      }
+    }
+    return res;
+  }
+
+  std::int32_t sueloDebajo(std::int32_t x, std::int32_t y, std::int32_t z, int raiz = 95) {
+    los_emu_.build(mission_.get());
+    if (los_emu_.tris.empty()) return y;
+    const double px = x, pz = z; double mejor = -1e18;
+    for (const auto& ls : los_emu_.secs) {
+      if (px < ls.mn[0] - 1 || px > ls.mx[0] + 1 || pz < ls.mn[2] - 1 || pz > ls.mx[2] + 1) continue;
+      for (std::uint32_t i = ls.t0; i < ls.t1; ++i) {
+        const auto& t = los_emu_.tris[i];
+        const double e1[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, e2[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+        const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (ln < 1e-6 || std::abs(n[1]) / ln < 0.7) continue;
+        const double d = e1[0] * e2[2] - e1[2] * e2[0]; if (std::abs(d) < 1e-9) continue;
+        const double qx = px - t[0], qz = pz - t[2], u = (qx * e2[2] - qz * e2[0]) / d, v = (e1[0] * qz - e1[2] * qx) / d;
+        if (u < -1e-4 || v < -1e-4 || u + v > 1.0001) continue;
+        const double fy = -(t[1] + u * e1[1] + v * e2[1]);
+        if (fy <= double(y) + 60.0) mejor = std::max(mejor, fy);
+      }
+    }
+    if (mejor < -1e17) return INT32_MIN;
+    return std::int32_t(sf3_lround(mejor)) + raiz;
+  }
+
+  std::vector<std::array<std::int32_t, 3>> salidasGeneradas(const std::vector<std::array<std::int32_t, 3>>& semillas, std::size_t maxN = 24, const double* caja = nullptr) {
+    std::vector<std::array<std::int32_t, 3>> out;
+    los_emu_.build(mission_.get());
+    const auto& T = los_emu_.tris; if (T.empty() || semillas.empty()) return out;
+    struct Su { float cx, cy, cz, area; };
+    std::vector<int> esSuelo(T.size(), -1); std::vector<Su> su;
+    for (std::size_t i = 0; i < T.size(); ++i) {
+      const auto& t = T[i]; const double e1[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, e2[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+      const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]}; const double ln = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+      if (ln < 1e-6 || std::abs(n[1]) / ln < 0.8) continue;
+      esSuelo[i] = int(su.size()); su.push_back({float((t[0] + t[3] + t[6]) / 3), float((t[1] + t[4] + t[7]) / 3), float((t[2] + t[5] + t[8]) / 3), float(ln * 0.5)});
+    }
+
+    std::unordered_map<std::uint64_t, std::vector<std::pair<int, float>>> celda;
+    auto key = [](float x, float z) { return (std::uint64_t(std::uint32_t(std::int32_t(std::floor(x / 12.0f)) + 100000)) << 32) | std::uint32_t(std::int32_t(std::floor(z / 12.0f)) + 100000); };
+    for (std::size_t i = 0; i < T.size(); ++i) if (esSuelo[i] >= 0) for (int k = 0; k < 3; ++k) celda[key(T[i][3 * k], T[i][3 * k + 2])].push_back({esSuelo[i], T[i][3 * k + 1]});
+    std::vector<int> tri2(su.size()); for (std::size_t i = 0; i < T.size(); ++i) if (esSuelo[i] >= 0) tri2[std::size_t(esSuelo[i])] = int(i);
+    std::vector<char> visto(su.size(), 0); std::vector<int> cola;
+    auto dentro = [&](int s, float x, float z) { const auto& t = T[std::size_t(tri2[std::size_t(s)])];
+      auto cr = [](float ax, float az, float bx, float bz, float px, float pz) { return (bx - ax) * (pz - az) - (bz - az) * (px - ax); };
+      const float d1 = cr(t[0], t[2], t[3], t[5], x, z), d2 = cr(t[3], t[5], t[6], t[8], x, z), d3 = cr(t[6], t[8], t[0], t[2], x, z);
+      return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0)); };
+    for (const auto& sm : semillas) { const float x = float(sm[0]), y = float(-sm[1]), z = float(sm[2]);
+      for (std::size_t s = 0; s < su.size(); ++s) if (!visto[s] && su[s].cy - y > -60.0f && su[s].cy - y < 160.0f && dentro(int(s), x, z)) { visto[s] = 1; cola.push_back(int(s)); } }
+    for (std::size_t q = 0; q < cola.size(); ++q) { const auto& t = T[std::size_t(tri2[std::size_t(cola[q])])];
+      for (int k = 0; k < 3; ++k) for (int dx = -1; dx <= 1; ++dx) for (int dz = -1; dz <= 1; ++dz) {
+        auto it = celda.find(key(t[3 * k] + 12.0f * float(dx), t[3 * k + 2] + 12.0f * float(dz))); if (it == celda.end()) continue;
+        for (const auto& [o, oy] : it->second) if (!visto[std::size_t(o)] && std::abs(oy - t[3 * k + 1]) < 45.0f) { visto[std::size_t(o)] = 1; cola.push_back(o); } } }
+
+    std::vector<std::array<float, 3>> cand;
+    for (int s : cola) { const auto& t = T[std::size_t(tri2[std::size_t(s)])];
+      const int nk = su[std::size_t(s)].area > 40000.0f ? 4 : 1;
+      for (int a = 0; a < nk; ++a) for (int b = 0; a + b < nk; ++b) { const float u = (float(a) + 0.5f) / float(nk), v = (float(b) + 0.5f) / float(nk); if (u + v > 1.0f) continue;
+        cand.push_back({t[0] + u * (t[3] - t[0]) + v * (t[6] - t[0]), t[1] + u * (t[4] - t[1]) + v * (t[7] - t[1]), t[2] + u * (t[5] - t[2]) + v * (t[8] - t[2])}); } }
+    auto libre3 = [&](float ax, float ay, float az, float bx, float by, float bz) { const double A[3] = {ax, ay, az}, B[3] = {bx, by, bz}; return los_emu_.libre(A, B); };
+    std::vector<std::array<float, 3>> buenos;
+    for (const auto& c : cand) {
+      if (caja && (c[0] < caja[0] || c[0] > caja[1] || c[2] < caja[2] || c[2] > caja[3])) continue;
+
+      static const bool viejoArriba = envC("SF3O_SALIDAS_ARRIBA_VIEJO") != nullptr; const float sa = viejoArriba ? 1.0f : -1.0f;
+      bool ok = libre3(c[0], c[1] + sa * 10, c[2], c[0], c[1] + sa * 210, c[2]);
+      for (int d = 0; d < 8 && ok; ++d) { const float an = float(d) * 0.785398f, ex = 75.0f * std::cos(an), ez = 75.0f * std::sin(an);
+        ok = libre3(c[0], c[1] + sa * 40, c[2], c[0] + ex, c[1] + sa * 40, c[2] + ez) && libre3(c[0], c[1] + sa * 120, c[2], c[0] + ex, c[1] + sa * 120, c[2] + ez) && libre3(c[0], c[1] + sa * 180, c[2], c[0] + ex, c[1] + sa * 180, c[2] + ez);
+        if (ok && (d % 2) == 0) ok = !libre3(c[0] + ex * 0.6f, c[1] + sa * 25, c[2] + ez * 0.6f, c[0] + ex * 0.6f, c[1] - sa * 40, c[2] + ez * 0.6f); }
+      if (ok) buenos.push_back(c);
+    }
+    const std::size_t nBuenos = buenos.size();
+
+    std::vector<std::array<float, 3>> usados; for (const auto& sm : semillas) usados.push_back({float(sm[0]), float(-sm[1]), float(sm[2])});
+    while (out.size() < maxN && !buenos.empty()) {
+      std::size_t m = 0; double dm = -1;
+      for (std::size_t c = 0; c < buenos.size(); ++c) { double d = 1e18; for (const auto& u : usados) d = std::min(d, std::hypot(double(buenos[c][0] - u[0]), double(buenos[c][2] - u[2])) + 2.0 * std::abs(double(buenos[c][1] - u[1]))); if (d > dm) { dm = d; m = c; } }
+      if (dm < 250.0) break;
+      out.push_back({std::int32_t(sf3_lround(buenos[m][0])), std::int32_t(sf3_lround(-buenos[m][1])) + 95, std::int32_t(sf3_lround(buenos[m][2]))});
+      usados.push_back(buenos[m]); buenos.erase(buenos.begin() + std::ptrdiff_t(m));
+    }
+    std::fprintf(log, "multijugador: salidas generadas: %zu suelos, %zu alcanzables, %zu candidatos, %zu con sitio, %zu elegidas\n", su.size(), cola.size(), cand.size(), nBuenos, out.size());
+    return out;
+  }
+ private:
+
+  std::map<std::uint32_t, std::pair<double, double>> mj_lbl_sube_;
+  std::map<std::uint32_t, std::pair<double, double>> mj_lbl_alto_;
+  void drawMjLabels() {
+    const bool nombres = on_nombres_.load() != 0, equipos = on_cuadro_.load() && on_modo_.load() == 1;
+    if ((!nombres && !equipos) || on_cover_.load() || fin_t0_.load() > 0 || mj_negro_.load() > 100 || !disp_cam_.valid || disp_cam_.fx < 1) return;
+    static const bool diag = envC("SF3O_DIAG_ETIQUETAS") != nullptr;
+    const double now = nowSeconds(); const double* ojo = &disp_cam_.eye[0];
+    if (los_dib_.build(cur().mission.get())) los_est_.clear();
+    const double lejos = cur().fog_far > cur().fog_near && cur().fog_near > 0 ? std::min(2600.0, double(cur().fog_far) * 0.9) : 2600.0;
+    struct E { float x, y; double d; std::string nom; bool eq; std::uint32_t col; }; std::vector<E> es;
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net();
+      std::vector<std::uint32_t> ids; const bool lm = lmsPartida();
+      for (const auto& [id, r] : N.remotes()) if (id != kGirId && now - r.when <= 1.0 && r.h.nparts && (r.h.present & 1u) && ((lm && mjEliminado(id)) || (!mjMuerto(N, id, r, now) && !mjEliminado(id))) && id != espect_id_) ids.push_back(id);
+      if (lm && espect_activo_.load()) ids.push_back(N.me());
+      for (const auto id : ids) { const bool mio = id == N.me();
+        const ActorPose* f = nullptr; for (const auto& a : cur().actors) if (mio ? (a.a0 >> 28) != 0xfu || a.a0 == 0xf0ee0001u : a.a0 == (0xf0000000u | (id & 0xffffu))) { f = &a; break; }
+        if (!f) continue;
+        double alto = 1e18, m[3] = {0, 0, 0}; int n = 0; for (const auto& p : f->parts) if (p) { alto = std::min(alto, double(p->b[1])); for (int i = 0; i < 3; ++i) m[i] += p->b[std::size_t(i)]; ++n; }
+        if (!n) continue; for (double& v : m) v /= n;
+        auto& sv = mj_lbl_alto_[id]; const double rel = alto - m[1]; if (now - sv.second > 0.5) sv.first = rel; else sv.first += (rel - sv.first) * (1.0 - std::exp(-(now - sv.second) / 0.12)); sv.second = now;
+        const double w[3] = {m[0], m[1] + sv.first - 34.0, m[2]}; double c[3];
+        for (int i = 0; i < 3; ++i) c[i] = disp_cam_.rot[std::size_t(i) * 3] * (w[0] - ojo[0]) + disp_cam_.rot[std::size_t(i) * 3 + 1] * (w[1] - ojo[1]) + disp_cam_.rot[std::size_t(i) * 3 + 2] * (w[2] - ojo[2]);
+        if (c[2] < 50.0 || c[2] > lejos) continue;
+        auto& est = los_est_[id];
+        if (!los_dib_.tris.empty()) {
+          if (now - est.t > 0.08) { est.t = now; const double cab[3] = {m[0], alto, m[2]}; const bool ve = los_dib_.libre(ojo, cab) || los_dib_.libre(ojo, m); if (ve) { est.visto = now; ++est.libres; } else est.libres = 0; if (est.libres >= 2) est.sale = true; }
+          if (now - est.visto > 0.3) est.sale = false;
+          if (!est.sale) { if (diag) { static double ut = 0; if (now - ut > 0.5) { ut = now; std::fprintf(log, "etiqueta %08x TAPADA por una pared, en %.0f,%.0f dist %.0f\n", id, 192.0 + disp_cam_.fx * (canvas_w * 0.5) / 184.0 * c[0] / c[2], 120.0 + disp_cam_.fy * c[1] / c[2], c[2]); } } continue; } }
+        const float x = 192.0f + float(disp_cam_.fx * (canvas_w * 0.5) / 184.0 * c[0] / c[2]);
+        auto& su = mj_lbl_sube_[id]; const double quiere = disp_aim_ ? (std::fabs(x - 192.0f) < 60.0f ? 24.0 : 0.0) : (rep_lock_r1_.load() && mj_lock_cur_ == id) ? 11.0 : 0.0;
+        if (now - su.second > 0.5) su.first = quiere; else su.first += (quiere - su.first) * (1.0 - std::exp(-(now - su.second) / 0.07)); su.second = now;
+        const float y = 120.0f + float(disp_cam_.fy * c[1] / c[2] - su.first);
+        if (diag) { static double ut = 0; if (now - ut > 1.0) { ut = now; std::fprintf(log, "etiqueta %08x en %.0f,%.0f dist %.0f (piezas %d, cabeza %.0f sobre el centro)\n", id, x, y, c[2], n, -rel); } }
+        if (x < -70 || x > canvas_w + 70 || y < -10 || y > 250) continue;
+        const int eq = equipos ? N.equipoOf(id) : 0; if (!nombres && eq <= 0) continue;
+        es.push_back({x, y, c[2], nombres ? nombreUnico(id, N.nameOf(id)) : std::string(), eq > 0, equipoColor(eq)});
+      } }
+    if (es.empty()) return;
+    std::sort(es.begin(), es.end(), [](const E& a, const E& b) { return a.d < b.d; });
+    constexpr float pn = 0.55f; struct Caja { float x0, y0, x1, y1; }; std::vector<Caja> puestas;
+    for (auto& e : es) { const float w = e.nom.empty() ? 3.0f : textWidth(e.nom, pn) * 0.5f + 4.0f, h = e.nom.empty() ? 6.0f : 9.0f;
+      for (int k = 0; k < 8; ++k) { bool pisa = false; for (const auto& c : puestas) if (e.x - w < c.x1 && e.x + w > c.x0 && e.y - h < c.y1 && e.y > c.y0) { e.y = c.y0 - 1.0f; pisa = true; } if (!pisa) break; }
+      puestas.push_back({e.x - w, e.y - h, e.x + w, e.y}); }
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    for (std::size_t i = es.size(); i-- > 0;) { const auto& e = es[i]; const auto& c = puestas[i];
+      const auto r = u_char(e.col >> 16), g = u_char(e.col >> 8), b = u_char(e.col);
+      if (e.nom.empty()) { menuRect(c.x0, c.y0, c.x1, c.y1, 0, 0, 0, false); menuRect(c.x0 + 1.0f, c.y0 + 1.0f, c.x1 - 1.0f, c.y1 - 1.0f, r, g, b, false); continue; }
+      { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp); } menuRect(c.x0, c.y0, c.x1, c.y1, 0, 0, 0, true);
+      const float x = e.x - textWidth(e.nom, pn) * 0.5f, y = c.y0 + 1.7f; auto cl = [&](u_char v) { return u_char(v + (255 - v) / 4); };
+      menuText(e.nom, x + 0.6f, y + 0.6f, pn, 0, 0, 0); if (e.eq) menuText(e.nom, x, y, pn, cl(r), cl(g), cl(b)); else menuText(e.nom, x, y, pn, 235, 238, 250); }
+  }
+  void drawOnlineLabels() {
+    if (static const bool dl = envC("SF3O_DIAG_ETIQUETAS") != nullptr; dl) { static double ut = 0; if (nowSeconds() - ut > 2.0) { ut = nowSeconds(); std::fprintf(log, "etiquetas: rep %d mar %d tapa %d cam %d fx %.1f id0 %08x\n", int(on_rep_play_.load()), int(modoMarionetas()), on_cover_.load(), int(disp_cam_.valid), disp_cam_.fx, mar_lbl_[0].id); } }
+    if (on_mj_.load() && !modoMarionetas()) { drawMjLabels(); return; }
+    if (!on_rep_play_.load() || !modoMarionetas() || on_cover_.load() || !disp_cam_.valid || disp_cam_.fx < 1) return;
+    if (on_yo_fundido_.load()) return;
+    const int modo = on_nombres_.load(); const bool cuadro = on_cuadro_.load();
+    static const double alto = envC("SF3O_ETIQUETA_ALTO") ? std::atof(envC("SF3O_ETIQUETA_ALTO")) : 112.0;
+    static const double sy = envC("SF3O_ETIQUETA_SIGNO_Y") ? std::atof(envC("SF3O_ETIQUETA_SIGNO_Y")) : -1.0;
+    static const float cx0 = envC("SF3O_ETIQUETA_CX") ? float(std::atof(envC("SF3O_ETIQUETA_CX"))) : 192.0f;
+    std::array<MarLbl, 7> ls; { std::lock_guard<std::mutex> g(mar_lbl_mtx_); ls = mar_lbl_; }
+    const double now = nowSeconds();
+    struct E { float x, y; double d; std::string t; int eq; };
+    std::vector<E> es;
+    for (const auto& l : ls) {
+      if (!l.id || now - l.t > 0.5 || !l.vivo) continue;
+      int eq = 0; std::string nom;
+      { std::lock_guard<std::recursive_mutex> lk(online::mtx()); eq = online::net().equipoOf(l.id); nom = nombreUnico(l.id, online::net().nameOf(l.id)); }
+      if (eq == 0 && modo == 0) continue;
+      if (static const bool sinDib = envC("SF3O_ETIQUETAS_SIN_DIBUJADO") != nullptr; !sinDib) {
+        double dm = 1e18; for (const auto& a : cur().actors) if (const Affine* r = rootOf(a)) dm = std::min(dm, std::hypot(r->b[0] - l.p[0], r->b[2] - l.p[2]));
+        if (dm > 160.0) continue;
+      }
+      double ax = l.p[0], az = l.p[2];
+      double wy = sy * l.p[1];
+      if (static const bool sinRaiz = envC("SF3O_ETIQUETA_SIN_RAIZ") != nullptr; !sinRaiz) {
+        double dm = 160.0, ry = 0; bool hay = false; for (const auto& a : cur().actors) if (const Affine* r = rootOf(a)) { const double d = std::hypot(r->b[0] - l.p[0], r->b[2] - l.p[2]); if (d < dm) { dm = d; ax = r->b[0]; az = r->b[2]; ry = r->b[1]; hay = true; } }
+        if (hay) {
+          auto& dif = lbl_dif_y_[l.id]; const double d = wy - ry;
+          if (!dif.second || std::abs(d - dif.first) > 80.0) dif = {d, true}; else dif.first += (d - dif.first) * 0.08;
+          wy = ry + dif.first;
+        }
+      }
+      if (static const bool sinVision = envC("SF3O_ETIQUETAS_SIN_VISION") != nullptr; !sinVision) {
+        if (los_dib_.build(cur().mission.get())) { los_est_.clear(); std::fprintf(log, "multijugador: vision de etiquetas: %zu secciones, %zu triangulos\n", los_dib_.secs.size(), los_dib_.tris.size()); }
+        auto& est = los_est_[l.id];
+        if (!los_dib_.tris.empty() && now - est.t > 0.08) {
+          est.t = now;
+          const double ojo[3] = {disp_cam_.eye[0], disp_cam_.eye[1], disp_cam_.eye[2]};
+          const double pecho[3] = {l.p[0], sy * l.p[1] - 30.0, l.p[2]}, cabeza[3] = {l.p[0], sy * l.p[1] - 85.0, l.p[2]};
+          const bool lc = los_dib_.libre(ojo, cabeza), lp = los_dib_.libre(ojo, pecho);
+          if (lc || lp) { est.visto = now; ++est.libres; } else est.libres = 0;
+          if (est.libres >= 2) est.sale = true;
+          if (static const bool dl = envC("SF3O_DIAG_ETIQUETAS") != nullptr; dl) { static double ut = 0; if (now - ut > 1.0) { ut = now; std::fprintf(log, "vision %08x: ojo %.0f %.0f %.0f -> %.0f %.0f %.0f cabeza %d pecho %d\n", l.id, ojo[0], ojo[1], ojo[2], pecho[0], pecho[1], pecho[2], int(lc), int(lp)); } }
+        }
+        if (!los_dib_.tris.empty() && now - est.visto > 0.3) est.sale = false;
+        if (!los_dib_.tris.empty() && !est.sale) continue;
+      }
+      const double w[3] = {ax, wy - alto, az};
+      double c[3];
+      for (int i = 0; i < 3; ++i) c[i] = disp_cam_.rot[std::size_t(i) * 3] * (w[0] - disp_cam_.eye[0]) + disp_cam_.rot[std::size_t(i) * 3 + 1] * (w[1] - disp_cam_.eye[1]) + disp_cam_.rot[std::size_t(i) * 3 + 2] * (w[2] - disp_cam_.eye[2]);
+      if (static const bool dl = envC("SF3O_DIAG_ETIQUETAS") != nullptr; dl) { static double ut = 0; if (now - ut > 1.0) { ut = now; std::fprintf(log, "etiqueta %08x eq %d pos %.0f %.0f %.0f ojo %.0f %.0f %.0f c %.0f %.0f %.0f fx %.1f fy %.1f\n", l.id, eq, l.p[0], l.p[1], l.p[2], disp_cam_.eye[0], disp_cam_.eye[1], disp_cam_.eye[2], c[0], c[1], c[2], disp_cam_.fx, disp_cam_.fy); } }
+      if (c[2] < 50) continue;
+      {
+        static const double lejos = envC("SF3O_ETIQUETA_LEJOS") ? std::atof(envC("SF3O_ETIQUETA_LEJOS")) : 2200.0;
+        const double ff = cur().fog_far > cur().fog_near && cur().fog_near > 0 ? std::min(lejos, double(cur().fog_far) * 0.9) : lejos;
+        if (c[2] > ff) continue;
+      }
+      const float x = cx0 + float(disp_cam_.fx * (canvas_w * 0.5) / 184.0 * c[0] / c[2]), y = 120.0f + float(disp_cam_.fy * c[1] / c[2]) - 2.0f;
+      if (x < -40 || x > canvas_w + 40 || y < -20 || y > 260) continue;
+      std::string t = modo == 1 ? nom : modo == 2 ? (eq ? std::string(equipoNombre(eq)) : nom) : std::string();
+      es.push_back({x, y, c[2], t, eq});
+      if (static const bool dl = envC("SF3O_DIAG_ETIQUETAS") != nullptr; dl) {
+        const double wp[3] = {l.p[0], sy * l.p[1], l.p[2]}; double q[3];
+        for (int i = 0; i < 3; ++i) q[i] = disp_cam_.rot[std::size_t(i) * 3] * (wp[0] - disp_cam_.eye[0]) + disp_cam_.rot[std::size_t(i) * 3 + 1] * (wp[1] - disp_cam_.eye[1]) + disp_cam_.rot[std::size_t(i) * 3 + 2] * (wp[2] - disp_cam_.eye[2]);
+        if (q[2] > 50) { const float fx2 = cx0 + float(disp_cam_.fx * (canvas_w * 0.5) / 184.0 * q[0] / q[2]), fy2 = 120.0f + float(disp_cam_.fy * q[1] / q[2]); GR_SetDepthState(0, 0); GR_EnableDepth(0); menuRect(fx2 - 2, fy2 - 2, fx2 + 2, fy2 + 2, 255, 255, 255, false); }
+      }
+    }
+    if (es.empty()) return;
+    {
+
+      std::sort(es.begin(), es.end(), [](const E& a, const E& b) { return a.d < b.d; });
+      struct Caja { float x0, y0, x1, y1; }; std::vector<Caja> puestas;
+      for (auto& e : es) {
+        const float px = 0.66f, tw = e.t.empty() ? 0.0f : textWidth(e.t, px), bw = std::max(tw * 0.5f + 3.5f, 5.0f), h = e.t.empty() ? 6.0f : 10.0f;
+        for (int vuelta = 0; vuelta < 8; ++vuelta) {
+          bool pisa = false;
+          for (const auto& c : puestas) if (e.x - bw < c.x1 + 1.0f && e.x + bw > c.x0 - 1.0f && e.y - h < c.y1 + 1.0f && e.y > c.y0 - 1.0f) { e.y = c.y0 - 2.0f; pisa = true; }
+          if (!pisa) break;
+        }
+        puestas.push_back({e.x - bw, e.y - h, e.x + bw, e.y});
+      }
+    }
+    std::sort(es.begin(), es.end(), [](const E& a, const E& b) { return a.d > b.d; });
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    for (const auto& e : es) {
+      const float px = 0.66f, tw = e.t.empty() ? 0.0f : textWidth(e.t, px);
+      const float bw = std::max(tw * 0.5f + 3.5f, 5.0f), y1 = e.y, y0 = y1 - (e.t.empty() ? 6.0f : 10.0f);
+      const std::uint32_t col = equipoColor(e.eq);
+      if (e.eq && cuadro) {
+        menuRect(e.x - bw - 1.0f, y0 - 1.0f, e.x + bw + 1.0f, y1 + 1.0f, 0, 0, 0, false);
+        menuRect(e.x - bw, y0, e.x + bw, y1, u_char(col >> 16), u_char(col >> 8), u_char(col), false);
+      } else if (!e.t.empty()) menuRect(e.x - bw, y0, e.x + bw, y1, 0, 0, 0, true);
+      if (!e.t.empty()) {
+
+        menuText(e.t, e.x - tw * 0.5f + 0.5f, y0 + 5.4f, px, 0, 0, 0);
+        menuText(e.t, e.x - tw * 0.5f, y0 + 4.9f, px, 255, 255, 255);
+      }
+    }
+  }
+  void drawOnlineCuenta() {
+    const int c = on_cuenta_.load(); if (c <= 0 || !partidaOnlineSinMenus()) return;
+    const std::string t = "LA PARTIDA SE REINICIA EN " + std::to_string(c);
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    const float w = textWidth(t, 0.9f);
+    menuText(t, 192.0f - w * 0.5f + 0.8f, 70.8f, 0.9f, 0, 0, 0); menuText(t, 192.0f - w * 0.5f, 70.0f, 0.9f, 255, 220, 120);
+  }
+  PortReloj reloj_;
+  void drawOnlineOsd() {
+
+    if (on_mj_.load() && on_tiempo_.load() + (envC("SF3O_PRUEBA_TIEMPO_S") ? 1 : 0) > 0 && mj_reloj_t0_.load() > 0 && fin_t0_.load() <= 0 && !on_cover_.load()) {
+      const double lim = envC("SF3O_PRUEBA_TIEMPO_S") ? std::atof(envC("SF3O_PRUEBA_TIEMPO_S")) : on_tiempo_.load() * 60.0;
+      reloj_.poner(lim - (nowSeconds() - mj_reloj_t0_.load()));
+      drawReloj(reloj_);
+    }
+
+    if (on_mj_.load() && on_vidas_.load() > 0 && mj_reloj_t0_.load() > 0 && fin_t0_.load() <= 0 && !on_cover_.load()) {
+      GR_SetDepthState(0, 0); GR_EnableDepth(0);
+      const int quedan = std::max(0, on_vidas_.load() - muertesDe(online::net().me()));
+      if (quedan > 0 && lms()) {}
+      else if (quedan > 0) { const std::string sv = L3("VIDAS ", "LIVES ", "ЖИЗНИ ") + std::to_string(quedan); const float w = textWidth(sv, 0.62f);
+        menuText(sv, 306.0f - w + 1.0f, 13.0f, 0.62f, 0, 0, 0); menuText(sv, 306.0f - w, 12.0f, 0.62f, 150, 178, 255); }
+      else { const bool viendo = espect_id_ != 0;
+        const std::string e1 = L3("ELIMINADO", "ELIMINATED", "ВЫБЫЛ"), e2 = viendo ? L3("VIENDO A ", "WATCHING ", "НАБЛЮДЕНИЕ: ") + espect_nom_ : L3("ESPERA A QUE ACABE LA PARTIDA", "WAIT FOR THE MATCH TO END", "ЖДИТЕ КОНЦА МАТЧА");
+        const float cx = 192.0f, y1 = viendo ? 192.0f : lms() ? 82.0f : 95.0f;
+        menuText(e1, cx - textWidth(e1, 1.0f) * 0.5f + 1.0f, y1 + 1.0f, 1.0f, 0, 0, 0); menuText(e1, cx - textWidth(e1, 1.0f) * 0.5f, y1, 1.0f, 255, 110, 90);
+        if (viendo || !lms()) { menuText(e2, cx - textWidth(e2, 0.62f) * 0.5f + 1.0f, y1 + 15.0f, 0.62f, 0, 0, 0); menuText(e2, cx - textWidth(e2, 0.62f) * 0.5f, y1 + 14.0f, 0.62f, 200, 206, 255); }
+        if (viendo && espectVivosN_ > 1) { const std::string e3 = L3("L1 / R1: CAMBIAR DE JUGADOR", "L1 / R1: SWITCH PLAYER", "L1 / R1: СМЕНИТЬ ИГРОКА"); menuText(e3, cx - textWidth(e3, 0.62f) * 0.5f + 1.0f, y1 + 27.0f, 0.62f, 0, 0, 0); menuText(e3, cx - textWidth(e3, 0.62f) * 0.5f, y1 + 26.0f, 0.62f, 150, 165, 210); } }
+    }
+    drawBajas();
+    if (vs_partida_.load() && vs_seat_.load() < 0 && on_net_play_.load() && !on_cover_.load() && fin_t0_.load() <= 0) {
+      GR_SetDepthState(0, 0); GR_EnableDepth(0); static double tn = 0; static std::string nom; static int vv = -1; if (const int v = split_want_.load() == 1 ? 1 : 0; v != vv || nowSeconds() > tn) { vv = v; tn = nowSeconds() + 1.0; nom = vsNombre(v); }
+      const std::string e2 = L3("VIENDO A ", "WATCHING ", "НАБЛЮДЕНИЕ: ") + nom, e3 = L3("L1 / R1: CAMBIAR DE JUGADOR", "L1 / R1: SWITCH PLAYER", "L1 / R1: СМЕНИТЬ ИГРОКА");
+      auto pon = [&](const std::string& s, float y, float p, u_char r, u_char g, u_char b) { const float w = textWidth(s, p); menuText(s, 192.0f - w * 0.5f + 1.0f, y + 1.0f, p, 0, 0, 0); menuText(s, 192.0f - w * 0.5f, y, p, r, g, b); };
+      pon(e2, 30.0f, 0.62f, 200, 206, 255); pon(e3, 39.0f, 0.45f, 150, 165, 210); }
+std::vector<OsdLinea> lines;
+    {
+      std::lock_guard<std::mutex> g(on_osd_mtx_);
+      const double now = nowSeconds();
+      std::erase_if(on_osd_, [&](const OsdLinea& l) { return l.hasta < now; });
+      lines.assign(on_osd_.begin(), on_osd_.end());
+    }
+    if (lines.empty()) return;
+    GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    float y = 36.0f;
+    if (on_mj_.load()) { std::lock_guard<std::mutex> g(on_osd_mtx_); if (!on_bajas_.empty()) y = std::max(y, 30.0f + 9.0f * float(on_bajas_.size())); }
+    for (const auto& [t, hasta, color] : lines) {
+      const float w = textWidth(t, 1.0f);
+      const float cxO = modoMarionetas() || on_mj_.load() ? 192.0f : 160.0f;
+      menuText(t, cxO - w * 0.5f + 1.0f, y + 1.0f, 1.0f, 0, 0, 0);
+      menuText(t, cxO - w * 0.5f, y, 1.0f, int(color >> 16 & 255u), int(color >> 8 & 255u), int(color & 255u));
+      y += 11.0f;
+    }
+  }
+#endif
   static const Affine* rootOf(const ActorPose& a) {
     for (const auto& p : a.parts) if (p) return &*p;
     return nullptr;
@@ -4047,7 +7555,7 @@ class BootWindow {
   std::string lang() const { return lang_start_; }
   std::string voices_lang() const {
     std::string v = iniString("idioma_voces", "");
-    if (v != "en" && v != "es" && v != "ru") v = lang_ == "en" ? "en" : "es";
+    if (v != "en" && v != "es" && v != "ru") v = lang_ == "es" ? "es" : lang_ == "ru" ? "ru" : "en";
     return v;
   }
 
@@ -4152,7 +7660,8 @@ class BootWindow {
   std::string takeLoadPath() { std::lock_guard lk(req_mtx_); std::string p; p.swap(req_load_); return p; }
 
   bool recentWorld() const { return mission_ && field_count_ > 0 && field_count_ - last_snapshot_field_ < 25; }
-  bool inMission() const { return mission_ && field_count_ > 0 && field_count_ - last_snapshot_field_ < 50 * 60; }
+
+  bool inMission() const { return mission_ && field_count_ > 0 && field_count_ - last_snapshot_field_ < 50 * 60 && !title_top_.load() && !title_sub_.load(); }
   static std::string iniGet(const char* key) { return iniString(key, ""); }
 
   static int xrayCfg(const char* key, const char* env, int def) {
@@ -4162,14 +7671,14 @@ class BootWindow {
     return std::atoi(v.c_str());
   }
   static bool xrayOwnView() {
-    if (std::getenv("SF3N_MIRA_PS1")) return false;
+    if (envC("SF3N_MIRA_PS1")) return false;
     const std::string v = iniString("rayosx_vista", "");
     if (v.empty()) { iniSave("rayosx_vista", "propia"); return true; }
     return v != "ps1";
   }
 
   static bool xrayWorldView() {
-    if (const char* e = std::getenv("SF3N_RAYOSX_VISTA")) return std::string(e) == "propia";
+    if (const char* e = envC("SF3N_RAYOSX_VISTA")) return std::string(e) == "propia";
     return iniString("rayosx_vista", "propia") == "propia";
   }
 
@@ -4222,7 +7731,7 @@ class BootWindow {
     menu_sel_ = 0;
 
     const int keepW = g_cfg_renderWidth, keepH = g_cfg_renderHeight, keepAspect = g_cfg_aspectMode;
-    if (g_window && (!std::getenv("SF3N_TEST") || std::getenv("SF3N_LAUNCHERSHOT"))) {
+    if (g_window && (!envC("SF3N_TEST") || envC("SF3N_LAUNCHERSHOT"))) {
       SDL_SetWindowFullscreen(g_window, 0);
       SDL_RestoreWindow(g_window);
       SDL_SetWindowResizable(g_window, SDL_FALSE);
@@ -4243,7 +7752,7 @@ class BootWindow {
       if (quit) { launcher_result_ = -1; DrawSync(0); PsyX_EndScene(); break; }
       drawLauncherBackground();
       if (menu_page_ == 10) drawLauncherButtons(); else drawPcMenu();
-      if (static const char* shot = std::getenv("SF3N_LAUNCHERSHOT"); shot) {
+      if (static const char* shot = envC("SF3N_LAUNCHERSHOT"); shot) {
         static int fr = 0;
         ++fr;
         if (fr == 10) screenshot((std::string(shot) + "_botones.ppm").c_str());
@@ -4270,7 +7779,7 @@ class BootWindow {
     g_cfg_renderWidth = launcher_res_set_ ? launcher_res_w_ : keepW;
     g_cfg_renderHeight = launcher_res_set_ ? launcher_res_h_ : keepH;
     vram_uploaded_ = false; opc_uploaded_ = false;
-    if (g_window && !std::getenv("SF3N_TEST") && launcher_result_ > 0) {
+    if (g_window && !envC("SF3N_TEST") && launcher_result_ > 0) {
       SDL_SetWindowResizable(g_window, SDL_TRUE);
       if (full_) SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
       else applyResolution(g_cfg_renderWidth, g_cfg_renderHeight, false);
@@ -4331,7 +7840,7 @@ class BootWindow {
         int c[3];
         for (int k = 0; k < 3; ++k) {
           auto at = [&](int xx, int yy) { return double(src[yy * img->pitch + xx * 3 + k]); };
-          c[k] = int(std::lround((at(x0, y0) * (1 - ax) + at(x1, y0) * ax) * (1 - ay) + (at(x0, y1) * (1 - ax) + at(x1, y1) * ax) * ay));
+          c[k] = int(sf3_lround((at(x0, y0) * (1 - ax) + at(x1, y0) * ax) * (1 - ay) + (at(x0, y1) * (1 - ax) + at(x1, y1) * ax) * ay));
         }
         pix[std::size_t(y) * W + x] = std::uint16_t(0x8000 | (c[0] >> 3) | ((c[1] >> 3) << 5) | ((c[2] >> 3) << 10));
       }
@@ -4461,6 +7970,7 @@ class BootWindow {
   void setTitleTop(bool on) { title_top_ = on; }
 
   void setNightVision(bool on) { night_vision_ = on; }
+  std::atomic<int> mira_sf1_p_{-1};
   std::atomic<bool> night_vision_{false};
   bool nv_flat_ = false;
   bool nv_tint_ = true;
@@ -4480,14 +7990,14 @@ class BootWindow {
   std::string titlePath() { return saveDir() + "titulo.sf3s"; }
  private:
   void initTitleOptions() {
-    camera_firm_ = (std::getenv("SF3N_CAMARA") ? std::string(std::getenv("SF3N_CAMARA")) : iniString("camara", "original")) == "firme";
+    camera_firm_ = (envC("SF3N_CAMARA") ? std::string(envC("SF3N_CAMARA")) : iniString("camara", "original")) == "firme";
     {
-      const std::string mv = std::getenv("SF3N_MOVIMIENTO") ? std::string(std::getenv("SF3N_MOVIMIENTO")) : iniString("movimiento", "clasico");
+      const std::string mv = envC("SF3N_MOVIMIENTO") ? std::string(envC("SF3N_MOVIMIENTO")) : iniString("movimiento", "clasico");
 
       movement_modern_ = false; movement_free_ = mv == "libre" || mv == "moderno";
-      if (!std::getenv("SF3N_CAMARA")) camera_firm_ = movement_free_;
+      if (!envC("SF3N_CAMARA")) camera_firm_ = movement_free_;
     }
-    { const std::string li = g_idioma_actual ? *g_idioma_actual : iniString("idioma", "es"); lang_ = lang_start_ = li == "en" ? "en" : li == "ru" ? "ru" : "es"; }
+    { const std::string li = g_idioma_actual ? *g_idioma_actual : iniString("idioma", "en"); lang_ = lang_start_ = li == "es" ? "es" : li == "ru" ? "ru" : "en"; }
     vol_master_ = std::clamp(envInt("SF3N_VOLUMEN", std::atoi(iniString("volumen_general", "10").c_str())), 0, 10);
     vol_spu_ = std::clamp(std::atoi(iniString("volumen_musica", "10").c_str()), 0, 10);
     vol_cd_ = std::clamp(std::atoi(iniString("volumen_voces", "10").c_str()), 0, 10);
@@ -4521,7 +8031,11 @@ class BootWindow {
     menu_open_ = true;
     goPage(39, 1);
   }
-  void closeExitConfirm() { title_opts_ = false; closeMenu(); title_sel_ = 1; prev_title_raw_ = 0xffff; }
+  void closeExitConfirm() { title_opts_ = false;
+#ifdef SF3_MULTIJUGADOR
+    onlineVolverMenu(1109); return;
+#endif
+    closeMenu(); title_sel_ = 1; prev_title_raw_ = 0xffff; }
  public:
   double exit_fade_t_ = 0;
   std::atomic<int> exit_fade_vol_{256};
@@ -4531,6 +8045,9 @@ class BootWindow {
     if (launcher_) { title_opts_ = false; lang_start_ = lang_; goPage(10, 1); return; }
     if (lang_ != lang_start_ && menu_page_ != 36) { confirm_back_page_ = menu_page_; goPage(36, 0); return; }
     title_opts_ = false;
+#ifdef SF3_MULTIJUGADOR
+    onlineVolverMenu(1164); return;
+#endif
     closeMenu();
     title_sel_ = 1;
     prev_title_raw_ = 0xffff;
@@ -4540,6 +8057,7 @@ class BootWindow {
   static constexpr int kTitleTabPages[4] = {30, 31, 32, 33};
 
   struct PolyTwin { std::uint16_t r, s; };
+  struct TwinsData { std::vector<std::vector<std::vector<std::vector<PolyTwin>>>> twins; std::vector<std::vector<std::vector<std::array<float, 3>>>> decal_n; std::vector<std::vector<std::vector<float>>> buried; };
   const Mission* twins_mission_ = nullptr;
   std::vector<std::vector<std::vector<std::vector<PolyTwin>>>> twins_;
 
@@ -4610,24 +8128,23 @@ class BootWindow {
     }
     if (log) std::fprintf(log, "luz suave: %zu esquinas, radio %.0f\n", all.size(), R);
   }
-  void buildTwins() {
-    twins_mission_ = &mis();
-    const auto& rooms = mis().rooms;
-    twins_.assign(rooms.size(), {});
-    decal_n_.assign(rooms.size(), {});
-    buried_.assign(rooms.size(), {});
+  void computeTwins(const Mission& M, TwinsData& D) const {
+    const auto& rooms = M.rooms;
+    D.twins.assign(rooms.size(), {});
+    D.decal_n.assign(rooms.size(), {});
+    D.buried.assign(rooms.size(), {});
     struct P { std::uint16_t r, s; std::uint32_t p; double n[3], d, c[3], lo[3], hi[3], area; double v[4][3]; unsigned cnt; bool dbl; };
     std::vector<P> all;
     for (std::size_t r = 0; r < rooms.size(); ++r) {
       const auto& secs = rooms[r].sections();
-      twins_[r].resize(secs.size());
-      decal_n_[r].resize(secs.size());
-      buried_[r].resize(secs.size());
+      D.twins[r].resize(secs.size());
+      D.decal_n[r].resize(secs.size());
+      D.buried[r].resize(secs.size());
       for (std::size_t si = 0; si < secs.size(); ++si) {
         const auto& sec = secs[si];
-        twins_[r][si].resize(sec.polygons.size());
-        decal_n_[r][si].assign(sec.polygons.size(), {0.f, 0.f, 0.f});
-        buried_[r][si].assign(sec.polygons.size(), 0.f);
+        D.twins[r][si].resize(sec.polygons.size());
+        D.decal_n[r][si].assign(sec.polygons.size(), {0.f, 0.f, 0.f});
+        D.buried[r][si].assign(sec.polygons.size(), 0.f);
         for (std::size_t pi = 0; pi < sec.polygons.size(); ++pi) {
           const auto& poly = sec.polygons[pi];
           if (!poly.renderable || poly.degenerate) continue;
@@ -4661,7 +8178,7 @@ class BootWindow {
     for (std::uint32_t i = 0; i < all.size(); ++i) grid[key(cell(all[i].c[0]), cell(all[i].c[1]), cell(all[i].c[2]))].push_back(i);
     std::size_t marks = 0;
     for (const auto& p : all) {
-      auto& out = twins_[p.r][p.s][p.p];
+      auto& out = D.twins[p.r][p.s][p.p];
       for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
         auto it = grid.find(key(cell(p.c[0]) + dx, cell(p.c[1]) + dy, cell(p.c[2]) + dz));
         if (it == grid.end()) continue;
@@ -4691,13 +8208,13 @@ class BootWindow {
           };
           bool inBox = true;
           for (unsigned k = 0; k < p.cnt && inBox; ++k) inBox = insideQ(p.v[k]);
-          if (inBox && p.area < q.area * 0.7) { auto& dn = decal_n_[p.r][p.s][p.p]; dn = {float(p.n[0]), float(p.n[1]), float(p.n[2])}; }
+          if (inBox && p.area < q.area * 0.7) { auto& dn = D.decal_n[p.r][p.s][p.p]; dn = {float(p.n[0]), float(p.n[1]), float(p.n[2])}; }
           if (q.r == p.r) continue;
           if (std::none_of(out.begin(), out.end(), [&](const PolyTwin& t) { return t.r == q.r && t.s == q.s; })) { out.push_back({q.r, q.s}); ++marks; }
         }
       }
     }
-    if (static const char* pf = std::getenv("SF3N_POLYFIND"); pf && log) {
+    if (static const char* pf = envC("SF3N_POLYFIND"); pf && log) {
       const unsigned want = unsigned(std::strtoul(pf, nullptr, 16));
       for (std::size_t r = 0; r < rooms.size(); ++r) for (std::size_t si = 0; si < rooms[r].sections().size(); ++si) {
         const auto& sec = rooms[r].sections()[si];
@@ -4711,13 +8228,13 @@ class BootWindow {
             const double pp[3] = {px, py, pz}; for (int j = 0; j < 3 && !bad; ++j) bad = pp[j] < lo[j] - 20 || pp[j] > hi[j] + 20;
             if (bad) continue; }
           else if (pg.clut != want) continue;
-          std::fprintf(log, "POLYFIND clut %04x sala %zu sec %zu p %zu rend %d deg %d dup %d dbl %d tp %03x uv %02x,%02x %02x,%02x calco %d gemelos %zu v", unsigned(pg.clut), r, si, pi, int(pg.renderable), int(pg.degenerate), int(pg.duplicate), int(pg.double_sided), unsigned(pg.texture_page), pg.uv[0].u, pg.uv[0].v, pg.uv[3].u, pg.uv[3].v, int(decal_n_[r][si][pi][1] != 0.f || decal_n_[r][si][pi][0] != 0.f || decal_n_[r][si][pi][2] != 0.f), twins_[r][si][pi].size());
+          std::fprintf(log, "POLYFIND clut %04x sala %zu sec %zu p %zu rend %d deg %d dup %d dbl %d tp %03x uv %02x,%02x %02x,%02x calco %d gemelos %zu v", unsigned(pg.clut), r, si, pi, int(pg.renderable), int(pg.degenerate), int(pg.duplicate), int(pg.double_sided), unsigned(pg.texture_page), pg.uv[0].u, pg.uv[0].v, pg.uv[3].u, pg.uv[3].v, int(D.decal_n[r][si][pi][1] != 0.f || D.decal_n[r][si][pi][0] != 0.f || D.decal_n[r][si][pi][2] != 0.f), D.twins[r][si][pi].size());
           for (unsigned k = 0; k < (pg.quad ? 4u : 3u); ++k) { const auto vi = pg.vertex_indices[k]; if (vi < sec.vertices.size()) std::fprintf(log, " %d,%d,%d c%02x", int(sec.vertices[vi].x), int(sec.vertices[vi].y), int(sec.vertices[vi].z), unsigned(sec.vertices[vi].color & 31) << 3); }
           std::fprintf(log, "\n"); }
       }
     }
     std::size_t buried = 0;
-    if (!std::getenv("SF3N_SIN_ENTERRADOS"))
+    if (!envC("SF3N_SIN_ENTERRADOS"))
       for (const auto& p : all) {
         if (!p.dbl || std::fabs(p.n[1]) < 0.95) continue;
         double gap = 0;
@@ -4747,16 +8264,25 @@ class BootWindow {
             }
           }
         }
-        if (gap > 0) { buried_[p.r][p.s][p.p] = float(gap); ++buried; }
+        if (gap > 0) { D.buried[p.r][p.s][p.p] = float(gap); ++buried; }
       }
     if (log) std::fprintf(log, "nativo: %zu poligonos bajo una pendiente (se acercan al ojo)\n", buried);
     std::size_t decals = 0;
-    for (const auto& a : decal_n_) for (const auto& b : a) for (const auto& n : b) if (n[0] != 0.f || n[1] != 0.f || n[2] != 0.f) ++decals;
+    for (const auto& a : D.decal_n) for (const auto& b : a) for (const auto& n : b) if (n[0] != 0.f || n[1] != 0.f || n[2] != 0.f) ++decals;
     if (log) std::fprintf(log, "nativo: %zu poligonos repetidos en salas vecinas, %zu calcomanias\n", marks, decals);
   }
 
+  void buildTwins() {
+    twins_mission_ = &mis();
+    std::shared_ptr<TwinsData> d = std::static_pointer_cast<TwinsData>(mis().twins_pre);
+    const bool pre = d != nullptr;
+    if (pre) mis().twins_pre.reset(); else { d = std::make_shared<TwinsData>(); computeTwins(mis(), *d); }
+    twins_ = std::move(d->twins); decal_n_ = std::move(d->decal_n); buried_ = std::move(d->buried);
+    if (log) std::fprintf(log, "nativo: poligonos repetidos %s\n", pre ? "ya calculados al cargar la mision" : "calculados en el dibujo");
+  }
+
   static constexpr int kOpcAlias = 60;
-  inline static const bool kOldOpc = std::getenv("SF3N_TITULO_OPCIONES") != nullptr;
+  inline static const bool kOldOpc = envC("SF3N_TITULO_OPCIONES") != nullptr;
 
   std::vector<int> titleItems() const {
     std::vector<int> v{0};
@@ -4813,7 +8339,7 @@ class BootWindow {
     hud_tpage_ = tw.tpage;
     DR_TPAGE t{}; SetDrawTPage(&t, 1, 0, int(tw.tpage)); DrawPrim(&t);
     const unsigned c = unsigned(std::clamp(level, 0.0f, 255.0f));
-    const int x = int(std::lround(left));
+    const int x = int(sf3_lround(left));
     std::vector<std::uint32_t> q{(title_word_cmd_ << 24) | (c * 0x010101u), (50u << 16) | (std::uint32_t(x) & 0xffffu), (0x7fb0u << 16) | (tw.v << 8), (66u << 16) | tw.w};
     hudRect(q, map);
   }
@@ -4870,7 +8396,7 @@ class BootWindow {
   struct MenuItem { std::string text; int id; };
   std::vector<MenuItem> menuItems() const {
     auto yn = [](bool b) { return std::string(b ? "SÍ" : "NO"); };
-    char sens[16]; std::snprintf(sens, sizeof sens, "%d", int(std::lround(mouse_sens_ * 10)));
+    char sens[16]; std::snprintf(sens, sizeof sens, "%d", int(sf3_lround(mouse_sens_ * 10)));
     char vols[3][8];
     std::snprintf(vols[0], 8, "%d", vol_master_); std::snprintf(vols[1], 8, "%d", vol_spu_); std::snprintf(vols[2], 8, "%d", vol_cd_);
     auto bindList = [&](const ctl::Bindings& bd, bool keys, int base, ctl::PadFamily fam) {
@@ -4885,9 +8411,12 @@ class BootWindow {
       return v;
     };
     switch (menu_page_ == 31 ? 11 : menu_page_) {
+#ifdef SF3_MULTIJUGADOR
+      case 44: case 45: case 47: case 48: case 49: { std::vector<MenuItem> v; for (auto& [t, i] : onlineMenuItems()) v.push_back({t, i}); return v; }
+#endif
       case 46:
         return {{"DESBLOQUEAR TODO (MISIONES, MINIJUEGOS, TRUCOS)", 880}, {"INVULNERABLE: " + yn(cheat_god_.load()), 881},
-                {"TODAS LAS ARMAS: " + yn(cheat_weapons_.load()), 882}, {"INVISIBLE (LOS ENEMIGOS NO TE ATACAN): " + yn(cheat_invis_.load()), 883}, {"VOLVER", 876}};
+                {"TODAS LAS ARMAS: " + yn(cheat_weapons_.load()), 882}, {"MUNICIÓN INFINITA: " + yn(cheat_ammo_.load()), 884}, {"INVISIBLE (LOS ENEMIGOS NO TE ATACAN): " + yn(cheat_invis_.load()), 883}, {"VOLVER", 876}};
       case 39:
         return {{"SÍ", 860}, {"NO", 861}};
       case 36:
@@ -5000,6 +8529,7 @@ class BootWindow {
             {std::string("FILTRADO: < ") + filt + " >", 43},
             {std::string("FORMATO: < ") + ((launcher_ ? launcher_aspect_ : g_cfg_aspectMode) == PSYX_ASPECT_ORIGINAL_4_3 ? "ORIGINAL 4:3" : "PANORÁMICO") + " >", 44},
             {std::string("VIDEOS: < ") + (videos_zoom_ ? "AMPLIADOS" : "COMO EN PS1") + " >", 46},
+            {std::string("FILTRO CRT: < ") + (g_cfg_crt == 2 ? "TELEVISOR" : g_cfg_crt == 1 ? "LÍNEAS" : "NO") + " >", 41},
             {"SINCRONÍA VERTICAL: " + yn(g_cfg_swapInterval != 0), 45},
             {std::string("LÍMITE DE FPS: < ") + (fps_cap_.load() > 0 ? std::to_string(fps_cap_.load()) + " FPS" : std::string("SIN LÍMITE")) + " >", 49},
             {"SOMBRAS: " + yn(shadows_mode_ != 0), 13},
@@ -5027,6 +8557,7 @@ class BootWindow {
         v.push_back({"DESBLOQUEAR TODO (MISIONES, MINIJUEGOS, TRUCOS)", 880});
         v.push_back({"INVULNERABLE: " + yn(cheat_god_.load()), 881});
         v.push_back({"TODAS LAS ARMAS: " + yn(cheat_weapons_.load()), 882});
+    v.push_back({"MUNICIÓN INFINITA: " + yn(cheat_ammo_.load()), 884});
         v.push_back({"INVISIBLE (LOS ENEMIGOS NO TE ATACAN): " + yn(cheat_invis_.load()), 883});
         const auto names = debugMissionNames();
         for (std::size_t i = 0; i < names.size() && i < 19; ++i) {
@@ -5069,11 +8600,11 @@ class BootWindow {
             {"GRÁFICOS", 23}, {"TRUCOS", 875},
             {"GUARDAR PARTIDA", 2}, {"CARGAR PARTIDA", 3}, {"VOLVER AL JUEGO", 16}, {"SALIR DEL JUEGO", 5}};
   }
-  static bool adjustable(int id) { return (id >= 10 && id <= 12) || id == 24 || id == 801 || id == 802 || id == 803 || id == 804 || (id >= 810 && id <= 813) || id == 830 || id == 852 || id == 853 || id == 40 || id == 42 || id == 43 || id == 44 || id == 46 || id == 47 || id == 49 || id == 50; }
+  static bool adjustable(int id) { return (id >= 1130 && id <= 1136) || (id >= 1139 && id <= 1144) || (id >= 10 && id <= 12) || id == 24 || id == 801 || id == 802 || id == 803 || id == 804 || (id >= 810 && id <= 813) || id == 830 || id == 852 || id == 853 || id == 40 || id == 42 || id == 43 || id == 44 || id == 46 || id == 47 || id == 49 || id == 50; }
   void menuSoundPub(bool accept) { menuSound(accept); }
 
   void menuSound(bool accept) {
-    if (!audio_ || std::getenv("SF3N_SIN_SONIDO_MENU")) return;
+    if (!audio_ || envC("SF3N_SIN_SONIDO_MENU")) return;
     const std::int16_t* src = accept ? kSndAceptar : kSndMover;
     const int n = accept ? kSndAceptarLen : kSndMoverLen;
     std::vector<std::int16_t> st(std::size_t(n) * 2);
@@ -5161,7 +8692,7 @@ class BootWindow {
     switch (menu_page_) {
       case 2: goPage(0, 1); return;
       case 3: case 4: goPage(launcher_ ? 12 : 1, menu_page_ == 3 ? 0 : 1); return;
-      case 5: goPage(launcher_ ? 12 : 1, launcher_ ? 6 : 6); return;
+      case 5: goPage(launcher_ ? 12 : 1, 6); return;
       case 11: if (!launcher_) goPage(1, 7); return;
       case 13: if (load_back_ == 14) { buildLoadEntries(false); goPage(14); } else goPage(launcher_ ? 10 : 1, launcher_ ? 2 : 10); return;
       case 14: goPage(launcher_ ? 10 : 1, launcher_ ? 3 : 10); return;
@@ -5169,6 +8700,13 @@ class BootWindow {
       case 37: goPage(1, 7); return;
       case 38: closeMenu(); start_block_ = startRaw; return;
       case 46: goPage(1, 10); return;
+#ifdef SF3_MULTIJUGADOR
+      case 45: openExitConfirm(); return;
+      case 47: onlineVolverMenu(1111); return;
+      case 44: onlineVolverMenu(1166); return;
+      case 49: onlineVolverMenu(1161); return;
+      case 48: { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().leave(nowSeconds()); on_ready_ = false; } goPage(45, 0); return;
+#endif
       case 40: card_result_ = -1; closeMenu(); return;
       case 41: goPage(40, std::max(0, card_del_idx_)); return;
       case 10: case 12: return;
@@ -5178,6 +8716,9 @@ class BootWindow {
   int load_back_ = 0;
   void menuActivate(int id, int dir) {
     char v[32];
+#ifdef SF3_MULTIJUGADOR
+    if ((menu_page_ == 44 || menu_page_ == 45 || menu_page_ == 47 || menu_page_ == 48 || menu_page_ == 49) && onlineMenuActivate(id, dir)) return;
+#endif
     if (id == 962) { card_delete_req_ = card_del_idx_; goPage(40, std::max(0, card_del_idx_ - 1)); return; }
     if (id == 963) { goPage(40, std::max(0, card_del_idx_)); return; }
     if (id == 964) return;
@@ -5186,11 +8727,12 @@ class BootWindow {
     if (id == 899) { closeMenu(); return; }
     if (id == 875) { goPage(46); return; }
     if (id == 876) { goPage(1, 10); return; }
-    if (id >= 880 && id <= 883) {
+    if (id >= 880 && id <= 884) {
       if (id == 880) { cheat_unlock_req_ = true; notify("todo desbloqueado"); }
       if (id == 881) cheat_god_ = !cheat_god_.load();
       if (id == 882) cheat_weapons_ = !cheat_weapons_.load();
       if (id == 883) cheat_invis_ = !cheat_invis_.load();
+      if (id == 884) cheat_ammo_ = !cheat_ammo_.load();
       return;
     }
     if (id >= 900 && id < 900 + 19) {
@@ -5208,7 +8750,7 @@ class BootWindow {
       case 4: goPage(1); break;
       case 5: quit = true; break;
       case 10: {
-        int sv = int(std::lround(mouse_sens_ * 10)) + (dir == 0 ? 1 : dir);
+        int sv = int(sf3_lround(mouse_sens_ * 10)) + (dir == 0 ? 1 : dir);
         if (sv > 40) sv = 1; if (sv < 1) sv = 1;
         mouse_sens_ = sv / 10.0; std::snprintf(v, sizeof v, "%d", sv); iniSave("raton_sensibilidad", v); break;
       }
@@ -5254,6 +8796,7 @@ class BootWindow {
         iniSave("smaa", g_cfg_smaa ? "1" : "0");
         break;
       }
+      case 41: g_cfg_crt = (g_cfg_crt + (dir < 0 ? 2 : 1)) % 3; iniSave("filtro_crt", std::to_string(g_cfg_crt)); break;
       case 43: {
         int lvl = !g_cfg_bilinearFiltering ? 0 : !g_cfg_trilinearFiltering ? 1 : !g_cfg_anisotropicFiltering ? 2 : 3;
         lvl = (lvl + (dir < 0 ? 3 : 1)) % 4;
@@ -5317,7 +8860,11 @@ class BootWindow {
       case 861: closeExitConfirm(); break;
       case 870: menuSound(true); title_opts_ = true; goPage(30); break;
       case 840: restart_lang_ = lang_; quit = true; break;
-      case 841: lang_ = lang_start_; iniSave("idioma", lang_); title_opts_ = false; closeMenu(); title_sel_ = 1; prev_title_raw_ = 0xffff; title_restore_ = true; break;
+      case 841: lang_ = lang_start_; iniSave("idioma", lang_); title_opts_ = false;
+#ifdef SF3_MULTIJUGADOR
+        onlineVolverMenu(1164); break;
+#endif
+        closeMenu(); title_sel_ = 1; prev_title_raw_ = 0xffff; title_restore_ = true; break;
       case 801: {
         const bool tp = two_player_.load() && mv_saved_;
         (void)dir;
@@ -5378,7 +8925,7 @@ class BootWindow {
 
   static constexpr float kMenuScale = 1.0f, kMenuLine = 13.0f;
   float menuTop(std::size_t n) const { return (launcher_ ? 138.0f : 120.0f) - float(n) * kMenuLine * 0.5f + 8.0f; }
-  int menuVisible() const { return launcher_ ? 10 : 13; }
+  int menuVisible() const { return (launcher_ ? 10 : 13) - (title_opts_ && (menu_page_ == 34 || menu_page_ == 35 || menu_page_ == 37) ? 2 : 0); }
 
   int menuFirst(int n) {
     const int vis = menuVisible();
@@ -5467,6 +9014,12 @@ class BootWindow {
         if (id >= 950 && !(card_save_ && id == 950)) { card_del_idx_ = id - 950; menuSound(false); goPage(41, 2); return; }
       }
     }
+#ifdef SF3_MULTIJUGADOR
+    if (onlineTextInput(edge, k)) return;
+#endif
+#ifdef SF3_MULTIJUGADOR
+    if (demo_on_) return;
+#endif
     const bool startRaw = (rawButtons() & 0x0008) != 0;
     if (!startRaw) start_block_ = false;
     const bool escE = edge(SDL_SCANCODE_ESCAPE);
@@ -5521,7 +9074,7 @@ class BootWindow {
 
       if ((e & 0x0080) && idx > 0) { title_sel_ = items[std::size_t(idx - 1)]; menuSound(false); }
       if ((e & 0x0020) && idx + 1 < int(items.size())) { title_sel_ = items[std::size_t(idx + 1)]; menuSound(false); }
-      if (std::getenv("SF3N_TITLELOG") && (e & 0x00a0)) std::fprintf(log, "titulo: seleccion %d campo %llu\n", title_sel_, (unsigned long long)field_count_);
+      if (envC("SF3N_TITLELOG") && (e & 0x00a0)) std::fprintf(log, "titulo: seleccion %d campo %llu\n", title_sel_, (unsigned long long)field_count_);
       if ((title_sel_ == 0 || title_sel_ == 3) && ((e & 0x4008) || enterE) && title_go_.load() < 0 && pad_seq_.empty()) {
         title_go_ = title_sel_ == 0 ? 0 : 1;
         return;
@@ -5533,8 +9086,15 @@ class BootWindow {
         title_sel_ = 0;
         return;
       }
-    } else if (!menu_open_) { title_prev_top_ = false; if (title_sel_ && std::getenv("SF3N_TITLELOG")) std::fprintf(log, "titulo: seleccion a 0 (fuera del titulo) campo %llu\n", (unsigned long long)field_count_); title_sel_ = 0; prev_title_raw_ = 0xffff; }
+    } else if (!menu_open_) { title_prev_top_ = false; if (title_sel_ && envC("SF3N_TITLELOG")) std::fprintf(log, "titulo: seleccion a 0 (fuera del titulo) campo %llu\n", (unsigned long long)field_count_); title_sel_ = 0; prev_title_raw_ = 0xffff; }
     if (exit_fade_t_ > 0) return;
+#ifdef SF3_MULTIJUGADOR
+    if (!menu_open_ && partidaOnlineSinMenus() && !on_cover_.load()) {
+      const bool open = enterE || spaceE || (padE & 1) || escE;
+      olMenuInput(open, upE || (padE & 2), downE || (padE & 4), enterE || spaceE || (padE & 32), escE || backE || (padE & (1 | 64)));
+      return;
+    }
+#endif
     if (!menu_open_) {
 
       if (escE) { if (nativeActive()) inject_start_ = 4; else inject_back_ = 4; }
@@ -5547,12 +9107,16 @@ class BootWindow {
     const std::uint16_t rbNow = rawButtonsBase();
     const std::uint16_t rbE = std::uint16_t(rbNow & ~prev_menu_rb_);
     prev_menu_rb_ = rbNow;
+#ifdef SF3_MULTIJUGADOR
+    if (salaVisible()) { salaInput(std::uint16_t(rbE | (backE ? 0x0001 : 0)), escE, enterE, spaceE); return; }
+#endif
     const bool gUp = rbE & 0x0010, gDown = rbE & 0x0040, gLeft = rbE & 0x0080, gRight = rbE & 0x0020;
     const bool gAccept = rbE & 0x4000, gBack = (rbE & 0x1000) || (rbE & 0x2000);
     const bool gTabL = rbE & 0x0400, gTabR = rbE & 0x0800;
     const int selBefore = menu_sel_;
     if (gUp) menu_sel_ = (menu_sel_ + n - 1) % n;
     if (gDown) menu_sel_ = (menu_sel_ + 1) % n;
+    for (int k = 0; k < n && menuInfo(items[std::size_t(std::clamp(menu_sel_, 0, n - 1))].id); ++k) menu_sel_ = gUp ? (menu_sel_ + n - 1) % n : (std::clamp(menu_sel_, 0, n - 1) + 1) % n;
     const int first = menuFirst(n);
     const int shown = std::min(n, menuVisible());
 
@@ -5635,7 +9199,221 @@ class BootWindow {
       cx += 6.0f * px;
     }
   }
+  std::string menuHintText() const {
+    std::string hint;
+    if (last_input_pad_ && pad_) {
+      const auto fam = ctl::padFamily(pad_);
+      hint = ctl::padLabel(SDL_CONTROLLER_BUTTON_A, fam) + ": ELEGIR  -  " + ctl::padLabel(SDL_CONTROLLER_BUTTON_B, fam) + ": VOLVER";
+    } else {
+      hint = "ENTER: ELEGIR  -  ESC: VOLVER";
+    }
+#ifdef SF3_MULTIJUGADOR
+    if (menu_page_ == 49 && on_edit_) return on_edit_ == 1 ? L3("ESCRIBE TU NOMBRE  -  ENTER: GUARDAR  -  ESC: CANCELAR", "TYPE YOUR NAME  -  ENTER: SAVE  -  ESC: CANCEL", "ВВЕДИТЕ ИМЯ  -  ENTER: СОХРАНИТЬ  -  ESC: ОТМЕНА")
+                                                           : L3("ESCRIBE EL PUERTO  -  ENTER: GUARDAR  -  ESC: CANCELAR", "TYPE THE PORT  -  ENTER: SAVE  -  ESC: CANCEL", "ВВЕДИТЕ ПОРТ  -  ENTER: СОХРАНИТЬ  -  ESC: ОТМЕНА");
+    if (menu_page_ == 44) { if (const auto a = hint.find("ELEGIR"); uiLang() == 0 && a != std::string::npos) hint.replace(a, 6, "ENTRAR"); return hint; }
+    if (menu_page_ == 49) hint += L3("  -  < >: CAMBIAR", "  -  < >: CHANGE", "  -  < >: ИЗМЕНИТЬ");
+#endif
+    if (menu_page_ == 1) hint += "  -  < >: CAMBIAR";
+    if (menu_page_ == 40) hint += "  -  SUPR: BORRAR";
+    if (menu_page_ == 3 || menu_page_ == 4 || menu_page_ == 5 || menu_page_ == 34 || menu_page_ == 35) hint += "  -  ELIGE UNA ACCIÓN PARA CAMBIARLA";
+    if (title_opts_ && menu_page_ != 34 && menu_page_ != 35 && menu_page_ != 36 && menu_page_ != 39) hint += "  -  L1/R1 O TAB: PESTAÑA";
+    return hint;
+  }
+
+  void menuQuadG(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy, std::uint32_t ca, std::uint32_t cb, std::uint32_t cc, std::uint32_t cd, bool semi = false) {
+    POLY_G4 q{};
+    setPolyG4(&q);
+    setRGB0(&q, u_char(ca >> 16), u_char(ca >> 8), u_char(ca)); setRGB1(&q, u_char(cb >> 16), u_char(cb >> 8), u_char(cb));
+    setRGB2(&q, u_char(cc >> 16), u_char(cc >> 8), u_char(cc)); setRGB3(&q, u_char(cd >> 16), u_char(cd >> 8), u_char(cd));
+    if (semi) setSemiTrans(&q, 1);
+    setXY4(&q, ax, ay, bx, by, cx, cy, dx, dy);
+    DrawPrim(&q);
+  }
+  void menuLine(float ax, float ay, float bx, float by, float w, std::uint32_t c, bool semi = false) {
+    const float dx = bx - ax, dy = by - ay, l = std::sqrt(dx * dx + dy * dy);
+    if (l < 1e-4f) return;
+    const float nx = -dy / l * w * 0.5f, ny = dx / l * w * 0.5f;
+    menuQuadG(ax + nx, ay + ny, bx + nx, by + ny, ax - nx, ay - ny, bx - nx, by - ny, c, c, c, c, semi);
+  }
+  static std::array<std::array<float, 2>, 8> menuOct(float L, float T, float R, float B, float c) {
+    return {{{L + c, T}, {R - c, T}, {R, T + c}, {R, B - c}, {R - c, B}, {L + c, B}, {L, B - c}, {L, T + c}}};
+  }
+  void menuOutline(const std::array<std::array<float, 2>, 8>& P, float w, std::uint32_t c) {
+    for (int i = 0; i < 8; ++i) menuLine(P[i][0], P[i][1], P[(i + 1) % 8][0], P[(i + 1) % 8][1], w, c);
+  }
+
+  TextureID panel_ruido_tex_ = 0; double panel_ruido_t_ = -1.0;
+
+  TextureID panel_ruido_fijo_ = 0;
+  TextureID panelRuidoFijo() {
+    if (!panel_ruido_fijo_) { std::vector<u_char> px; panelRuidoLlenar(0.75, px); panel_ruido_fijo_ = GR_CreateRGBATexture(256, 8, px.data()); }
+    return panel_ruido_fijo_;
+  }
+  TextureID panelRuido() {
+    const double t = nowSeconds();
+    if (panel_ruido_tex_ && t - panel_ruido_t_ < 0.04) return panel_ruido_tex_;
+    panel_ruido_t_ = t;
+    static std::vector<u_char> px; panelRuidoLlenar(t, px);
+    if (!panel_ruido_tex_) panel_ruido_tex_ = GR_CreateRGBATexture(256, 8, px.data()); else GR_UpdateRGBATexture(panel_ruido_tex_, 256, 8, px.data());
+    return panel_ruido_tex_;
+  }
+  static void panelRuidoLlenar(double t, std::vector<u_char>& px) {
+    constexpr int W = 256, H = 8, GX = 64, GY = 3;
+    struct Pt { float w1, f1, w2, f2; };
+    static const std::vector<Pt> g = [] {
+      std::vector<Pt> v(GX * GY); std::uint32_t s = 0x2545f491u;
+      auto r = [&] { s = s * 1664525u + 1013904223u; return float((s >> 8) & 0xffff) / 65535.0f; };
+      for (auto& p : v) { p.w1 = 2.0f + r() * 4.0f; p.f1 = r() * 6.2832f; p.w2 = 1.5f + r() * 3.5f; p.f2 = r() * 6.2832f; }
+      return v;
+    }();
+    px.assign(std::size_t(W) * H * 4, 0);
+    float A[GX * GY], Bv[GX * GY]; const float tt = float(std::fmod(t, 3600.0));
+    for (int k = 0; k < GX * GY; ++k) { A[k] = 0.5f + 0.5f * std::sin(tt * g[k].w1 + g[k].f1); Bv[k] = 0.5f + 0.5f * std::sin(tt * g[k].w2 + g[k].f2); }
+    for (int y = 0; y < H; ++y) {
+      const int y0 = y / 4; const float fy = float(y % 4) * 0.25f;
+      for (int x = 0; x < W; ++x) {
+        const int x0 = (x / 4) % GX, x1 = (x0 + 1) % GX; const float fx = float(x % 4) * 0.25f;
+        auto bil = [&](const float* F) { return (F[y0 * GX + x0] * (1 - fx) + F[y0 * GX + x1] * fx) * (1 - fy) + (F[(y0 + 1) * GX + x0] * (1 - fx) + F[(y0 + 1) * GX + x1] * fx) * fy; };
+        const float a = bil(A), b = bil(Bv), k = std::clamp((a - 0.35f) / 0.4f, 0.0f, 1.0f), ks = k * k * (3 - 2 * k);
+        const float br = 40 + 48 * b, bg = 48 + 48 * b, bb = 112 + 64 * b;
+        u_char* d = &px[(std::size_t(y) * W + x) * 4];
+        d[0] = u_char(int(br + (64 - br) * ks) & ~7); d[1] = u_char(int(bg + (120 - bg) * ks) & ~7); d[2] = u_char(int(bb + (120 - bb) * ks) & ~7); d[3] = 255;
+      }
+    }
+  }
+
+  void menuGamePanel(float L, float T, float R, float B, float ch, float th, float grid = 10.0f, int anim = 0) {
+    const float k = 0.4142f;
+    const auto P = menuOct(L, T, R, B, ch), M = menuOct(L + th * 0.5f, T + th * 0.5f, R - th * 0.5f, B - th * 0.5f, ch - th * 0.5f * k),
+               Q = menuOct(L + th, T + th, R - th, B - th, ch - th * k);
+
+    const float cxm = (L + R) * 0.5f, cym = (T + B) * 0.5f;
+    for (int i = 0; i < 8; ++i) {
+      POLY_F3 p{}; setPolyF3(&p); setRGB0(&p, 7, 7, 18);
+      setXY3(&p, cxm, cym, Q[i][0], Q[i][1], Q[(i + 1) % 8][0], Q[(i + 1) % 8][1]);
+      DrawPrim(&p);
+    }
+
+    const float qL = L + th, qT = T + th, qR = R - th, qB = B - th, qc = ch - th * k;
+    for (float gx = qL + grid; gx < qR - 0.5f; gx += grid) {
+      const float cut = std::max(0.0f, qc - std::min(gx - qL, qR - gx));
+      menuLine(gx, qT + cut, gx, qB - cut, 0.35f, 0x242460);
+    }
+    for (float gy = qT + grid; gy < qB - 0.5f; gy += grid) {
+      const float cut = std::max(0.0f, qc - std::min(gy - qT, qB - gy));
+      menuLine(qL + cut, gy, qR - cut, gy, 0.35f, 0x242460);
+    }
+
+    for (int i = 0; i < 8; ++i) {
+      const int j = (i + 1) % 8;
+      menuQuadG(P[i][0], P[i][1], P[j][0], P[j][1], M[i][0], M[i][1], M[j][0], M[j][1], 0x1c1e6a, 0x1c1e6a, 0x5a62c8, 0x5a62c8);
+      menuQuadG(M[i][0], M[i][1], M[j][0], M[j][1], Q[i][0], Q[i][1], Q[j][0], Q[j][1], 0x5a62c8, 0x5a62c8, 0x22267a, 0x22267a);
+    }
+    if (anim) {
+      const TextureID tx = anim == 2 ? panelRuidoFijo() : panelRuido();
+      DR_TPAGE pg{}; SetDrawTPage(&pg, 1, 0, GetTPage(2, 0, 0, 0)); DrawPrim(&pg);
+      DR_PSYX_TEX dt{}; SetPsyXTexture(&dt, tx, 255, 255); DrawPrim(&dt);
+      for (int i = 0; i < 8; ++i) {
+        const int j = (i + 1) % 8;
+        const float ex = P[j][0] - P[i][0], ey = P[j][1] - P[i][1], el = std::sqrt(ex * ex + ey * ey);
+        if (el < 1.0f) continue;
+        auto pt = [&](float u, float v) { return std::array<float, 2>{P[i][0] + ex * u + (Q[i][0] + (Q[j][0] - Q[i][0]) * u - P[i][0] - ex * u) * v,
+                                                                      P[i][1] + ey * u + (Q[i][1] + (Q[j][1] - Q[i][1]) * u - P[i][1] - ey * u) * v}; };
+        float s = 0.0f; int u = (i * 53 + int(L * 7.0f + T * 3.0f)) & 255;
+        for (int guard = 0; s < el - 0.01f && guard < 8; ++guard) {
+          const float len = std::min(el - s, float(255 - u));
+          if (len < 0.5f) { u = 0; continue; }
+          const auto a0 = pt(s / el, 0.2f), a1 = pt((s + len) / el, 0.2f), b0 = pt(s / el, 0.8f), b1 = pt((s + len) / el, 0.8f);
+          POLY_FT4 q{}; setPolyFT4(&q); setRGB0(&q, 128, 128, 128);
+          setXY4(&q, a0[0], a0[1], a1[0], a1[1], b0[0], b0[1], b1[0], b1[1]);
+          const int u1 = std::min(255, u + int(len + 0.5f)); setUV4(&q, u, 0, u1, 0, u, 255, u1, 255); DrawPrim(&q);
+          s += len; u = 0;
+        }
+      }
+      DR_PSYX_TEX rs{}; SetPsyXTexture(&rs, 0u, 0, 0); DrawPrim(&rs);
+      DR_TPAGE p2{}; SetDrawTPage(&p2, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&p2);
+    } else {
+
+    std::uint32_t seed = 0x9e3779b9u;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return float((seed >> 8) & 0xffff) / 65535.0f; };
+    for (int i = 0; i < 8; ++i) {
+      const int j = (i + 1) % 8;
+      const float ex = P[j][0] - P[i][0], ey = P[j][1] - P[i][1], el = std::sqrt(ex * ex + ey * ey);
+      if (el < 2) continue;
+      for (float s = 1.0f + rnd() * 2.0f; s < el - 2.0f; s += 2.0f + rnd() * 4.0f) {
+        const float a = s / el, b = std::min(1.0f, (s + 1.5f + rnd() * 3.5f) / el), off = 0.25f + rnd() * 0.5f;
+        auto pt = [&](float u, float v) { return std::array<float, 2>{P[i][0] + ex * u + (Q[i][0] + (Q[j][0] - Q[i][0]) * u - P[i][0] - ex * u) * v,
+                                                                      P[i][1] + ey * u + (Q[i][1] + (Q[j][1] - Q[i][1]) * u - P[i][1] - ey * u) * v}; };
+        const auto p0 = pt(a, off), p1 = pt(b, off);
+        const float r = rnd();
+        menuLine(p0[0], p0[1], p1[0], p1[1], 0.55f, r < 0.45f ? 0x50c878 : r < 0.75f ? 0x40a8b0 : 0x9aa4ff, true);
+      }
+    }
+    }
+    menuOutline(P, 0.5f, 0x8a90ee);
+    menuOutline(Q, 0.5f, 0x7a80e0);
+    menuOutline(menuOct(L - 2.2f, T - 2.2f, R + 2.2f, B + 2.2f, ch + 2.2f * k), 0.4f, 0x4a50b4);
+  }
+  void menuGameButton(float x0, float y0, float x1, float y1, bool sel) {
+    if (sel) {
+      const float xm = (x0 + x1) * 0.5f, ym = (y0 + y1) * 0.5f;
+      const std::uint32_t e = 0x141a5a, m = 0x3440b0, c = 0x6e7cf4;
+      menuQuadG(x0, y0, xm, y0, x0, ym, xm, ym, e, m, e, c);
+      menuQuadG(xm, y0, x1, y0, xm, ym, x1, ym, m, e, c, e);
+      menuQuadG(x0, ym, xm, ym, x0, y1, xm, y1, e, c, e, m);
+      menuQuadG(xm, ym, x1, ym, xm, y1, x1, y1, c, e, m, e);
+    } else {
+      menuRect(x0, y0, x1, y1, 3, 3, 10, false);
+    }
+    const std::uint32_t oc = sel ? 0xd0d4ff : 0x7c82d8;
+    const float w = sel ? 0.6f : 0.45f;
+    menuLine(x0, y0, x1, y0, w, oc); menuLine(x0, y1, x1, y1, w, oc);
+    menuLine(x0, y0, x0, y1, w, oc); menuLine(x1, y0, x1, y1, w, oc);
+  }
+
+  void menuGameHint(const std::string& hint0, float cy, float px) {
+    const std::string hint = pctext::translateLang(hint0, uiLang());
+    struct Seg { std::string key, label; };
+    std::vector<Seg> segs;
+    std::size_t p = 0;
+    while (p <= hint.size()) {
+      std::size_t q = hint.find("  -  ", p); if (q == std::string::npos) q = hint.size();
+      const std::string s = hint.substr(p, q - p);
+      const std::size_t c = s.find(": ");
+      if (c != std::string::npos) segs.push_back({s.substr(0, c), s.substr(c + 2)}); else segs.push_back({"", s});
+      p = q + 5;
+    }
+    const float pad = 2.2f, gap = 2.5f, sgap = 9.0f;
+    float total = 0;
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+      if (!segs[i].key.empty()) total += textWidth(segs[i].key, px) + pad * 2 + gap;
+      total += textWidth(segs[i].label, px) + (i + 1 < segs.size() ? sgap : 0.0f);
+    }
+    float x = 192.0f - total * 0.5f;
+    const float h = 7.0f * px;
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+      if (!segs[i].key.empty()) {
+        const float kw = textWidth(segs[i].key, px);
+        const float bx0 = x, bx1 = x + kw + pad * 2, by0 = cy - h * 0.5f - 1.8f, by1 = cy + h * 0.5f + 1.8f;
+        menuLine(bx0, by0, bx1, by0, 0.4f, 0x8a90e8); menuLine(bx0, by1, bx1, by1, 0.4f, 0x8a90e8);
+        menuLine(bx0, by0, bx0, by1, 0.4f, 0x8a90e8); menuLine(bx1, by0, bx1, by1, 0.4f, 0x8a90e8);
+        menuText(segs[i].key, x + pad, cy - h * 0.5f, px, 175, 182, 250);
+        x = bx1 + gap;
+      }
+      menuText(segs[i].label, x, cy - h * 0.5f, px, 140, 148, 225);
+      x += textWidth(segs[i].label, px) + sgap;
+    }
+  }
+  void menuTriangle(float cx, float cy, float s, bool up, std::uint32_t c) {
+    POLY_F3 p{}; setPolyF3(&p); setRGB0(&p, u_char(c >> 16), u_char(c >> 8), u_char(c));
+    if (up) setXY3(&p, cx - s, cy + s * 0.6f, cx + s, cy + s * 0.6f, cx, cy - s * 0.6f);
+    else setXY3(&p, cx - s, cy - s * 0.6f, cx + s, cy - s * 0.6f, cx, cy + s * 0.6f);
+    DrawPrim(&p);
+  }
   void drawPcMenu() {
+#ifdef SF3_MULTIJUGADOR
+    if (salaVisible()) { drawSala(); return; }
+#endif
     GR_SetDepthState(0, 0);
     GR_EnableDepth(0);
 
@@ -5643,6 +9421,9 @@ class BootWindow {
     SetDrawTPage(&t, 1, 0, GetTPage(0, 0, 0, 0));
     DrawPrim(&t);
     menuRect(-2000, -100, 2400, 400, 0, 0, 0, true);
+#ifdef SF3_MULTIJUGADOR
+    if (menu_page_ == 44) { drawBuscarSalas(); return; }
+#endif
     const auto all = menuItems();
     const int first = menuFirst(int(all.size()));
     const std::vector<MenuItem> items(all.begin() + first, all.begin() + std::min<int>(int(all.size()), first + menuVisible()));
@@ -5653,6 +9434,7 @@ class BootWindow {
     for (const auto& it : all) wmax = std::max(wmax, textWidth(it.text, px));
     if (title_opts_) wmax = std::max(wmax, 230.0f);
     const float panelL = 192.0f - wmax * 0.5f - 18.0f, panelR = 192.0f + wmax * 0.5f + 18.0f;
+    if (static const bool menuViejo = envC("SF3N_MENU_VIEJO") != nullptr; !menuViejo) { if (envC("SF3N_MENU_54R")) drawPcMenuGame(items, all, first, selLocal, top, px, panelL, panelR); else drawPcMenuPort(items, all, first, selLocal); return; }
     menuRect(panelL, top - 26.0f, panelR, top + float(items.size()) * kMenuLine + 6.0f, 0, 0, 0, true);
     DR_TPAGE t2{};
     SetDrawTPage(&t2, 1, 0, GetTPage(0, 0, 0, 0));
@@ -5683,7 +9465,12 @@ class BootWindow {
       case 38: title = "DEPURACIÓN: TRUCOS E IR A UNA MISIÓN"; break;
       case 40: title = card_save_ ? "GUARDAR PARTIDA" : "CARGAR PARTIDA"; break;
       case 41: title = "¿BORRAR ESTA PARTIDA?"; break;
-      case 45: title = "EN LÍNEA"; break;
+#ifdef SF3_MULTIJUGADOR
+      case 45: title = L3("MULTIJUGADOR", "MULTIPLAYER", "МУЛЬТИПЛЕЕР"); break;
+      case 47: title = L3("UNIRSE POR IP", "JOIN BY IP", "ВОЙТИ ПО IP"); break;
+      case 49: title = L3("TU PERFIL", "YOUR PROFILE", "ВАШ ПРОФИЛЬ"); break;
+#endif
+      case 48: title = "SALA"; break;
       case 46: title = "TRUCOS"; break;
       case 14: title = "CARGAR PARTIDA"; break;
       case 15: title = "GUARDAR PARTIDA"; break;
@@ -5729,17 +9516,7 @@ class BootWindow {
 
     if (first > 0) menuText("+ + +", 192.0f - textWidth("+ + +", 0.5f) * 0.5f, top - 9.0f, 0.5f, 120, 140, 220);
     if (first + int(items.size()) < int(all.size())) menuText("+ + +", 192.0f - textWidth("+ + +", 0.5f) * 0.5f, top + float(items.size()) * kMenuLine - 3.5f, 0.5f, 120, 140, 220);
-    std::string hint;
-    if (last_input_pad_ && pad_) {
-      const auto fam = ctl::padFamily(pad_);
-      hint = ctl::padLabel(SDL_CONTROLLER_BUTTON_A, fam) + ": ELEGIR  -  " + ctl::padLabel(SDL_CONTROLLER_BUTTON_B, fam) + ": VOLVER";
-    } else {
-      hint = "ENTER: ELEGIR  -  ESC: VOLVER";
-    }
-    if (menu_page_ == 1) hint += "  -  < >: CAMBIAR";
-    if (menu_page_ == 40) hint += "  -  SUPR: BORRAR";
-    if (menu_page_ == 3 || menu_page_ == 4 || menu_page_ == 5 || menu_page_ == 34 || menu_page_ == 35) hint += "  -  ELIGE UNA ACCIÓN PARA CAMBIARLA";
-    if (title_opts_ && menu_page_ != 34 && menu_page_ != 35 && menu_page_ != 36 && menu_page_ != 39) hint += "  -  L1/R1 O TAB: PESTAÑA";
+    const std::string hint = menuHintText();
     if (title_opts_ && menu_page_ == 30 && lang_ != lang_start_ && !launcher_) {
       const std::string a = "AVISO: PARA CAMBIAR EL IDIOMA HAY QUE REINICIAR EL JUEGO (SE PREGUNTA AL VOLVER)";
       menuText(a, 192.0f - textWidth(a, 0.5f) * 0.5f, 214.0f, 0.5f, 255, 210, 120);
@@ -5768,6 +9545,294 @@ class BootWindow {
       menuText(l1, 192.0f - textWidth(l1, 0.6f) * 0.5f, 101.0f, 0.6f, 200, 210, 240);
       menuText(l2, 192.0f - textWidth(l2, 0.9f) * 0.5f, 115.0f, 0.9f, 255, 255, 255);
       menuText(l3, 192.0f - textWidth(l3, 0.45f) * 0.5f, 137.0f, 0.45f, 150, 160, 190);
+    }
+  }
+
+  struct MenuFila { std::string lab, val; bool par = false, flechas = false, centro = false, info = false; };
+  static bool menuDeValores(int p) { return p == 1 || (p >= 3 && p <= 5) || p == 11 || p == 12 || (p >= 30 && p <= 35) || p == 37 || p == 38 || p == 46 || p == 47 || p == 49; }
+  static bool menuInfo(int id) { return id == 1190; }
+  MenuFila menuFila(const MenuItem& it) const {
+    MenuFila f; f.lab = pctext::translateLang(it.text, uiLang()); f.info = menuInfo(it.id);
+    static const int volver[] = {800, 831, 855, 876, 899, 291, 292, 293, 1121, 1122, 1163};
+    f.centro = !menuDeValores(menu_page_) || f.info || std::find(std::begin(volver), std::end(volver), it.id) != std::end(volver);
+    if (f.centro || it.id == 20 || it.id == 21) return f;
+    const std::string s = f.lab; std::size_t p = s.find(": < ");
+    if (p != std::string::npos && s.size() >= p + 6 && s.compare(s.size() - 2, 2, " >") == 0) { f.lab = s.substr(0, p); f.val = s.substr(p + 4, s.size() - p - 6); f.par = f.flechas = true; return f; }
+    p = s.rfind(": "); if (p == std::string::npos) return f;
+    f.lab = s.substr(0, p); f.val = s.substr(s.find_first_not_of(' ', p + 1) == std::string::npos ? s.size() : s.find_first_not_of(' ', p + 1)); f.par = true;
+    return f;
+  }
+  void menuFlecha(float cx, float cy, float s, bool der, std::uint32_t c) {
+    POLY_F3 p{}; setPolyF3(&p); setRGB0(&p, u_char(c >> 16), u_char(c >> 8), u_char(c)); const float d = der ? 1.0f : -1.0f;
+    setXY3(&p, cx - d * s * 0.6f, cy - s, cx - d * s * 0.6f, cy + s, cx + d * s * 0.6f, cy); DrawPrim(&p);
+  }
+  std::string menuTitulo() const {
+    switch (menu_page_) {
+      case 0: return "PAUSA";
+      case 1: return "OPCIONES DEL PC";
+      case 2: return "ARMAS";
+      case 3: return "TECLADO Y RATÓN";
+      case 4: return "MANDO";
+      case 5: return "TECLADO DEL JUGADOR 2";
+      case 11: return launcher_ ? "" : "GRÁFICOS";
+      case 13: return "ELEGIR MISIÓN";
+      case 14: return "CARGAR PARTIDA";
+      case 15: return "GUARDAR PARTIDA";
+      case 34: return "CONTROL P1";
+      case 35: return "CONTROL P2";
+      case 36: return "AVISO";
+      case 37: return "RUEDA DEL RATÓN";
+      case 38: return "DEPURACIÓN: TRUCOS E IR A UNA MISIÓN";
+      case 39: return "¿SALIR DEL JUEGO?";
+      case 40: return card_save_ ? "GUARDAR PARTIDA" : "CARGAR PARTIDA";
+      case 41: return "¿BORRAR ESTA PARTIDA?";
+      case 46: return "TRUCOS";
+#ifdef SF3_MULTIJUGADOR
+      case 45: return L3("MULTIJUGADOR", "MULTIPLAYER", "МУЛЬТИПЛЕЕР");
+      case 47: return L3("UNIRSE POR IP", "JOIN BY IP", "ВОЙТИ ПО IP");
+      case 48: return "SALA";
+      case 49: return L3("PERFIL", "PROFILE", "ПРОФИЛЬ");
+#endif
+      default: return "";
+    }
+  }
+  int pcm_grupo_ = -1; double pcm_t0_ = 0, pcm_visto_ = -10, pcm_cap_t0_ = 0; bool pcm_cap_ = false;
+  void drawPcMenuPort(const std::vector<MenuItem>& items, const std::vector<MenuItem>& all, int first, int selLocal) {
+    { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp); }
+    const double now = nowSeconds(); const float px = 0.62f, alto = 7.0f * px;
+    const bool tabs = title_opts_ && menu_page_ != 36 && menu_page_ != 39, sub = tabs && (menu_page_ == 34 || menu_page_ == 35 || menu_page_ == 37), perfil = menu_page_ == 49;
+    const int grupo = tabs ? 1000 : menu_page_; if (grupo != pcm_grupo_ || now - pcm_visto_ > 0.3) { pcm_grupo_ = grupo; pcm_t0_ = now; } pcm_visto_ = now;
+    const std::string titulo = tabs && !sub ? std::string() : menuTitulo();
+    std::vector<std::string> aviso;
+    if (menu_page_ == 36) aviso = {"EL JUEGO SE REINICIARÁ DEBIDO A LOS CAMBIOS", "REALIZADOS EN EL IDIOMA. ¿REINICIAR AHORA?"};
+
+    std::vector<MenuFila> filas; for (const auto& it : items) filas.push_back(menuFila(it));
+    auto anchoFila = [&](const MenuFila& f) { return textWidth(f.lab, px) + (f.par ? 22.0f + textWidth(f.val, px) + 20.0f : 0.0f); };
+    float w = std::max(textWidth(titulo, 0.8f), tabs ? 236.0f : perfil ? 176.0f : 96.0f);
+    for (const auto& it : all) w = std::max(w, anchoFila(menuFila(it)));
+    for (const auto& a : aviso) w = std::max(w, textWidth(a, px));
+    const char* nomTab[4] = {"GENERAL", "GRÁFICOS", "SONIDO", "CONTROLES"}; float wTab[4], sumaTab = 0;
+    if (tabs) { for (int i = 0; i < 4; ++i) sumaTab += wTab[i] = textWidth(nomTab[i], px) + 14.0f; w = std::max(w, sumaTab + 4.0f); }
+    const float retW = perfil ? 78.0f : 0.0f; w = std::min(w, 316.0f - retW);
+    const float hw = (w + retW) * 0.5f + 20.0f, L = 192.0f - hw, R = 192.0f + hw;
+
+    const int n = int(items.size()), nAlto = tabs ? menuVisible() : n; const float paso = tabs ? (n > 9 ? 11.6f : 15.0f) : nAlto > 11 ? 11.6f : 13.5f, cab = titulo.empty() ? 0.0f : 17.0f, avH = float(aviso.size()) * 10.0f + (aviso.empty() ? 0.0f : 5.0f);
+    const float cy0 = launcher_ ? 140.0f : 116.0f; const bool finVolver = n > 1 && first + n == int(all.size()) && n < 10 && filas.back().centro && !filas[std::size_t(n - 2)].centro; const float aire = finVolver ? 5.0f : 0.0f;
+    bool hayFl = false; for (const auto& it : all) hayFl = hayFl || menuFila(it).flechas;
+    float h = 20.0f + cab + avH + paso * float(nAlto) + aire; if (tabs) h = 20.0f + (launcher_ ? 13.0f : 11.6f) * float(launcher_ ? 10 : 13); if (perfil) h = std::max(h, 104.0f);
+    const float T = tabs ? (launcher_ ? 62.0f : 34.0f) : cy0 - h * 0.5f, B = T + h;
+    const float edad = float(now - pcm_t0_);
+    if (capture_kind_ && !pcm_cap_) pcm_cap_t0_ = now;
+    pcm_cap_ = capture_kind_ != 0;
+    const int estilo = pcm_cap_ ? 2 : 1;
+    if (tabs) {
+      const float tT = T - 23.0f, tB = T - 5.0f;
+      if (salaPanel(L, tT, R, tB, 6.0f, 3.0f, 6.0f, edad, 2) >= 0.0f) {
+        const float hueco = (R - L - 16.0f - sumaTab) / 4.0f; float x = L + 8.0f; const int activa = titleTabOf(menu_page_);
+        for (int i = 0; i < 4; ++i) { const float c = wTab[i] + hueco, xc = x + c * 0.5f, tw = textWidth(nomTab[i], px), y = (tT + tB) * 0.5f - alto * 0.5f; const bool on = i == activa;
+          if (on) salaCursor(41, xc - tw * 0.5f - 7.0f, tT + 4.0f, xc + tw * 0.5f + 7.0f, tB - 4.0f);
+          menuText(nomTab[i], xc - tw * 0.5f, y, px, on ? kSelR : kNoR, on ? kSelG : kNoG, on ? kSelB : kNoB); x += c; }
+      }
+    }
+    if (salaPanel(L, T, R, B, 10.0f, 4.0f, 9.0f, edad, estilo) < 0.0f) return;
+    if (!titulo.empty()) menuText(titulo, 192.0f - textWidth(titulo, 0.8f) * 0.5f, T + 10.0f, 0.8f, 168, 178, 252);
+    for (std::size_t i = 0; i < aviso.size(); ++i) menuText(aviso[i], 192.0f - textWidth(aviso[i], px) * 0.5f, T + 10.0f + cab + 3.0f + 10.0f * float(i), px, 200, 206, 236);
+    const float cT = T + 10.0f + cab + avH, cB = B - 10.0f, y0 = (cT + cB) * 0.5f - (paso * float(n) + aire) * 0.5f + (paso - alto) * 0.5f;
+    const float xI = L + 20.0f + retW, xD = R - 20.0f, xC = (xI + xD) * 0.5f, wMax = xD - xI;
+#ifdef SF3_MULTIJUGADOR
+    if (perfil) {
+      const float pw = 64.0f, ph = 56.0f, x0 = L + 16.0f, yr = (cT + cB) * 0.5f - ph * 0.5f; const int ci = on_char_.load();
+      if (const TextureID tx = salaFundir(sala_fret_[0xfffffff0u], ci, false)) salaImagen(tx, x0, yr, x0 + pw, yr + ph); else menuRect(x0, yr, x0 + pw, yr + ph, 8, 8, 24, false);
+      salaMarco(x0, yr, x0 + pw, yr + ph, 0.5f, 0x7c82d8); }
+#endif
+    for (int i = 0; i < n; ++i) {
+      const auto& f = filas[std::size_t(i)]; const bool sel = i == selLocal; const float y = y0 + paso * float(i) + (i == n - 1 ? aire : 0.0f), nec = anchoFila(f), p = nec > wMax ? px * wMax / nec : px, dy = (alto - 7.0f * p) * 0.5f;
+      const float lw = textWidth(f.lab, p); const float xl = f.centro ? xC - lw * 0.5f : xI;
+      if (sel && !f.info) { if (f.centro) salaCursor(40, xl - 8.0f, y - 3.0f, xl + lw + 8.0f, y + alto + 3.0f); else salaCursor(40, xI - 7.0f, y - 3.0f, xD + 7.0f, y + alto + 3.0f); }
+      if (f.info) menuText(f.lab, xl, y + dy, p, 118, 128, 176);
+      else menuText(f.lab, xl, y + dy, p, sel ? kSelR : kNoR, sel ? kSelG : kNoG, sel ? kSelB : kNoB);
+      if (f.par) { const float vw = textWidth(f.val, p), xv = xD - vw - (hayFl ? 8.0f : 0.0f); menuText(f.val, xv, y + dy, p, sel ? 255 : 150, sel ? 255 : 154, sel ? 255 : 172);
+        if (f.flechas && sel) { menuFlecha(xv - 6.0f, y + alto * 0.5f, 2.6f, false, 0xd0d4ff); menuFlecha(xD - 2.0f, y + alto * 0.5f, 2.6f, true, 0xd0d4ff); } }
+    }
+    if (first > 0) menuTriangle(192.0f, y0 - 6.0f, 2.6f, true, 0x9aa2f0);
+    if (first + n < int(all.size())) menuTriangle(192.0f, y0 + paso * float(n) - 0.5f, 2.6f, false, 0x9aa2f0);
+    if (title_opts_ && menu_page_ == 30 && lang_ != lang_start_ && !launcher_) {
+      const std::string a = pctext::translateLang("AVISO: PARA CAMBIAR EL IDIOMA HAY QUE REINICIAR EL JUEGO (SE PREGUNTA AL VOLVER)", uiLang()); const std::size_t c = a.find(" (");
+      const std::string a1 = a.substr(0, c), a2 = c == std::string::npos ? std::string() : a.substr(c + 1); const float pa = std::min(0.5f, 0.5f * (R - L - 24.0f) / std::max(1.0f, textWidth(a1, 0.5f)));
+      menuText(a1, 192.0f - textWidth(a1, pa) * 0.5f, B - 25.0f, pa, 230, 200, 130); if (!a2.empty()) menuText(a2, 192.0f - textWidth(a2, pa) * 0.5f, B - 17.0f, pa, 230, 200, 130);
+    }
+    menuGameHint(menuHintText(), std::min(231.0f, B + 11.0f), 0.45f);
+    if (pcm_cap_) {
+      salaOscurecer(L, T, R, B, 10.0f, 22);
+      const std::string l1 = capture_kind_ == 1 ? "PULSA UNA TECLA O UN BOTÓN DEL RATÓN PARA" : capture_kind_ == 3 ? "PULSA UNA TECLA PARA" : "PULSA UN BOTÓN DEL MANDO PARA";
+      const std::string l2 = ctl::kActions[capture_action_].label, l3 = "ESC: CANCELAR  -  SUPR: DEJAR SIN ASIGNAR";
+      const float cw = std::max({textWidth(l1, 0.6f), textWidth(l2, 0.9f), textWidth(l3, 0.45f) + 12.0f}) * 0.5f + 20.0f;
+      if (salaPanel(192.0f - cw, 84.0f, 192.0f + cw, 152.0f, 9.0f, 4.0f, 9.0f, float(now - pcm_cap_t0_), 1) >= 0.0f) {
+        menuText(l1, 192.0f - textWidth(l1, 0.6f) * 0.5f, 98.0f, 0.6f, 160, 168, 240);
+        menuText(l2, 192.0f - textWidth(l2, 0.9f) * 0.5f, 112.0f, 0.9f, 238, 242, 255);
+        menuGameHint(l3, 137.0f, 0.45f); }
+    }
+  }
+
+#ifdef SF3_MULTIJUGADOR
+
+  int bus_top_ = 0; SalaFundido bus_mapa_;
+  static std::string salaNombre(const online::RoomMsg& r) { const std::string n(r.name, strnlen(r.name, 16)); const int l = uiLang(); return l == 1 ? n + "'s Room" : (l == 2 ? "Комната " : "Sala de ") + n; }
+  void menuTextoCabe(const std::string& t0, float x, float y, float ancho, float px, u_char r, u_char g, u_char b, int lado = 0) {
+    std::string t = t0;
+    if (textWidth(t, px * 0.78f) > ancho) { while (!t.empty() && textWidth(t + "...", px * 0.78f) > ancho) { while (!t.empty() && (std::uint8_t(t.back()) & 0xc0u) == 0x80u) t.pop_back(); if (!t.empty()) t.pop_back(); } while (!t.empty() && t.back() == ' ') t.pop_back(); t += "..."; }
+    const float w = textWidth(t, px), p = w > ancho ? px * ancho / w : px, x0 = lado == 0 ? x : lado == 1 ? x - textWidth(t, p) * 0.5f : x - textWidth(t, p); menuText(t, x0, y + (px - p) * 3.5f, p, r, g, b); }
+  void drawBuscarSalas() {
+    { DR_TPAGE tp{}; SetDrawTPage(&tp, 1, 0, GetTPage(0, 0, 0, 0)); DrawPrim(&tp); }
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    const double now = nowSeconds(); if (pcm_grupo_ != 44 || now - pcm_visto_ > 0.3) { pcm_grupo_ = 44; pcm_t0_ = now; bus_top_ = 0; } pcm_visto_ = now;
+    const float edad = float(now - pcm_t0_), L = 16.0f, R = 368.0f, T = 18.0f, B = 136.0f, T2 = B + 6.0f, B2 = 219.0f, px = 0.55f, alto = 7.0f * px, paso = 12.0f; constexpr int ver = 6;
+    const int n = int(on_lista_.size()), sel = std::clamp(menu_sel_, 0, std::max(0, n - 1)); const bool en = uiLang() != 0;
+    bus_top_ = std::clamp(bus_top_, std::max(0, sel - ver + 1), sel); bus_top_ = std::clamp(bus_top_, 0, std::max(0, n - ver));
+    if (salaPanel(L, T, R, B, 10.0f, 4.0f, 9.0f, edad, 1) >= 0.0f) {
+      menuTextoCabe(L3("BUSCAR SALAS", "FIND ROOMS", "НАЙТИ КОМНАТУ"), 192.0f, T + 9.0f, 200.0f, 0.8f, 168, 178, 252, 1);
+      const float xS = L + 16.0f, xM = L + 115.0f, xO = L + 200.0f, xJ = L + 254.0f, xE = L + 272.0f, xP = R - 16.0f, yC = T + 25.0f;
+      const char* cab[6][3] = {{"SALA", "ROOM", "КОМНАТА"}, {"MAPA", "MAP", "КАРТА"}, {"MODO", "MODE", "РЕЖИМ"}, {"JUG.", "PLRS", "ИГР."}, {"ESTADO", "STATUS", "СТАТУС"}, {"PING", "PING", "ПИНГ"}};
+      const float xc[6] = {xS, xM, xO, xJ, xE, xP}; const int la[6] = {0, 0, 0, 1, 0, 2};
+      for (int i = 0; i < 6; ++i) menuTextoCabe(L3(cab[i][0], cab[i][1], cab[i][2]), xc[i], yC, i == 3 ? 24.0f : i == 4 ? 36.0f : 60.0f, 0.45f, 118, 128, 176, la[i]);
+      menuLine(L + 11.0f, yC + 6.5f, R - 11.0f, yC + 6.5f, 0.4f, 0x4a5296);
+      const float y0 = yC + 12.0f;
+      if (n == 0) { std::string t = L3("BUSCANDO SALAS", "LOOKING FOR ROOMS", "ПОИСК КОМНАТ"); const float x = 192.0f - textWidth(t + "...", 0.62f) * 0.5f; t.append(std::size_t(int(now * 2.0) % 4), '.');
+        menuText(t, x, y0 + 22.0f, 0.62f, kSelR, kSelG, kSelB);
+        if (now - on_lista_t_ > 4.0) menuTextoCabe(L3("AÚN NO SE HA ENCONTRADO NINGUNA. LA BÚSQUEDA SIGUE EN MARCHA.", "NONE FOUND YET. STILL SEARCHING.", "ПОКА НИЧЕГО НЕ НАЙДЕНО. ПОИСК ПРОДОЛЖАЕТСЯ."), 192.0f, y0 + 36.0f, 300.0f, 0.5f, 118, 128, 176, 1); }
+      for (int k = 0; k < ver && bus_top_ + k < n; ++k) {
+        const int i = bus_top_ + k; const auto& f = on_lista_[std::size_t(i)]; const auto& r = f.r; const bool s = i == sel, llena = r.players >= r.max; const float y = y0 + paso * float(k);
+        if (s) salaCursor(44, L + 10.0f, y - 3.4f, R - 10.0f, y + alto + 3.4f);
+        const u_char cr = s ? kSelR : kNoR, cg = s ? kSelG : kNoG, cb = s ? kSelB : kNoB, vr = s ? 235 : 150, vg = s ? 238 : 154, vb = s ? 250 : 172;
+        menuTextoCabe(salaNombre(r), xS, y, 94.0f, px, vr, vg, vb);
+        menuTextoCabe(onArenaName(std::clamp(int(r.map), 0, kOnArenas - 1), en), xM, y, 80.0f, px, cr, cg, cb);
+        menuTextoCabe(!f.reglas ? std::string("-") : modoNombre(r.modo, true), xO, y, 38.0f, px, cr, cg, cb);
+        menuTextoCabe(std::to_string(r.players) + "/" + std::to_string(r.max), xJ, y, 24.0f, px, vr, vg, vb, 1);
+        if (r.playing) menuTextoCabe(L3("JUGANDO", "PLAYING", "ИГРА"), xE, y, 38.0f, px, 214, 178, 96); else if (llena) menuTextoCabe(L3("LLENA", "FULL", "МЕСТ НЕТ"), xE, y, 38.0f, px, 214, 110, 100); else menuTextoCabe(L3("ABIERTA", "OPEN", "ОТКРЫТА"), xE, y, 38.0f, px, 120, 200, 140);
+        const int pg = f.ping(); if (pg < 0) menuTextoCabe("-", xP, y, 26.0f, px, cr, cg, cb, 2); else menuTextoCabe(std::to_string(pg), xP, y, 26.0f, px, pg < 80 ? 120 : 214, pg < 80 ? 200 : pg < 150 ? 178 : 110, pg < 80 ? 140 : pg < 150 ? 96 : 100, 2);
+      }
+      if (bus_top_ > 0) menuTriangle(R - 11.0f, y0 - 1.0f, 2.4f, true, 0x9aa2f0);
+      if (bus_top_ + ver < n) menuTriangle(R - 11.0f, y0 + paso * float(ver - 1) + alto, 2.4f, false, 0x9aa2f0);
+    }
+    if (n > 0 && salaPanel(L, T2, R, B2, 8.0f, 3.0f, 8.0f, edad - 0.06f, 2) >= 0.0f) {
+      const auto& f = on_lista_[std::size_t(sel)]; const auto& r = f.r; const int m = std::clamp(int(r.map), 0, kOnArenas - 1); const float x0 = L + 12.0f, y0 = T2 + 9.0f, iw = 88.0f, ih = 47.0f;
+      if (const TextureID tx = salaFundir(bus_mapa_, m, true)) salaImagen(tx, x0, y0, x0 + iw, y0 + ih); else menuRect(x0, y0, x0 + iw, y0 + ih, 10, 12, 22, false);
+      salaMarco(x0, y0, x0 + iw, y0 + ih, 0.5f, 0x7c82d8);
+      menuTextoCabe(onArenaName(m, en), x0 + iw * 0.5f, y0 + ih + 5.0f, iw + 4.0f, 0.47f, 200, 206, 236, 1);
+      auto sn = [](bool b) { return b ? L3("SÍ", "YES", "ДА") : L3("NO", "NO", "НЕТ"); };
+      char ip[32] = ""; inet_ntop(AF_INET, &f.addr.sin_addr, ip, sizeof ip);
+      menuTextoCabe(salaNombre(r), x0 + iw + 12.0f, y0 + 1.0f, 120.0f, 0.6f, kSelR, kSelG, kSelB);
+      menuTextoCabe(std::string(ip) + ":" + std::to_string(ntohs(f.addr.sin_port)), R - 14.0f, y0 + 1.5f, 78.0f, 0.45f, 118, 128, 176, 2);
+      if (f.reglas) {
+        const std::pair<std::string, std::string> q[8] = {
+          {L3("MODO", "MODE", "РЕЖИМ"), modoNombre(r.modo)},
+          r.vidas ? std::pair<std::string, std::string>{L3("VIDAS", "LIVES", "ЖИЗНИ"), std::to_string(r.vidas)} : std::pair<std::string, std::string>{L3("PUNTOS PARA GANAR", "POINTS TO WIN", "ОЧКИ ДО ПОБЕДЫ"), std::to_string(std::max(1, int(r.kills)))},
+          {L3("TIEMPO LÍMITE", "TIME LIMIT", "ЛИМИТ ВРЕМЕНИ"), r.tiempo ? std::to_string(r.tiempo) + L3(" MIN", " MIN", " МИН") : L3("SIN LÍMITE", "NONE", "НЕТ")},
+          {L3("REAPARECER", "RESPAWN", "ВОЗРОЖДЕНИЕ"), r.respawn ? std::to_string(r.respawn) + L3(" S", " S", " С") : L3("NORMAL", "NORMAL", "ОБЫЧНОЕ")},
+          {L3("BLINDAJE", "ARMOR", "БРОНЯ"), r.blindaje ? std::to_string(r.blindaje) + "%" : L3("NO", "NONE", "НЕТ")},
+          {L3("DISPAROS A LA CABEZA", "HEADSHOTS", "ВЫСТРЕЛЫ В ГОЛОВУ"), sn(r.opciones & 4u)},
+          {L3("MUNICIÓN INFINITA", "INFINITE AMMO", "БЕСКОН. ПАТРОНЫ"), sn(r.opciones & 2u)},
+          {L3("FUEGO AMIGO", "FRIENDLY FIRE", "ОГОНЬ ПО СВОИМ"), r.modo == 1 ? sn(r.opciones & 1u) : std::string("—")}};
+        const float xa = x0 + iw + 12.0f, an = (R - 14.0f - xa - 14.0f) * 0.5f;
+        for (int i = 0; i < 8; ++i) { const float x = xa + float(i / 4) * (an + 14.0f), y = y0 + 12.0f + 8.4f * float(i % 4); const float vw = std::min(textWidth(q[i].second, 0.47f), an * 0.56f);
+          menuTextoCabe(q[i].first, x, y, an - vw - 5.0f, 0.47f, kNoR, kNoG, kNoB); menuTextoCabe(q[i].second, x + an, y, an * 0.56f, 0.47f, 200, 206, 236, 2); }
+      } else menuTextoCabe(L3("SALA DE UNA VERSIÓN ANTERIOR DEL JUEGO", "ROOM FROM AN OLDER VERSION OF THE GAME", "КОМНАТА СТАРОЙ ВЕРСИИ ИГРЫ"), x0 + iw + 12.0f, y0 + 20.0f, 210.0f, 0.5f, 214, 178, 96);
+      std::string av; if (now < on_notice_until_) av = on_notice_; else if (r.players >= r.max) av = L3("LA SALA ESTÁ LLENA", "THE ROOM IS FULL", "КОМНАТА ЗАПОЛНЕНА"); else if (r.playing) av = L3("PARTIDA EN MARCHA: ESPERARÁS EN LA SALA HASTA LA SIGUIENTE", "MATCH IN PROGRESS: YOU WILL WAIT IN THE ROOM FOR THE NEXT ONE", "ИДЁТ МАТЧ: ЖДИТЕ СЛЕДУЮЩИЙ В КОМНАТЕ");
+      if (!av.empty()) menuTextoCabe(av, x0 + iw + 12.0f, y0 + ih + 5.0f, R - 14.0f - (x0 + iw + 12.0f), 0.45f, 230, 200, 130);
+    }
+    menuGameHint(menuHintText(), 229.0f, 0.45f);
+  }
+#endif
+
+  void drawPcMenuGame(const std::vector<MenuItem>& items, const std::vector<MenuItem>& all, int first, int selLocal, float top, float px, float panelL0, float panelR0) {
+    DR_TPAGE t2{};
+    SetDrawTPage(&t2, 1, 0, GetTPage(0, 0, 0, 0));
+    DrawPrim(&t2);
+    const float L = panelL0 - 8.0f, R = panelR0 + 8.0f;
+    const float T = top - 31.0f, B = top + float(items.size()) * kMenuLine + 9.0f;
+    menuGamePanel(L, T, R, B, 12.0f, 5.0f);
+    std::string title;
+    switch (menu_page_) {
+      case 0: title = "PAUSA"; break;
+      case 1: title = "OPCIONES DEL PC"; break;
+      case 2: title = "ARMAS"; break;
+      case 3: title = "TECLADO Y RATÓN"; break;
+      case 4: title = "MANDO"; break;
+      case 5: title = "TECLADO DEL JUGADOR 2"; break;
+      case 11: title = launcher_ ? "" : "GRÁFICOS"; break;
+      case 13: title = "ELEGIR MISIÓN"; break;
+      case 38: title = "DEPURACIÓN: TRUCOS E IR A UNA MISIÓN"; break;
+      case 40: title = card_save_ ? "GUARDAR PARTIDA" : "CARGAR PARTIDA"; break;
+      case 41: title = "¿BORRAR ESTA PARTIDA?"; break;
+#ifdef SF3_MULTIJUGADOR
+      case 45: title = L3("MULTIJUGADOR", "MULTIPLAYER", "МУЛЬТИПЛЕЕР"); break;
+      case 47: title = L3("UNIRSE POR IP", "JOIN BY IP", "ВОЙТИ ПО IP"); break;
+      case 49: title = L3("TU PERFIL", "YOUR PROFILE", "ВАШ ПРОФИЛЬ"); break;
+#endif
+      case 48: title = "SALA"; break;
+      case 46: title = "TRUCOS"; break;
+      case 14: title = "CARGAR PARTIDA"; break;
+      case 15: title = "GUARDAR PARTIDA"; break;
+      case 37: title = "RUEDA DEL RATÓN"; break;
+      default: break;
+    }
+    if (title_opts_) {
+      switch (menu_page_) {
+        case 34: title = "CONTROL P1"; break;
+        case 35: title = "CONTROL P2"; break;
+        case 36: title = "AVISO"; break;
+        case 37: title = "RUEDA DEL RATÓN"; break;
+        case 39: title = "¿SALIR DEL JUEGO?"; break;
+        default: title = "OPCIONES"; break;
+      }
+      if (menu_page_ != 36 && menu_page_ != 39) {
+        const char* tabs[4] = {"GENERAL", "GRÁFICOS", "SONIDO", "CONTROLES"};
+        const int active = titleTabOf(menu_page_);
+        for (int i = 0; i < 4; ++i) {
+          const float cx = 192.0f + (float(i) - 1.5f) * 74.0f, ty = T - 17.0f;
+          const bool on = i == active;
+          menuGameButton(cx - 34.0f, ty, cx + 34.0f, ty + 11.0f, on);
+          menuText(tabs[i], cx - textWidth(tabs[i], 0.62f) * 0.5f, ty + 2.8f, 0.62f, on ? 235 : 140, on ? 240 : 148, on ? 255 : 225);
+        }
+      }
+    }
+    menuText(title, 192.0f - textWidth(title, 0.9f) * 0.5f, top - 21.0f, 0.9f, 168, 178, 252);
+    const float bL = L + 11.0f, bR = R - 11.0f;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const float y = top + float(i) * kMenuLine;
+      const bool sel = int(i) == selLocal;
+      menuGameButton(bL, y - 3.0f, bR, y + 7.0f * px + 3.0f, sel);
+      const float w = textWidth(items[i].text, px);
+      menuText(items[i].text, 192.0f - w * 0.5f, y, px, sel ? 238 : 150, sel ? 242 : 160, sel ? 255 : 235);
+    }
+    if (first > 0) menuTriangle(192.0f, top - 7.5f, 3.0f, true, 0x9aa2f0);
+    if (first + int(items.size()) < int(all.size())) menuTriangle(192.0f, top + float(items.size()) * kMenuLine + 2.0f, 3.0f, false, 0x9aa2f0);
+    if (title_opts_ && menu_page_ == 30 && lang_ != lang_start_ && !launcher_) {
+      const std::string a = "AVISO: PARA CAMBIAR EL IDIOMA HAY QUE REINICIAR EL JUEGO (SE PREGUNTA AL VOLVER)";
+      menuText(a, 192.0f - textWidth(a, 0.5f) * 0.5f, 214.0f, 0.5f, 255, 210, 120);
+    }
+    if (title_opts_ && menu_page_ == 36) {
+      const std::string a = "EL JUEGO SE REINICIARÁ DEBIDO A LOS CAMBIOS", b2 = "REALIZADOS EN EL IDIOMA. ¿REINICIAR AHORA?";
+      const float bw = std::max(textWidth(a, 0.62f), textWidth(b2, 0.62f)) * 0.5f + 14.0f;
+      menuGamePanel(192.0f - bw, top - 66.0f, 192.0f + bw, top - 30.0f, 6.0f, 3.0f);
+      menuText(a, 192.0f - textWidth(a, 0.62f) * 0.5f, top - 56.0f, 0.62f, 255, 220, 140);
+      menuText(b2, 192.0f - textWidth(b2, 0.62f) * 0.5f, top - 46.0f, 0.62f, 255, 220, 140);
+    }
+    menuGameHint(menuHintText(), std::min(229.0f, B + 9.0f), 0.45f);
+#ifdef SF3_MULTIJUGADOR
+    if (menu_page_ == 49) {
+      const float pw = 48.0f, ph = 42.0f, y0 = T - ph - 14.0f, x0 = 192.0f - pw * 0.5f; menuGamePanel(x0 - 10.0f, y0 - 9.0f, x0 + pw + 10.0f, y0 + ph + 9.0f, 7.0f, 3.5f);
+      if (const TextureID tx = salaRetrato(on_char_.load())) salaImagen(tx, x0, y0, x0 + pw, y0 + ph); else menuRect(x0, y0, x0 + pw, y0 + ph, 8, 8, 24, false);
+      salaMarco(x0, y0, x0 + pw, y0 + ph, 0.5f, 0x7c82d8); }
+#endif
+    if (capture_kind_) {
+      const std::string l1 = capture_kind_ == 1 ? "PULSA UNA TECLA O UN BOTÓN DEL RATÓN PARA" : capture_kind_ == 3 ? "PULSA UNA TECLA PARA" : "PULSA UN BOTÓN DEL MANDO PARA";
+      const std::string l2 = ctl::kActions[capture_action_].label;
+      const float w = std::max({textWidth(l1, 0.6f), textWidth(l2, 0.9f), textWidth("ESC: CANCELAR  -  SUPR: DEJAR SIN ASIGNAR", 0.45f)}) * 0.5f + 20.0f;
+      menuGamePanel(192.0f - w, 86.0f, 192.0f + w, 156.0f, 8.0f, 4.0f);
+      menuText(l1, 192.0f - textWidth(l1, 0.6f) * 0.5f, 100.0f, 0.6f, 160, 168, 240);
+      menuText(l2, 192.0f - textWidth(l2, 0.9f) * 0.5f, 114.0f, 0.9f, 238, 242, 255);
+      menuGameHint("ESC: CANCELAR  -  SUPR: DEJAR SIN ASIGNAR", 140.0f, 0.45f);
     }
   }
 
@@ -5808,7 +9873,7 @@ class BootWindow {
     const Uint8* k = SDL_GetKeyboardState(nullptr);
     auto edge = [&](SDL_Scancode s) { const bool down = k[s] != 0; const bool e = down && !prev_keys_[s]; prev_keys_[s] = down; return e; };
 
-    static const bool fakeRt = std::getenv("SF3N_FAKEMOUSE_RT") != nullptr;
+    static const bool fakeRt = envC("SF3N_FAKEMOUSE_RT") != nullptr;
     const bool want = mouse_enabled_ && !two_player_.load() && !menu_open_ && nativeActive() && (fakeRt || (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS));
     if (want != mouse_captured_) {
       SDL_SetRelativeMouseMode(want ? SDL_TRUE : SDL_FALSE);
@@ -5821,7 +9886,7 @@ class BootWindow {
       SDL_GetRelativeMouseState(&dx, &dy);
       mouseAdd(dx, dy);
     }
-    if (static const char* fm = std::getenv("SF3N_FAKEMOUSE_RT"); fm) {
+    if (static const char* fm = envC("SF3N_FAKEMOUSE_RT"); fm) {
       static double last = nowSeconds(), fx = 0, fy = 0;
       const double now = nowSeconds(), dt = now - last; last = now;
       double t0 = 0, t1 = 0, vx = 0, vy = 0;
@@ -5831,7 +9896,7 @@ class BootWindow {
         fx += vx * dt; fy += vy * dt;
         const int ix = int(fx), iy = int(fy); fx -= ix; fy -= iy;
         mouseAdd(ix, iy);
-        if (std::getenv("SF3N_FAKEDBG")) std::fprintf(log, "FAKE t %.2f cap %d want %d en %d menu %d act %d acc %d yaw_acc %.1f\n", t, int(mouse_captured_), int(want), int(mouse_enabled_), int(menu_open_), int(nativeActive()), mouse_acc_x_.load(), yaw_accum_);
+        if (envC("SF3N_FAKEDBG")) std::fprintf(log, "FAKE t %.2f cap %d want %d en %d menu %d act %d acc %d yaw_acc %.1f\n", t, int(mouse_captured_), int(want), int(mouse_enabled_), int(menu_open_), int(nativeActive()), mouse_acc_x_.load(), yaw_accum_);
       }
     }
 
@@ -5840,9 +9905,33 @@ class BootWindow {
       SDL_SetWindowFullscreen(g_window, full_ ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
     }
     bool f11 = false;
-    if (static const char* fm = std::getenv("SF3N_F11_AT"); fm && !menu_open_) {
+    if (static const char* fm = envC("SF3N_F11_AT"); fm && !menu_open_) {
       static bool done = false; if (!done && double(cur().field) / 50.0 >= std::atof(fm)) { done = true; f11 = true; }
     }
+#ifdef SF3_MULTIJUGADOR
+    onlineInput(edge(SDL_SCANCODE_F10));
+    if (on_mj_.load() && !menu_open_ && (!sinDepuracion() || envC("SF3O_MJ_PUNTOS"))) {
+      if (edge(SDL_SCANCODE_F4)) { mj_debug_ = !mj_debug_.load(); if (mj_debug_.load()) mjAvisoModo(); else notify("Modo puntos: desactivado"); }
+      if (mj_debug_.load()) {
+        for (int i = 0; i < 4; ++i) if (edge(SDL_Scancode(SDL_SCANCODE_1 + i)) || edge(SDL_Scancode(SDL_SCANCODE_KP_1 + i))) { mj_tipo_ = i; mjAvisoModo(); }
+        if (edge(SDL_SCANCODE_8) || edge(SDL_SCANCODE_KP_8) || edge(SDL_SCANCODE_F9)) mj_grabar_punto_ = true;
+        if (edge(SDL_SCANCODE_9) || edge(SDL_SCANCODE_KP_9) || edge(SDL_SCANCODE_DELETE)) mj_borrar_punto_ = true;
+        if (edge(SDL_SCANCODE_0) || edge(SDL_SCANCODE_KP_0)) notify("CONTROLES: 1-4 tipo | 5 probar salida | 6/7 contenido | 8 marcar | 9 borrar | 0 ayuda | F4 salir");
+        if (edge(SDL_SCANCODE_5) || edge(SDL_SCANCODE_KP_5)) mj_probar_ = true;
+        if (edge(SDL_SCANCODE_6) || edge(SDL_SCANCODE_KP_6)) mjCambiaCont(-1);
+        if (edge(SDL_SCANCODE_7) || edge(SDL_SCANCODE_KP_7)) mjCambiaCont(+1); }
+      else if (edge(SDL_SCANCODE_F9)) notify("F4: activar el modo puntos para marcar");
+    }
+    if (edge(SDL_SCANCODE_F7) && !menu_open_ && !sinDepuracion()
+#ifdef SF3_MULTIJUGADOR
+        && !vs_partida_.load()
+#endif
+    ) {
+      const int v = split_want_.load(); split_want_ = v == -2 ? 0 : v == 0 ? 1 : v == 1 ? -1 : (split_layout_ ? -2 : 0);
+      notify(split_want_.load() == 0 ? "Vista: jugador 1" : split_want_.load() == 1 ? "Vista: jugador 2" : split_want_.load() == -2 ? "Vista: pantalla partida nativa" : "Vista: pantalla partida (imagen PS1)");
+    }
+#endif
+    if (f11 && sinDepuracion()) f11 = false;
     if (f11 && !menu_open_ && !launcher_) {
       if (!debugMissionsAvailable()) notify("menu de depuracion: solo con el disco USA");
       else { openMenu(); goPage(38, std::max(0, debug_cur_mission_.load())); }
@@ -5858,6 +9947,7 @@ class BootWindow {
     {
       std::lock_guard lk(mtx_);
       rhist_ = pub_hist_;
+      rhist2_ = pub_hist2_;
       hud_hist_ = pub_hud_hist_;
       field_time_ = pub_field_time_;
       field_no_ = pub_field_no_;
@@ -5872,6 +9962,7 @@ class BootWindow {
         vram_.swap(pub_vram_);
         tex_hash_ = pub_tex_hash_;
         disp_black_ = pub_disp_black_;
+        ps1_stale_ = pub_ps1_stale_;
         disp_ = pub_disp_;
         hud_.swap(pub_hud_);
         hud_ok_ = pub_hud_ok_;
@@ -5883,6 +9974,7 @@ class BootWindow {
       effects_ = pub_effects_;
       glow_hist_ = pub_glow_hist_;
       tritex_ = pub_tritex_;
+      effects2_ = pub_effects2_; glow_hist2_ = pub_glow_hist2_; tritex2_ = pub_tritex2_;
       overlay_ = pub_overlay_;
       effects_time_ = pub_effects_time_;
       snow_count_ = pub_snow_count_;
@@ -5890,7 +9982,10 @@ class BootWindow {
 
     {
       static const double delay = envInt("SF3N_DELAY_MS", 60) / 1000.0;
+      interp_delay_ = delay;
       const double T = nowSeconds() - delay;
+
+      if (!rhist_.empty() && T > rhist_.back()->time + 0.002 && T - rhist_.back()->time < 0.25) { ++starve_n_; starve_max_ = std::max(starve_max_, T - rhist_.back()->time); }
       render_time_ = T;
       rprev_.reset(); rcur_.reset(); alpha_ = 1.0;
       int i = int(rhist_.size()) - 1;
@@ -5908,6 +10003,19 @@ class BootWindow {
         if (i > 0) rprev_ = rhist_[std::size_t(i) - 1];
         alpha_ = 1.0;
       }
+
+      for (std::size_t j = rhist2_.size(); j-- > 1;)
+        if (rhist2_[j]->time - rhist2_[j - 1]->time > 0.3) { rhist2_.erase(rhist2_.begin(), rhist2_.begin() + std::ptrdiff_t(j)); break; }
+      rprev2_.reset(); rcur2_.reset(); alpha2_ = 1.0;
+      int i2 = int(rhist2_.size()) - 1;
+      while (i2 >= 0 && rhist2_[std::size_t(i2)]->time > T) --i2;
+      if (rhist2_.empty()) {
+      } else if (i2 < 0) rcur2_ = rhist2_.front();
+      else if (std::size_t(i2) + 1 < rhist2_.size()) {
+        rprev2_ = rhist2_[std::size_t(i2)]; rcur2_ = rhist2_[std::size_t(i2) + 1];
+        const double span = rcur2_->time - rprev2_->time;
+        alpha2_ = span > 1e-6 ? std::clamp((T - rprev2_->time) / span, 0.0, 1.0) : 1.0;
+      } else { rcur2_ = rhist2_[std::size_t(i2)]; if (i2 > 0) rprev2_ = rhist2_[std::size_t(i2) - 1]; }
     }
     if (!title.empty()) {
       SDL_SetWindowTitle(g_window, title.c_str());
@@ -5926,7 +10034,13 @@ class BootWindow {
       for (int y = 0; y < g.disp_h && black; y += 3)
         for (int x = 0; x < g.disp_w && black; x += 3)
           if (g.vram[std::size_t(((g.disp_y + y) & 511) * 1024 + ((g.disp_x + x) & 1023))] & 0x7fff) black = false;
-      pub_disp_black_ = black;
+
+      const bool stale = g.deferred_dropped || g.staleOverlaps(g.disp_x, g.disp_y, g.disp_w, g.disp_h);
+
+      static const int needBlack = std::max(1, envInt("SF3N_NEGRO_CAMPOS", 6));
+      black_fields_ = (black && !stale) ? black_fields_ + 1 : 0;
+      pub_disp_black_ = black_fields_ >= needBlack;
+      pub_ps1_stale_ = stale;
     }
     pub_hud_ok_ = hud_source && hud_valid && *hud_valid;
     pub_field_no_ = field_count_;
@@ -5938,29 +10052,43 @@ class BootWindow {
         for (int x = fbRow ? 384 : 0; x < 1024; x += 5) h = (h ^ g.vram[std::size_t(y) * 1024 + std::size_t(x)]) * 1099511628211ull;
       }
       pub_tex_hash_ = h;
-      if (static const bool hl = std::getenv("SF3N_HASHLOG") != nullptr; hl) std::fprintf(log, "HASH campo %llu %016llx snap %llu\n", (unsigned long long)field_count_, (unsigned long long)h, (unsigned long long)last_snapshot_field_);
+      if (static const bool hl = envC("SF3N_HASHLOG") != nullptr; hl) std::fprintf(log, "HASH campo %llu %016llx snap %llu\n", (unsigned long long)field_count_, (unsigned long long)h, (unsigned long long)last_snapshot_field_);
       emu_tex_hash_ = h;
     }
     pub_field_time_ = std::chrono::duration<double>((fast ? Clock::now() : sched_ + field_period_).time_since_epoch()).count();
     if (pub_hud_ok_) {
       pub_hud_ = *hud_source;
+      if (hud_traduce_) hud_traduce_(pub_hud_);
 
       auto sub = radarSub(pub_hud_);
       const int wid = (weapon_cur_addr_ && !ram_.empty()) ? int(ramByte(weapon_cur_addr_)) : -1;
-      if (!pub_hud_hist_.empty() && pub_hud_hist_.back().pk == pub_hud_ && sameSub(pub_hud_hist_.back().sub, sub) && pub_hud_hist_.back().wid == wid) pub_hud_hist_.back().t_last = pub_field_time_;
+      CarrRam carr = readCarrRam();
+      if (!carr.on) carr_ring_.clear(); else if (carr_ring_.empty() || !(carr_ring_.back() == carr)) { carr_ring_.push_back(carr); if (carr_ring_.size() > 6) carr_ring_.erase(carr_ring_.begin()); }
+
+      bool carrVis = false;
+      { int tp = 0; for (const auto& pk : pub_hud_) { if (pk.empty()) continue; const auto c = pk[0] >> 24; if (c == 0xe1) { tp = int(pk[0] & 0x1ff); continue; }
+          if ((c & ~3u) != 0x64 || pk.size() < 4 || (pk[2] >> 16) != 0x78f0 || (tp & 0x1e) != 0x0c) continue;
+          const int y = int(std::int16_t(pk[1] >> 16)); if (y >= -110 && y <= -60 && (pk[3] & 0xffff) >= 8) { carrVis = true; break; } } }
+      if (!carrVis) carr = CarrRam{};
+      if (!pub_hud_hist_.empty() && pub_hud_hist_.back().pk == pub_hud_ && sameSub(pub_hud_hist_.back().sub, sub) && pub_hud_hist_.back().wid == wid && pub_hud_hist_.back().carr == carr) pub_hud_hist_.back().t_last = pub_field_time_;
       else {
-        pub_hud_hist_.push_back(HudState{pub_field_time_, pub_field_time_, pub_hud_, std::move(sub), wid});
+        pub_hud_hist_.push_back(HudState{pub_field_time_, pub_field_time_, pub_hud_, std::move(sub), wid, carr, carrVis ? carr_ring_ : std::vector<CarrRam>{}});
         if (pub_hud_hist_.size() > 6) pub_hud_hist_.erase(pub_hud_hist_.begin());
       }
     } else pub_hud_hist_.clear();
-    if (static const char* vd = std::getenv("SF3N_VRAMDUMP"); vd) {
+    if (static const char* vd = envC("SF3N_VRAMDUMP"); vd) {
       static long a = -1, b = -1, every = 1; if (a < 0) std::sscanf(vd, "%ld:%ld:%ld", &a, &b, &every);
       if (long(field_count_) >= a && long(field_count_) <= b && (long(field_count_) - a) % std::max(1L, every) == 0) {
         char nm[64]; std::snprintf(nm, sizeof nm, "vram_%llu.bin", (unsigned long long)field_count_);
         if (FILE* f = std::fopen(nm, "wb")) { std::fwrite(pub_vram_.data(), 2, pub_vram_.size(), f); std::fclose(f); }
       }
     }
-    if (static const long long hd = std::getenv("SF3N_HUDDUMP") ? std::atoll(std::getenv("SF3N_HUDDUMP")) : -1; hd >= 0 && pub_hud_ok_ && (long long)field_count_ >= hd && ((long long)field_count_ < hd + 6 || (field_count_ - hd) % 50 == 0)) {
+    if (static const bool hn = envC("SF3N_HUDNEGRO") != nullptr; hn && pub_hud_ok_) {
+      for (const auto& pk : pub_hud_) { if (pk.empty()) continue; const unsigned c = pk[0] >> 24;
+        if ((pk[0] & 0xffffff) == 0 && (c == 0x60 || c == 0x62 || c == 0x28 || c == 0x2a || c == 0x02)) {
+          std::fprintf(log, "HUDNEGRO campo %llu:", (unsigned long long)field_count_); for (auto w : pk) std::fprintf(log, " %08x", w); std::fprintf(log, "\n"); } }
+    }
+    if (static const long long hd = envC("SF3N_HUDDUMP") ? std::atoll(envC("SF3N_HUDDUMP")) : -1; hd >= 0 && pub_hud_ok_ && (long long)field_count_ >= hd && ((long long)field_count_ < hd + 6 || (field_count_ - hd) % 50 == 0)) {
       char nm[64]; std::snprintf(nm, sizeof nm, "hud_%llu.txt", (unsigned long long)field_count_);
       if (FILE* f = std::fopen(nm, "w")) { for (const auto& pk : pub_hud_) { for (auto w : pk) std::fprintf(f, "%08x ", w); std::fprintf(f, "\n"); } std::fclose(f); }
     }
@@ -5977,6 +10105,7 @@ class BootWindow {
   std::atomic<double> wide_factor_{1.0};
  public:
   double wideFactor() const { return wide_factor_.load(); }
+  bool twoViewsCapture() const { return splitDual(); }
  private:
   void renderFrame() {
     const auto t0 = Clock::now();
@@ -5987,27 +10116,51 @@ class BootWindow {
       wide_factor_.store(f);
     }
     if (!menu_open_) pullShared();
+    const auto tp1 = Clock::now();
     in_play_ = !menu_open_ && nativeActive();
     if (notify_until_.time_since_epoch().count() && t0 > notify_until_) {
       notify_until_ = {};
       SDL_SetWindowTitle(g_window, SF3_TITULO);
     }
-    if (nativeActive() && !std::getenv("SF3N_SIN_BORRADO_FONDO")) {
+    if (nativeActive() && !envC("SF3N_SIN_BORRADO_FONDO")) {
       DRAWENV bg{}; SetDefDrawEnv(&bg, 0, 0, canvas_w, canvas_h); bg.isbg = 1; setRGB0(&bg, 0, 0, 0); bg.dtd = 0; bg.dfe = 1; PutDrawEnv(&bg);
     }
     if (PsyX_BeginScene() == 0) { PsyX_EndScene(); if (PsyX_BeginScene() == 0) return; }
+
+    static GLuint gpuQ[4]{}; static bool gpuQOk = false; static unsigned gpuQi = 0; static int gpuQUsed[4]{};
+    if (static bool tried = false; !tried && !envC("SF3N_SIN_TIEMPO_GPU")) { tried = true; g_glGetQueryObjectui64v = reinterpret_cast<PfnQueryU64>(SDL_GL_GetProcAddress("glGetQueryObjectui64v")); if (g_glGetQueryObjectui64v && glGenQueries && glBeginQuery && glGetQueryObjectuiv) { glGenQueries(4, gpuQ); gpuQOk = true; }
+      g_glQueryCounter = reinterpret_cast<PfnQueryCounter>(SDL_GL_GetProcAddress("glQueryCounter"));
+      if (gpuQOk && g_glQueryCounter && !envC("SF3N_SIN_PASADAS_GPU")) { for (auto& r : g_gpumarks.q) glGenQueries(GpuMarks::kN, r); g_gpumarks.ok = true; } }
+    if (gpuQOk) {
+      const unsigned k = gpuQi & 3u;
+      if (gpuQUsed[k]) {
+        GLuint avail = 0; glGetQueryObjectuiv(gpuQ[k], GL_QUERY_RESULT_AVAILABLE, &avail);
+        if (avail) { GLuint64 ns = 0; g_glGetQueryObjectui64v(gpuQ[k], GL_QUERY_RESULT, &ns); g_reparto.gpu += double(ns) / 1e6; ++g_reparto.ngpu; msaaAuto(double(ns) / 1e6); }
+        gpuQUsed[k] = 0;
+      }
+      glBeginQuery(GL_TIME_ELAPSED, gpuQ[k]);
+    }
+    g_gpumarks.begin();
     handleKeys();
-    if (nativeActive()) {
-      static const bool perf = std::getenv("SF3N_PERFLOG") != nullptr;
+
+    if (nativeActive() || (ps1_stale_ && native_mode_ && rcur_ && rcur_->mission && rcur_->camera.valid && !menu_open_)) {
+      static const bool perf = envC("SF3N_PERFLOG") != nullptr;
       const auto pa = Clock::now();
-      drawNativeWorld();
+      if (splitDualDraw()) drawSplitWorlds();
+      else drawNativeWorld();
+      g_gpumarks.mark(GpuMarks::kMundo);
       const auto pb = Clock::now();
 
       if (g_cfg_smaa) { DrawSync(0); GR_ApplySceneSMAA(); }
       xray_drawn_ = hud_ok_ && drawXrayScope();
       const auto pc = Clock::now();
       if (hud_ok_ && !xray_drawn_) drawScopePic();
-      drawHud();
+#ifdef SF3_MULTIJUGADOR
+      if (!menu_open_) drawOnlineLabels();
+#endif
+      if (splitDualDraw() && split_layout_ == 2) drawSplitHuds();
+      else drawHud();
+      g_gpumarks.mark(GpuMarks::kHud);
       if (perf) {
         static double sw = 0, sx = 0, sh = 0; static int n = 0;
         const auto pd = Clock::now();
@@ -6015,36 +10168,114 @@ class BootWindow {
         if (++n == 30) { std::fprintf(log, "TIEMPOS mundo %.1f ms, mira %.1f ms, hud %.1f ms (rayosx %d)\n", sw / n, sx / n, sh / n, int(xray_drawn_)); sw = sx = sh = 0; n = 0; }
       }
       if (pip_) drawGuestImage(true);
+      else last_native_draw_t_ = nowSeconds();
       last_path_ = 0;
+    } else if (static const bool negroPs1 = envC("SF3N_PORT_NEGRO_PS1") != nullptr; !negroPs1 && disp_black_ && !disp_.rgb24 && !ps1_stale_) {
+
+      setVideoMode(canvas_w, canvas_h, false);
+      SetGeomOffset(canvas_w / 2, canvas_h / 2);
+      GR_SetBlendMode(BM_NONE); GR_SetDepthState(0, 0); GR_EnableDepth(0);
+      POLY_F4 q{}; setPolyF4(&q); setRGB0(&q, 0, 0, 0);
+      setXY4(&q, -2000.f, -100.f, 2400.f, -100.f, -2000.f, 400.f, 2400.f, 400.f); DrawPrim(&q);
+      port_why_ = 0; last_path_ = 1;
     } else if (!drawGuestNative()) {
       drawGuestImage(false);
       last_path_ = disp_.rgb24 ? 3 : 2;
     } else last_path_ = 1;
-    if (static const bool pl = std::getenv("SF3N_PATHLOG") != nullptr; pl) std::fprintf(log, "RUTA campo %llu ruta %d ultimo %llu negro %d disp %d,%d %dx%d cuadro %llu paquetes %zu tex %08x/%08x\n", (unsigned long long)field_no_, last_path_, (unsigned long long)(rhist_.empty() ? 0 : rhist_.back()->field), int(disp_black_), disp_.x, disp_.y, disp_.w, disp_.h, (unsigned long long)frame_seq_seen_, frame_.size(), unsigned(tex_hash_ ^ (game_frozen_ ? 0x80000000u : 0)), unsigned(rhist_.empty() ? 0 : rhist_.back()->tex_hash));
-    if (static const double mt = std::getenv("SF3N_MENUTEST") ? std::atof(std::getenv("SF3N_MENUTEST")) : -1; mt >= 0) {
+    {
+      static int hold = 0;
+      if (last_path_ >= 2) hold = 30; else if (hold > 0) --hold;
+      port_ps1_world_.store(hold > 0 ? 1 : 0);
+    }
+    {
+      static const char* kWhy[] = {"?", "lista vacia", "cuadro 3D (cambio de escena)", "imagen subida despues de dibujar", "pantalla sin borrar",
+                                   "copia VRAM en pantalla", "lectura de la VRAM", "imagen subida a la pantalla", "video de 24 bits"};
+      static int prevW = -1, runN = 0, lines = 0, shots = 0; static unsigned long long runF = 0;
+      const int w = last_path_ >= 2 ? std::clamp(port_why_, 0, 8) : -1;
+      if (w != prevW) {
+        if (prevW >= 0 && lines < 400) { ++lines; std::fprintf(log, "port imagen PS1: %d cuadros desde el campo %llu, motivo: %s%s\n", runN, runF, kWhy[prevW], in_play_ ? " (en partida)" : ""); }
+        if (w >= 0) { runN = 0; runF = field_no_; }
+        prevW = w;
+      }
+      if (static const bool dd = envC("SF3N_PORT_FUNDIDO_LOG") != nullptr; dd && w == 2) {
+        std::fprintf(log, "port mundo PS1 campo %llu: native %d rcur %d mision %d camara %d hist %zu ultimo campo %lld edad %.2f negro %d congelado %d/%d last_path %d tex %d\n", (unsigned long long)field_no_, int(native_mode_), int(rcur_ != nullptr),
+                     int(rcur_ && rcur_->mission), int(rcur_ && rcur_->camera.valid), rhist_.size(), rhist_.empty() ? -1LL : (long long)rhist_.back()->field, rcur_ ? nowSeconds() - rcur_->time : -1.0, int(disp_black_), int(menu_frozen_native_), int(game_frozen_), prev_path_dbg_,
+                     int(!rhist_.empty() && rhist_.back()->tex_hash && tex_hash_ != rhist_.back()->tex_hash));
+      }
+      prev_path_dbg_ = last_path_;
+      if (static const bool dd = envC("SF3N_PORT_FUNDIDO_LOG") != nullptr; dd && w == 4) {
+        static int nd = 0;
+        if (nd++ < 60) {
+          int cnt[8] = {}; std::string big;
+          for (const auto& pk : frame_) {
+            if (pk.empty()) continue;
+            const unsigned c = pk[0] >> 24; ++cnt[c >> 5];
+            const bool semi = (pk[0] & 0x02000000u) != 0;
+            if ((c >= 0x60 && c < 0x80) && pk.size() >= 2) {
+              int ww = 0, hh = 0; if ((c & 0x18) == 0 && pk.size() >= 3) { ww = int(pk[pk.size() - 1] & 0x3ff); hh = int((pk[pk.size() - 1] >> 16) & 0x1ff); } else ww = hh = (c & 0x18) == 0x08 ? 1 : (c & 0x18) == 0x10 ? 8 : 16;
+              if (ww * hh >= 160 * 100 && big.size() < 300) { char b[96]; std::snprintf(b, sizeof b, " rect %02x %dx%d color %06x%s;", c, ww, hh, pk[0] & 0xffffffu, semi ? " semi" : ""); big += b; }
+            } else if (c >= 0x20 && c < 0x40 && (c & 0x04) == 0 && pk.size() >= 4 && big.size() < 300) {
+              const int n = (c & 0x08) ? 4 : 3; const bool g = (c & 0x10) != 0; const std::size_t st = g ? 2 : 1;
+              int x0 = 9999, x1 = -9999, y0 = 9999, y1 = -9999;
+              for (int v = 0; v < n; ++v) { const std::size_t ix = 1 + std::size_t(v) * st; if (ix >= pk.size()) break; const int x = std::int16_t(pk[ix] & 0xffff), y = std::int16_t(pk[ix] >> 16); x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
+              if ((x1 - x0) * (y1 - y0) >= 160 * 100) { char b[96]; std::snprintf(b, sizeof b, " poli %02x %dx%d color %06x%s;", c, x1 - x0, y1 - y0, pk[0] & 0xffffffu, semi ? " semi" : ""); big += b; }
+            } else if (c == 0xe1 && big.size() < 300) { char b[32]; std::snprintf(b, sizeof b, " e1 abr %u;", (pk[0] >> 5) & 3u); big += b; }
+          }
+          { long nz = 0, tot = 0; for (int yy = disp_.y; yy < disp_.y + disp_.h && yy < 512; yy += 2) for (int xx = disp_.x; xx < disp_.x + disp_.w && xx < 1024; xx += 2) { ++tot; if (vram_[std::size_t(yy) * 1024 + std::size_t(xx)] & 0x7fff) ++nz; }
+            char b[64]; std::snprintf(b, sizeof b, " pantalla PS1 no negra %ld de %ld;", nz, tot); big += b; }
+          std::fprintf(log, "port fundido campo %llu: paquetes 0x:%d 2x/3x:%d 4x/5x:%d 6x/7x:%d a0-ff:%d+%d+%d;%s\n", (unsigned long long)field_no_, cnt[0], cnt[1], cnt[2], cnt[3], cnt[5], cnt[6], cnt[7], big.c_str());
+        }
+      }
+      if (static const char* fo = envC("SF3N_PORT_FOTOS"); fo) {
+        static const double t0f = nowSeconds(); static const char* p = fo;
+        if (p && *p && nowSeconds() - t0f >= std::atof(p)) { char nm[64]; std::snprintf(nm, sizeof nm, "port_foto_%04.0f_r%d.ppm", std::atof(p) * 10, last_path_); screenshot(nm); p = std::strchr(p, ','); if (p) ++p; }
+      }
+      if (static const char* fr = envC("SF3N_PORT_RAFAGA"); fr) {
+        static const double t0r = nowSeconds(); static int left = -1; static int k = 0;
+        if (left < 0) { double s = 0; int n = 0; if (std::sscanf(fr, "%lf:%d", &s, &n) == 2 && nowSeconds() - t0r >= s) left = n; }
+        if (left > 0) { char nm[64]; std::snprintf(nm, sizeof nm, "port_rafaga_%03d.ppm", k++); screenshot(nm); --left;
+          std::fprintf(log, "port rafaga %d: cuadro %llu campo %llu\n", k - 1, (unsigned long long)render_frame_, (unsigned long long)field_no_); }
+      }
+      if (w >= 0 && ++runN == 20)
+        if (static const bool cap = envC("SF3N_PORT_CAPTURAS") != nullptr; cap && shots < 40) { char nm[64]; std::snprintf(nm, sizeof nm, "port_ps1_%02d_m%d.ppm", shots++, w); screenshot(nm); }
+    }
+    {
+      static int prevPath = 0, runLen = 0, lines = 0, rb = 0, rv = 0, ra = 0, rc = 0; static unsigned long long runField = 0;
+      const bool mission = native_mode_ && rcur_ && rcur_->mission && !menu_open_;
+      if (mission && last_path_ != 0 && prevPath == 0) { runLen = 0; runField = field_no_; rb = disp_black_; rv = ps1_stale_; ra = last_flip_world_; rc = rcur_->camera.valid; }
+      if (mission && last_path_ != 0) ++runLen;
+      if (prevPath != 0 && (last_path_ == 0 || !mission) && runLen > 0 && lines < 200) {
+        ++lines;
+        std::fprintf(log, "ruta: %d cuadros con la imagen de la PS1 (ruta %d) desde el campo %llu; negro %d, vieja %d, aplazar %d, camara %d\n", runLen, prevPath, runField, rb, rv, ra, rc);
+        runLen = 0;
+      }
+      prevPath = mission ? last_path_ : 0;
+    }
+    if (static const bool pl = envC("SF3N_PATHLOG") != nullptr; pl) std::fprintf(log, "RUTA vieja %d aplazar %d campo %llu ruta %d ultimo %llu negro %d disp %d,%d %dx%d cuadro %llu paquetes %zu tex %08x/%08x\n", int(ps1_stale_), int(last_flip_world_), (unsigned long long)field_no_, last_path_, (unsigned long long)(rhist_.empty() ? 0 : rhist_.back()->field), int(disp_black_), disp_.x, disp_.y, disp_.w, disp_.h, (unsigned long long)frame_seq_seen_, frame_.size(), unsigned(tex_hash_ ^ (game_frozen_ ? 0x80000000u : 0)), unsigned(rhist_.empty() ? 0 : rhist_.back()->tex_hash));
+    if (static const double mt = envC("SF3N_MENUTEST") ? std::atof(envC("SF3N_MENUTEST")) : -1; mt >= 0) {
       static const double t0m = nowSeconds();
       static int stage = 0, frames = 0;
       if (stage == 0 && nowSeconds() - t0m > mt) { openMenu(); stage = 1; frames = 0; }
       else if (stage == 1 && ++frames == 15) { screenshot("menu_pausa.ppm"); }
       else if (stage == 1 && frames == 20) {
-        if (std::getenv("SF3N_MENUWEAPON")) { menuActivate(6, 0); } else if (std::getenv("SF3N_MENUPAGE")) { menu_page_ = std::atoi(std::getenv("SF3N_MENUPAGE")); menu_sel_ = 14; } else { menu_page_ = 1; menu_sel_ = 2; }
+        if (envC("SF3N_MENUWEAPON")) { menuActivate(6, 0); } else if (envC("SF3N_MENUPAGE")) { menu_page_ = std::atoi(envC("SF3N_MENUPAGE")); menu_sel_ = 14; } else { menu_page_ = 1; menu_sel_ = 2; }
       }
-      else if (stage == 1 && frames == 38 && std::getenv("SF3N_MENUWEAPON")) {
+      else if (stage == 1 && frames == 38 && envC("SF3N_MENUWEAPON")) {
         for (const auto& w : menu_weapons_) std::fprintf(log, "MENUARMA %d %s %d/%d%s\n", w.index, w.name.c_str(), w.clip, w.reserve, w.current ? " (actual)" : "");
-        menuActivate(100 + std::atoi(std::getenv("SF3N_MENUWEAPON")), 0); stage = 2;
+        menuActivate(100 + std::atoi(envC("SF3N_MENUWEAPON")), 0); stage = 2;
       }
-      else if (stage == 1 && frames == 35) { screenshot("menu_opciones.ppm"); if (std::getenv("SF3N_MENUPAGE")) startCapture(1, 6); }
+      else if (stage == 1 && frames == 35) { screenshot("menu_opciones.ppm"); if (envC("SF3N_MENUPAGE")) startCapture(1, 6); }
       else if (stage == 1 && frames == 39 && capture_kind_) { screenshot("menu_captura.ppm"); }
       else if (stage == 1 && frames == 40) { closeMenu(); stage = 2; }
     }
-    if (static const bool ot = std::getenv("SF3N_OPCTEST") != nullptr; ot && title_opts_) {
+    if (static const bool ot = envC("SF3N_OPCTEST") != nullptr; ot && title_opts_) {
 
       static double t0o = 0; static int st = -1;
       if (st < 0) { t0o = nowSeconds(); st = 0; }
       const int pages[] = {30, 31, 32, 33, 34, 35};
       const int want = int((nowSeconds() - t0o) / 1.0);
       static int shot = -1;
-      if (std::string(std::getenv("SF3N_OPCTEST")) == "idioma") {
+      if (std::string(envC("SF3N_OPCTEST")) == "idioma") {
         if (want == 0 && shot < 0) { shot = 0; menuActivate(802, 1); }
         else if (want == 1 && shot == 0) { shot = 1; screenshot("opc_30b.ppm"); closeTitleOptions(); }
         else if (want == 2 && shot == 1) { shot = 2; screenshot("opc_36.ppm"); }
@@ -6056,7 +10287,7 @@ class BootWindow {
       }
       else { closeTitleOptions(); st = -1; }
     }
-    if (static const char* ps = std::getenv("SF3N_PRUEBA_SALIR"); ps && title_top_) {
+    if (static const char* ps = envC("SF3N_PRUEBA_SALIR"); ps && title_top_) {
       static double t0 = -1; static int st = 0;
       if (t0 < 0) t0 = nowSeconds();
       const double t = nowSeconds() - t0;
@@ -6064,18 +10295,72 @@ class BootWindow {
       else if (st == 1 && t > 3.0) { st = 2; screenshot("salir_confirmar.ppm"); menuActivate(860, 0); }
       else if (st == 2 && t > 3.4) { st = 3; screenshot("salir_fundido.ppm"); }
     }
+    bool tapaCarga = false;
     if (menu_open_) drawPcMenu();
+#ifdef SF3_MULTIJUGADOR
+    else { drawOnlineOsd(); drawOnlineCuenta(); drawOnlineScoreboard(); drawOnlineGameMenu(); }
+    if (coverVisible() && (!menu_open_ || demo_tapa_.load())) { tapaCarga = true; if (on_cover_.load() || demo_tapa_.load()) exit_fade_vol_ = 0; drawOnlineCover(); }
+    else if (exit_fade_t_ <= 0 && exit_fade_vol_.load() != 256) exit_fade_vol_ = 256;
+#endif
+    if (const int mn = mj_negro_.load(); mn > 0 && !tapaCarga) {
+      GR_SetDepthState(0, 0); GR_EnableDepth(0);
+      DR_TPAGE ft{}; SetDrawTPage(&ft, 1, 0, GetTPage(0, 2, 0, 0)); DrawPrim(&ft);
+      const u_char c = u_char(std::min(255, mn));
+      menuRect(-2000, -100, 2400, 400, c, c, c, true);
+    }
     if (exit_fade_t_ > 0) {
       const double f = std::clamp((nowSeconds() - exit_fade_t_) / kExitFade, 0.0, 1.0);
       exit_fade_vol_ = int(256 * (1.0 - f));
       GR_SetDepthState(0, 0); GR_EnableDepth(0);
       DR_TPAGE ft{}; SetDrawTPage(&ft, 1, 0, GetTPage(0, 2, 0, 0)); DrawPrim(&ft);
-      const u_char c = u_char(std::lround(255.0 * f));
+      const u_char c = u_char(sf3_lround(255.0 * f));
       menuRect(-2000, -100, 2400, 400, c, c, c, true);
       if (nowSeconds() - exit_fade_t_ > kExitFade + 0.15) quit = true;
     }
+    const auto tp2 = Clock::now();
     DrawSync(0);
+    g_gpumarks.end();
+    if (gpuQOk) { glEndQuery(GL_TIME_ELAPSED); gpuQUsed[gpuQi & 3u] = 1; ++gpuQi; }
+    const auto tp3 = Clock::now();
     PsyX_EndScene();
+    {
+
+      const auto tp4 = Clock::now();
+      auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+      static Clock::time_point prev = tp4, win0 = tp4;
+      static double sp = 0, sd = 0, se = 0, ss = 0, worst = 0; static int n = 0, slow = 0, lines = 0;
+      const double gap = ms(tp4 - prev); prev = tp4;
+      sp += ms(tp1 - t0); sd += ms(tp2 - tp1); se += ms(tp3 - tp2); ss += ms(tp4 - tp3); ++n;
+      if (in_play_ && n > 1) {
+        worst = std::max(worst, gap);
+        if (gap > 25.0) {
+          ++slow;
+          if (gap > 34.0 && lines++ < 6) std::fprintf(log, "tiron dibujo: cuadro de %.0f ms (preparar %.1f, dibujar %.1f, enviar %.1f, presentar %.1f, fuera %.1f)\n", gap, ms(tp1 - t0), ms(tp2 - tp1), ms(tp3 - tp2), ms(tp4 - tp3), gap - ms(tp4 - t0));
+        }
+      }
+      if (n >= 600) {
+        const double secs = std::max(0.001, ms(tp4 - win0) / 1000.0);
+        std::fprintf(log, "dibujo: %.0f cuadros/s; por cuadro: preparar %.2f ms, dibujar %.2f, enviar %.2f, presentar %.2f; peor cuadro %.0f ms, %d de mas de 25 ms; sin cuadro nuevo del juego %d veces (hasta %.0f ms); retraso %.0f ms\n",
+                     n / secs, sp / n, sd / n, se / n, ss / n, worst, slow, starve_n_, starve_max_ * 1000.0, interp_delay_ * 1000.0);
+        if (g_reparto.n > 0 || g_reparto.ngpu > 0) {
+          const double rn = std::max(1, g_reparto.n);
+          std::fprintf(log, "dibujo reparto: salas %.2f ms, personajes y objetos %.2f, efectos (nieve, humo...) %.2f, envio %.2f; tarjeta grafica %.2f ms por cuadro\n",
+                       g_reparto.salas / rn, g_reparto.modelos / rn, g_reparto.efectos / rn, g_reparto.envio / rn, g_reparto.ngpu ? g_reparto.gpu / g_reparto.ngpu : -1.0);
+          std::fprintf(log, "dibujo personajes y objetos (ms por cuadro): vertices y luz %.2f, pies %.2f, texturas del juego %.2f, triangulos %.2f, sombras %.2f, objetos %.2f\n",
+                       g_reparto.pm[0] / rn, g_reparto.pm[1] / rn, g_reparto.pm[2] / rn, g_reparto.pm[3] / rn, g_reparto.pm[4] / rn, g_reparto.pm[5] / rn);
+        }
+        g_reparto = {};
+        { double ts[4]; GR_TileStats(ts); if (ts[0] > 0 || ts[3] > 0) std::fprintf(log, "teselas por cuadro: usadas %.0f, nuevas %.1f, rehechas %.1f, sin sitio %.1f\n", ts[0], ts[1], ts[2], ts[3]); }
+        if (g_gpumarks.n > 0) {
+          std::fprintf(log, "tarjeta por pasadas (ms por cuadro):");
+          for (int i = 1; i < GpuMarks::kN; ++i) std::fprintf(log, "%s %s %.2f", i > 1 ? "," : "", GpuMarks::nombres[i], g_gpumarks.sum[i] / g_gpumarks.n);
+          std::fprintf(log, "\n");
+          for (auto& v : g_gpumarks.sum) v = 0;
+          g_gpumarks.n = 0;
+        }
+        sp = sd = se = ss = worst = 0; n = slow = lines = 0; win0 = tp4; starve_n_ = 0; starve_max_ = 0;
+      }
+    }
   }
 
   const Mission* uploaded_mission_ = nullptr;
@@ -6097,7 +10382,7 @@ class BootWindow {
       (void)upload;
       world_alias_ = envInt("SF3N_ALIAS_MUNDO", 1) != 0 && mis().name.rfind("FOG2/", 0) == 0 && mis().vram.size() == 1024 * 512 && mis().vram1.empty();
       std::fprintf(log, "nativo: %s texturas del escenario %s (vram %zu, vram1 %zu)\n", mis().name.c_str(), world_alias_ ? "propias (VRAM.HOG)" : "de la VRAM del juego", mis().vram.size(), mis().vram1.size());
-      if (std::getenv("SF3N_MUNDOVRAM_DUMP")) {
+      if (envC("SF3N_MUNDOVRAM_DUMP")) {
         if (FILE* f = std::fopen("mundo_vram.bin", "wb")) { std::fwrite(mis().vram.data(), 2, mis().vram.size(), f); std::fclose(f); }
         if (FILE* f = std::fopen("mundo_vram1.bin", "wb")) { std::fwrite(mis().vram1.data(), 2, mis().vram1.size(), f); std::fclose(f); }
       }
@@ -6117,7 +10402,8 @@ class BootWindow {
 
       for (auto& md : const_cast<Mission&>(mis()).models) md.own_alias = -1;
       own_slots_.assign(kOwnSlots, OwnSlot{});
-      if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
+      own_key_.clear();
+if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
         int nextAlias = 32;
         for (auto& md : const_cast<Mission&>(mis()).models) {
           if (md.own_tex.size() != 128 * 256 || nextAlias + 1 >= 62) continue;
@@ -6142,7 +10428,7 @@ class BootWindow {
           const auto* m = mis().vram.data() + std::size_t(y) * 1024 + 768;
           int diff = 0, nz = 0;
           for (int x = 0; x < 256; ++x) { diff += g[x] != m[x]; nz += m[x] != 0; }
-          if (static const bool cl = std::getenv("SF3N_ZCLUTLOG") != nullptr; cl && diff > 0 && nz > 0) std::fprintf(log, "ZCLUT campo %llu fila %d distintas %d no-cero %d%s\n", (unsigned long long)field_count_, y, diff, nz, diff > 128 ? " (repuesta)" : "");
+          if (static const bool cl = envC("SF3N_ZCLUTLOG") != nullptr; cl && diff > 0 && nz > 0) std::fprintf(log, "ZCLUT campo %llu fila %d distintas %d no-cero %d%s\n", (unsigned long long)field_count_, y, diff, nz, diff > 128 ? " (repuesta)" : "");
           if (diff > 128 && nz > 0) { RECT16 r{768, short(y), 256, 1}; LoadImage(&r, reinterpret_cast<u_long*>(const_cast<std::uint16_t*>(m))); invalidateShadow(y, y + 1); }
         }
       }
@@ -6185,14 +10471,14 @@ class BootWindow {
           GR_UploadVRAMAliasPage(32 + slot * 2 + half, page.data());
         }
         own_slots_[std::size_t(slot)].key = key; own_slots_[std::size_t(slot)].busy = true;
-        if (static const bool ol = std::getenv("SF3N_ALIASLOG") != nullptr; ol) std::fprintf(log, "alias personaje: %s -> hueco %d (paginas %d-%d)\n", md.name.c_str(), slot, 32 + slot * 2, 33 + slot * 2);
+        if (static const bool ol = envC("SF3N_ALIASLOG") != nullptr; ol) std::fprintf(log, "alias personaje: %s -> hueco %d (paginas %d-%d)\n", md.name.c_str(), slot, 32 + slot * 2, 33 + slot * 2);
       }
       own_slots_[std::size_t(slot)].used = now;
       md.own_alias = 32 + slot * 2;
     };
     for (const auto& a : cur().actors) { want(a.model); if (a.model >= 0 && std::size_t(a.model) < models.size()) want(models[std::size_t(a.model)].full_variant); }
-    for (const auto& a : prv().actors) want(a.model);
-  }
+    if (prv().mission == cur().mission) for (const auto& a : prv().actors) want(a.model);
+}
 
   void auditTextures() {
     if (vram_.size() < 1024 * 512) return;
@@ -6294,7 +10580,7 @@ class BootWindow {
 
     const double fy = cam.fy;
     const double fx_canvas = cam.fx * (canvas_w * 0.5) / 184.0;
-    v.h = std::max(16, int(std::lround(fy)));
+    v.h = std::max(16, int(sf3_lround(fy)));
     const double sx = fx_canvas / v.h, sy = fy / v.h;
     const double scale[3] = {sx, sy, 1.0};
     for (int i = 0; i < 3; ++i) {
@@ -6302,11 +10588,11 @@ class BootWindow {
       for (int j = 0; j < 3; ++j) {
         const double e = cam.rot[i * 3 + j] * scale[i];
         v.exact_rot[i * 3 + j] = e;
-        v.m.m[i][j] = static_cast<short>(std::lround(std::clamp(e * 4096.0, -32768.0, 32767.0)));
+        v.m.m[i][j] = static_cast<short>(sf3_lround(std::clamp(e * 4096.0, -32768.0, 32767.0)));
         tt += e * cam.eye[j];
       }
       v.exact_t[i] = -tt;
-      v.m.t[i] = static_cast<long>(std::lround(-tt));
+      v.m.t[i] = static_cast<long>(sf3_lround(-tt));
     }
     for (int j = 0; j < 3; ++j) { v.forward[j] = cam.rot[6 + j]; v.eye[j] = cam.eye[j]; v.right[j] = cam.rot[j]; v.down[j] = cam.rot[3 + j]; }
     PGXP_MatrixRegister(&v.m, v.exact_rot.data());
@@ -6352,6 +10638,7 @@ class BootWindow {
   std::optional<double> floorAt(double x, double z, double feet) {
     std::optional<double> best;
     for (const auto r : cur().rooms) {
+      if (r >= mis().rooms.size()) continue;
       for (const auto& sec : mis().rooms[r].sections()) {
         const auto& bb = sec.bounds;
         if (x < bb.minimum_x - 1 || x > bb.maximum_x + 1 || z < bb.minimum_z - 1 || z > bb.maximum_z + 1) continue;
@@ -6361,7 +10648,7 @@ class BootWindow {
           for (unsigned t = 0; t < (poly.quad ? 2u : 1u); ++t) {
             const auto& A = sec.vertices[poly.vertex_indices[t == 0 ? 0 : 1]];
             const auto& B = sec.vertices[poly.vertex_indices[t == 0 ? 1 : 3]];
-            const auto& C = sec.vertices[poly.vertex_indices[t == 0 ? 2 : 2]];
+            const auto& C = sec.vertices[poly.vertex_indices[2]];
             const double ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z, vx = C.x - A.x, vy = C.y - A.y, vz = C.z - A.z;
             const double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
             const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
@@ -6393,7 +10680,7 @@ class BootWindow {
     const double ground = fl ? *fl : feet;
     if (ground - feet > 800.0) return;
 
-    if (static const bool viejo = std::getenv("SF3N_SOMBRA_CAIDA_VIEJO") != nullptr; !viejo) {
+    if (static const bool viejo = envC("SF3N_SOMBRA_CAIDA_VIEJO") != nullptr; !viejo) {
       auto& fs = shadow_state_[actor.id];
       const std::uint64_t f = cur().field;
       if (fs.fall_field == 0 || f < fs.fall_field || f > fs.fall_field + 30) { fs.fall_field = f; fs.fall_y = root.b[1]; fs.falling = false; }
@@ -6438,7 +10725,7 @@ class BootWindow {
     else for (int k = 0; k < 3; ++k) st.dir[std::size_t(k)] += (target[std::size_t(k)] - st.dir[std::size_t(k)]) * 0.08;
     st.last_frame = render_frame_;
     const auto d = st.dir;
-    if (static const bool sl = std::getenv("SF3N_SHADOWLOG") != nullptr; sl && render_frame_ % 4 == 0)
+    if (static const bool sl = envC("SF3N_SHADOWLOG") != nullptr; sl && render_frame_ % 4 == 0)
       std::fprintf(log, "sombra %s id %llu pies %.0f suelo %.0f (%s) dir %.2f %.2f %.2f raiz %.0f %.0f %.0f\n", mis().models[actor.model].name.c_str(), (unsigned long long)actor.id, feet, ground, fl ? "sala" : "pies", d[0], d[1], d[2], root.b[0], root.b[1], root.b[2]);
     if (d[1] < 0.2) return;
     const double plane = ground - 1.0;
@@ -6462,7 +10749,7 @@ class BootWindow {
       for (std::size_t vi = 0; vi < verts.size(); ++vi)
         if (part_ok_[vi]) reach = std::max(reach, std::hypot(shadow_world_[vi][0] - root.b[0], shadow_world_[vi][2] - root.b[2]));
       floor_tris_.clear();
-      for (const auto r : cur().rooms)
+      for (const auto r : cur().rooms) if (r < mis().rooms.size())
         for (const auto& sec : mis().rooms[r].sections()) {
           const auto& bb = sec.bounds;
           if (root.b[0] + reach < bb.minimum_x || root.b[0] - reach > bb.maximum_x || root.b[2] + reach < bb.minimum_z || root.b[2] - reach > bb.maximum_z) continue;
@@ -6471,7 +10758,7 @@ class BootWindow {
             for (unsigned t = 0; t < (poly.quad ? 2u : 1u); ++t) {
               const auto& A = sec.vertices[poly.vertex_indices[t == 0 ? 0 : 1]];
               const auto& B = sec.vertices[poly.vertex_indices[t == 0 ? 1 : 3]];
-              const auto& C = sec.vertices[poly.vertex_indices[t == 0 ? 2 : 2]];
+              const auto& C = sec.vertices[poly.vertex_indices[2]];
               const double ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z, vx = C.x - A.x, vy = C.y - A.y, vz = C.z - A.z;
               const double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
               const double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
@@ -6498,12 +10785,12 @@ class BootWindow {
         if (const auto fy2 = floorY(q)) q[1] = *fy2 - 1.0;
         sw = q;
       }
-    if (static const bool sl2 = std::getenv("SF3N_SHADOWLOG") != nullptr; sl2 && render_frame_ % 4 == 0) {
+    if (static const bool sl2 = envC("SF3N_SHADOWLOG") != nullptr; sl2 && render_frame_ % 4 == 0) {
       double best = 0; std::size_t bv = 0;
       for (std::size_t vi = 0; vi < verts.size(); ++vi) if (part_ok_[vi] && shadow_ok_[vi]) { const double r = std::hypot(shadow_world_[vi][0] - root.b[0], shadow_world_[vi][2] - root.b[2]); if (r > best) { best = r; bv = vi; } }
       std::fprintf(log, "  sombra lejos: v%zu a %.0f (mundo %.0f %.0f %.0f -> %.0f %.0f %.0f)\n", bv, best, world_verts_[bv][0], world_verts_[bv][1], world_verts_[bv][2], shadow_world_[bv][0], shadow_world_[bv][1], shadow_world_[bv][2]);
     }
-    static const bool dbgc = std::getenv("SF3N_SHADOWDEBUG") != nullptr;
+    static const bool dbgc = envC("SF3N_SHADOWDEBUG") != nullptr;
 
     const u_char shade = dbgc ? 200 : u_char(std::clamp(18.0 + 58.0 * std::clamp((d[1] - 0.2) / 0.8, 0.0, 1.0) * 0.45, 20.0, 44.0));
 
@@ -6559,14 +10846,9 @@ class BootWindow {
     for (int k = 1; k + 1 < n; ++k) {
       if (shadow_prims_.size() >= shadow_prims_.capacity()) return;
       const CV* tri[3] = {&out[0], &out[std::size_t(k)], &out[std::size_t(k + 1)]};
-      SVECTOR sv[3];
-      for (int i = 0; i < 3; ++i) {
-        sv[i] = SVECTOR{short(std::lround(tri[i]->x)), short(std::lround(tri[i]->y)), short(std::lround(tri[i]->z)), 0};
-        const double ex[3] = {tri[i]->x, tri[i]->y, tri[i]->z};
-        PGXP_VectorRegister(&sv[i], ex);
-      }
-      long xy[3]{}, dq{}, fl{};
-      const int depth = RotTransPers3(&sv[0], &sv[1], &sv[2], &xy[0], &xy[1], &xy[2], &dq, &fl);
+      const double ex3[3][3] = {{tri[0]->x, tri[0]->y, tri[0]->z}, {tri[1]->x, tri[1]->y, tri[1]->z}, {tri[2]->x, tri[2]->y, tri[2]->z}};
+      long xy[3]{};
+      const int depth = PGXP_RotTransPers3Exact(ex3, &xy[0], &xy[1], &xy[2]);
       auto& p = shadow_prims_.emplace_back();
       setPolyF3(&p);
       setSemiTrans(&p, 1);
@@ -6601,7 +10883,7 @@ class BootWindow {
         if (d2 < bd) { bd = d2; best = &sc; }
       }
     }
-    if (static const bool sl = std::getenv("SF3N_SHADOWLOG") != nullptr; sl && render_frame_ % 4 == 0)
+    if (static const bool sl = envC("SF3N_SHADOWLOG") != nullptr; sl && render_frame_ % 4 == 0)
       std::fprintf(log, "sombra objeto %s radio %.0f a %.0f de la mano%s\n", "", radius, best ? std::sqrt(bd) : -1.0, best ? "" : " (sin sombra)");
     if (!best) return;
     const auto d = best->dir;
@@ -6651,7 +10933,8 @@ class BootWindow {
       for (int i = 0; i < 3; ++i) { const auto& a = in0[std::size_t(i)]; const auto& b = in0[std::size_t((i + 1) % 3)];
         if (std::hypot(a.x - b.x, a.y - b.y, a.z - b.z) > mx) return false; }
       return true; };
-    if (semi && textured && glow_eye_ok_ && !no_glow_pull_ && ((tpage >> 5) & 3) == 1 && !std::getenv("SF3N_SIN_ACERCAR_BRILLOS") && smallGlow()) {
+    static const bool acercar = envC("SF3N_SIN_ACERCAR_BRILLOS") == nullptr;
+    if (semi && textured && glow_eye_ok_ && !no_glow_pull_ && ((tpage >> 5) & 3) == 1 && acercar && smallGlow()) {
       for (auto& v : in) {
         const double dx = glow_eye_[0] - v.x, dy = glow_eye_[1] - v.y, dz = glow_eye_[2] - v.z;
         const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -6679,25 +10962,20 @@ class BootWindow {
       }
     }
 
-    static const bool sinLimite16 = std::getenv("SF3N_SIN_LIMITE16") != nullptr;
+    static const bool sinLimite16 = envC("SF3N_SIN_LIMITE16") != nullptr;
     if (!sinLimite16)
       for (int i = 0; i < n; ++i)
         if (std::fabs(out[i].x) > 32767.0 || std::fabs(out[i].y) > 32767.0 || std::fabs(out[i].z) > 32767.0) return;
     for (int k = 1; k + 1 < n; ++k) {
       const CV* tri[3] = {&out[0], &out[k], &out[k + 1]};
-      SVECTOR sv[3];
-      for (int i = 0; i < 3; ++i) {
-        sv[i] = SVECTOR{short(std::lround(tri[i]->x)), short(std::lround(tri[i]->y)), short(std::lround(tri[i]->z)), 0};
-        const double ex[3] = {tri[i]->x, tri[i]->y, tri[i]->z};
-        PGXP_VectorRegister(&sv[i], ex);
-      }
-      long xy[3]{}, dq{}, fl{};
-      const int depth = RotTransPers3(&sv[0], &sv[1], &sv[2], &xy[0], &xy[1], &xy[2], &dq, &fl);
+      const double ex3[3][3] = {{tri[0]->x, tri[0]->y, tri[0]->z}, {tri[1]->x, tri[1]->y, tri[1]->z}, {tri[2]->x, tri[2]->y, tri[2]->z}};
+      long xy[3]{};
+      const int depth = PGXP_RotTransPers3Exact(ex3, &xy[0], &xy[1], &xy[2]);
       if (trace_clip_) std::fprintf(log, "POLYTRACE     recorte n %d tri %d prof %d de frente %d cull %d xy (%ld,%ld) (%ld,%ld) (%ld,%ld) profs %.0f %.0f %.0f\n", n, k, depth, int(frontFacing(3, xy[0], xy[1], xy[2])), int(cull), xy[0] & 0xffff, xy[0] >> 16, xy[1] & 0xffff, xy[1] >> 16, xy[2] & 0xffff, xy[2] >> 16, tri[0]->depth, tri[1]->depth, tri[2]->depth);
       if (cull && !frontFacing(3, xy[0], xy[1], xy[2])) continue;
-      auto uc = [](double u) { return static_cast<u_char>(std::clamp(std::lround(u), 0L, 255L)); };
+      auto uc = [](double u) { return static_cast<u_char>(std::clamp(sf3_lround(u), 0L, 255L)); };
       const double wg = (!room_pass_ && !xray_actors_) ? world_gain_ : 1.0;
-      auto cc = [wg](double c) { return static_cast<u_char>(std::clamp(std::lround(c * wg), 0L, 255L)); };
+      auto cc = [wg](double c) { return static_cast<u_char>(std::clamp(sf3_lround(c * wg), 0L, 255L)); };
       const bool nvS = nv_flat_ && !xray_actors_ && nv_tint_;
       auto cx = [&](double c) { return nvS ? u_char(0) : cc(c); };
       auto* slot = &(semi ? ot_semi_ : room_pass_ ? ot_room_ : ot_)[std::clamp(depth, 1, ot_size - 1)];
@@ -6739,7 +11017,7 @@ class BootWindow {
     }
   }
 
-  static constexpr int kSnowMaxFlakes = 3500, kSnowTris = kSnowMaxFlakes * 6;
+  static constexpr int kSnowMaxFlakes = 3500, kSnowTris = 0;
   double snow_level_ = 0, snow_clock_ = 0, snow_last_ = -1;
   bool snow_last_first_ = true;
 
@@ -6753,11 +11031,11 @@ class BootWindow {
     roof_mission_ = &mis(); roof_name_ = mis().name; roof_top_.clear();
 
     snow_level_ = 0.0; snow_since_ = -1.0; snow_last_first_ = true; snow_count_ = 0; pub_snow_count_ = 0;
-    const std::string lista = std::getenv("SF3N_FRIO_MISIONES") ? std::getenv("SF3N_FRIO_MISIONES") : "RIDGE,ARENA06";
+    const std::string lista = envC("SF3N_FRIO_MISIONES") ? envC("SF3N_FRIO_MISIONES") : "RIDGE,ARENA06,ARENA21";
     std::string nm = mis().name; if (auto sl = nm.rfind('/'); sl != std::string::npos) nm = nm.substr(sl + 1); if (auto dt = nm.find('.'); dt != std::string::npos) nm = nm.substr(0, dt);
     cold_mission_ = false;
     {
-      const std::string sl = std::getenv("SF3N_NIEVE_MISIONES") ? std::getenv("SF3N_NIEVE_MISIONES") : "SNOWCAMP,RIDGE,ARENA06";
+      const std::string sl = envC("SF3N_NIEVE_MISIONES") ? envC("SF3N_NIEVE_MISIONES") : "SNOWCAMP,RIDGE,ARENA06,ARENA21";
       snow_mission_ = false;
       for (std::size_t a = 0; a <= sl.size();) { auto b = sl.find(',', a); if (b == std::string::npos) b = sl.size(); if (sl.substr(a, b - a) == nm) snow_mission_ = true; a = b + 1; }
     }
@@ -6788,7 +11066,27 @@ class BootWindow {
         for (double z = std::floor(lo[1] / 64.0) * 64.0 + 32.0; z < hi[1]; z += 64.0) if (inXZ(x, z)) put(x, z);
       for (unsigned k = 0; k < n; ++k) put(v[k][0], v[k][2]);
     }
+
+    roof_w_ = roof_h_ = 0; roof_flat_.clear();
+    if (!roof_top_.empty()) {
+      int x0 = INT32_MAX, z0 = INT32_MAX, x1 = INT32_MIN, z1 = INT32_MIN;
+      auto cel = [](std::int64_t k) { return std::pair<int, int>(int(std::uint32_t(k & 0xffffffff)), int(k >> 32)); };
+      for (const auto& [k, y] : roof_top_) { const auto [cx, cz] = cel(k); x0 = std::min(x0, cx); x1 = std::max(x1, cx); z0 = std::min(z0, cz); z1 = std::max(z1, cz); }
+      const std::int64_t W = std::int64_t(x1) - x0 + 3, H = std::int64_t(z1) - z0 + 3;
+      if (W * H <= 4000000) {
+        roof_w_ = int(W); roof_h_ = int(H); roof_x0_ = x0 - 1; roof_z0_ = z0 - 1; roof_flat_.assign(std::size_t(W * H), 1e9f);
+        for (const auto& [k, y] : roof_top_) { const auto [cx, cz] = cel(k);
+          for (int dz = -1; dz <= 1; ++dz) for (int dx = -1; dx <= 1; ++dx) { float& f = roof_flat_[std::size_t(cz + dz - roof_z0_) * std::size_t(roof_w_) + std::size_t(cx + dx - roof_x0_)]; f = std::min(f, y); } }
+      }
+    }
     std::fprintf(log, "nativo: frio %d (%s), rejilla de techos %zu celdas\n", int(cold_mission_), nm.c_str(), roof_top_.size());
+  }
+  std::vector<float> roof_flat_; int roof_w_ = 0, roof_h_ = 0, roof_x0_ = 0, roof_z0_ = 0;
+
+  bool roofNear(double x, double y, double z) const {
+    if (roof_w_ == 0) return !roof_top_.empty() && underRoof(x, y, z, 0.0, true);
+    const int cx = int(std::floor(x / 64.0)) - roof_x0_, cz = int(std::floor(z / 64.0)) - roof_z0_;
+    return cx >= 0 && cz >= 0 && cx < roof_w_ && cz < roof_h_ && double(roof_flat_[std::size_t(cz) * std::size_t(roof_w_) + std::size_t(cx)]) < y;
   }
 
   bool underRoof(double x, double y, double z, double m = 30.0, bool nearWalls = false) const {
@@ -6803,6 +11101,7 @@ class BootWindow {
     }
     return false;
   }
+  std::vector<POLY_GT3> snow_prims_; DR_PSYX_TEX snow_on_{}, snow_off_{}; TextureID snow_tex_{};
   void drawSnow(const ViewSetup& view) {
     static const int lvl = std::clamp(envInt("SF3N_NIEVE", 3), 0, 6);
     if (lvl < 2) return;
@@ -6823,7 +11122,7 @@ class BootWindow {
     snow_level_ += (target - snow_level_) * std::min(1.0, dt * 1.2);
     if (!game_frozen_ && !menu_frozen_native_) snow_clock_ += dt;
     if (snow_level_ < 0.01) return;
-    const int count = std::min(kSnowMaxFlakes, int(std::lround(700.0 * (lvl - 1) * snow_level_)));
+    const int count = std::min(kSnowMaxFlakes, int(sf3_lround(700.0 * (lvl - 1) * snow_level_)));
     constexpr double B = 1400.0, H = 1200.0;
     const double T = snow_clock_;
     auto rnd = [](std::uint32_t i, std::uint32_t k) {
@@ -6834,6 +11133,19 @@ class BootWindow {
     auto wrap = [](double v, double c, double L) { double d = std::fmod(v - c + L * 0.5, L); if (d < 0) d += L; return c - L * 0.5 + d; };
     auto smooth = [](double a, double b, double x) { const double t = std::clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3 - 2 * t); };
     int snow_drawn = 0;
+    if (!snow_tex_) {
+      std::vector<unsigned char> px(64 * 64 * 4);
+      for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+        const double rx = (x - 32.0) / 16.0, ry = (y - 32.0) / 16.0, r2 = rx * rx + ry * ry, v = r2 < 1.0 ? (1.0 - r2) * (1.0 - r2) : 0.0;
+        unsigned char* o = &px[std::size_t(y * 64 + x) * 4]; o[0] = o[1] = o[2] = (unsigned char)(255.0 * v + 0.5); o[3] = 255; }
+      snow_tex_ = GR_CreateRGBATexture(64, 64, px.data());
+    }
+    snow_prims_.clear(); snow_prims_.reserve(kSnowMaxFlakes);
+    auto* slot = &ot_semi_[1];
+    SetPsyXTexture(&snow_off_, 0u, 0, 0); addPrim(slot, &snow_off_);
+    const double wg = !xray_actors_ ? world_gain_ : 1.0; const bool nvS = nv_flat_ && !xray_actors_ && nv_tint_;
+    const double asp = g_windowWidth > 0 && g_windowHeight > 0 ? std::max(4.0 / 3.0, double(g_windowWidth) / double(g_windowHeight)) : 2.4;
+    const double tanY = 150.0 / std::max(1, view.h), tanX = tanY * asp * 1.1;
     const double windX = 18.0 * std::sin(T * 0.07), windZ = 12.0 * std::cos(T * 0.05);
     for (int i = 0; i < count; ++i) {
       const double speed = 55.0 + 55.0 * rnd(std::uint32_t(i), 1);
@@ -6845,23 +11157,33 @@ class BootWindow {
       const double dx = p[0] - view.eye[0], dy = p[1] - view.eye[1], dz = p[2] - view.eye[2];
       const double depth = view.forward[0] * dx + view.forward[1] * dy + view.forward[2] * dz;
       if (depth < 25.0) continue;
-      if (!roof_top_.empty() && underRoof(p[0], p[1], p[2], 0.0, true)) continue;
+      const double cxv = view.right[0] * dx + view.right[1] * dy + view.right[2] * dz, cyv = view.down[0] * dx + view.down[1] * dy + view.down[2] * dz;
+      if (std::fabs(cyv) > depth * tanY + 12.0 || std::fabs(cxv) > depth * tanX + 12.0) continue;
       const double edge = std::max({std::fabs(dx) / (B * 0.5), std::fabs(dy) / (H * 0.5), std::fabs(dz) / (B * 0.5)});
       double fade = smooth(25.0, 90.0, depth) * (1.0 - smooth(0.7, 0.98, edge)) * (1.0 - 0.6 * smooth(300.0, 800.0, depth));
       if (fade < 0.02) continue;
+      if (roofNear(p[0], p[1], p[2])) continue;
+      if (std::fabs(p[0]) > 32700.0 || std::fabs(p[1]) > 32700.0 || std::fabs(p[2]) > 32700.0) continue;
       const double size = 2.6 + 3.0 * rnd(std::uint32_t(i), 8);
       const double c0 = std::min(255.0, (210.0 + 45.0 * rnd(std::uint32_t(i), 9)) * fade);
-      CV center{p[0], p[1], p[2], 0, 0, c0, c0, c0 * 1.04, depth};
-      std::array<CV, 6> rim{};
-      for (int k = 0; k < 6; ++k) {
-        const double a = k * (6.2832 / 6.0), ca = std::cos(a) * size, sa = std::sin(a) * size;
-        const double q[3] = {p[0] + view.right[0] * ca + view.down[0] * sa, p[1] + view.right[1] * ca + view.down[1] * sa, p[2] + view.right[2] * ca + view.down[2] * sa};
-        rim[std::size_t(k)] = CV{q[0], q[1], q[2], 0, 0, 0, 0, 0, depth};
-      }
-      for (int k = 0; k < 6; ++k) emitClippedTriangle({center, rim[std::size_t(k)], rim[std::size_t((k + 1) % 6)]}, 0x20, 0, true, false, false);
+
+      static constexpr double off[3][2] = {{0.0, -2.0}, {1.75, 1.0}, {-1.75, 1.0}};
+      double ex[3][3];
+      for (int k = 0; k < 3; ++k) for (int a = 0; a < 3; ++a) ex[k][a] = p[std::size_t(a)] + (view.right[std::size_t(a)] * off[k][0] + view.down[std::size_t(a)] * off[k][1]) * size;
+      long xy[3]{};
+      PGXP_RotTransPers3Exact(ex, &xy[0], &xy[1], &xy[2]);
+      auto& q = snow_prims_.emplace_back();
+      setPolyGT3(&q); setSemiTrans(&q, 1);
+      const u_char rb = nvS ? u_char(0) : u_char(sf3_lround(std::min(255.0, c0 * wg) * 0.5)), gg = u_char(sf3_lround(std::min(255.0, c0 * wg) * 0.5)), bb = nvS ? u_char(0) : u_char(sf3_lround(std::min(255.0, c0 * 1.04 * wg) * 0.5));
+      setRGB0(&q, rb, gg, bb); setRGB1(&q, rb, gg, bb); setRGB2(&q, rb, gg, bb);
+      setUV3(&q, 32, 0, 60, 48, 4, 48);
+      q.clut = 0; q.tpage = 0x20;
+      setProjected(&q.x0, xy[0]); setProjected(&q.x1, xy[1]); setProjected(&q.x2, xy[2]);
+      addPrim(slot, &q);
       ++snow_drawn;
     }
-    if (static const bool nl = std::getenv("SF3N_NIEVELOG") != nullptr; nl)
+    SetPsyXTexture(&snow_on_, snow_tex_, 64, 64); addPrim(slot, &snow_on_);
+    if (static const bool nl = envC("SF3N_NIEVELOG") != nullptr; nl)
       std::fprintf(log, "NIEVE nivel %.2f juego %d copos %d dibujados %d ojo %.0f,%.0f,%.0f fy %d\n", snow_level_, snow_count_, count, snow_drawn, view.eye[0], view.eye[1], view.eye[2], view.h);
   }
 
@@ -6882,7 +11204,9 @@ class BootWindow {
     for (auto& b : breath_em_) if (std::hypot(b.head[0] - h[0], b.head[1] - h[1], b.head[2] - h[2]) < 60.0) { em = &b; break; }
     if (!em) { breath_em_.push_back({{h[0], h[1], h[2]}}); em = &breath_em_.back(); }
     em->head = {h[0], h[1], h[2]};
-    const bool start = T - em->last_seen > 0.18 && T - em->last_spawn > 0.5;
+
+    static const double gap = std::max(0.5, envInt("SF3N_VAHO_INTERVALO_MS", 2600) / 1000.0);
+    const bool start = T - em->last_seen > 0.18 && T - em->last_spawn > gap;
     em->last_seen = T;
     if (!start || breath_.size() > 400) return;
     em->last_spawn = T;
@@ -6891,8 +11215,8 @@ class BootWindow {
   void spawnBreath(const std::array<double, 3>& c, const std::array<double, 7>& h) {
     const double T = fx_clock_;
     if (!roof_top_.empty() && underRoof(h[0], h[1], h[2], 0.0)) return;
-    if (static const bool vl = std::getenv("SF3N_VAHOLOG") != nullptr; vl) std::fprintf(log, "VAHO bocanada en %.0f,%.0f,%.0f t %.2f\n", h[0], h[1], h[2], T);
-    if (static const bool vl = std::getenv("SF3N_VAHOLOG") != nullptr; vl) std::fprintf(log, "VAHO nace en %.0f,%.0f,%.0f t %.2f\n", c[0], c[1], c[2], T);
+    if (static const bool vl = envC("SF3N_VAHOLOG") != nullptr; vl) std::fprintf(log, "VAHO bocanada en %.0f,%.0f,%.0f t %.2f\n", h[0], h[1], h[2], T);
+    if (static const bool vl = envC("SF3N_VAHOLOG") != nullptr; vl) std::fprintf(log, "VAHO nace en %.0f,%.0f,%.0f t %.2f\n", c[0], c[1], c[2], T);
     (void)c;
     std::array<double, 3> d{h[4], h[5] * 0.4 + 0.12, h[6]};
     const double l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -6904,7 +11228,7 @@ class BootWindow {
     for (int k = 0; k < 4; ++k) {
       const double r1 = double((++seq * 2654435761u) >> 8 & 0xffff) / 65535.0, r2 = double((++seq * 2246822519u) >> 8 & 0xffff) / 65535.0;
       std::array<double, 3> dd{d[0] + (r1 - 0.5) * 0.35, d[1] + (r2 - 0.5) * 0.25, d[2] + (r2 - 0.5) * 0.35};
-      breath_.push_back({mouth, dd, T + k * 0.07, 1.3 + 0.5 * r1, 34.0 + 18.0 * r2, 3.0 + 1.5 * r1, 16.0 + 10.0 * r2, 0.55 + 0.25 * r2, r1 * 6.28});
+      breath_.push_back({mouth, dd, T + k * 0.07, 1.0 + 0.4 * r1, 34.0 + 18.0 * r2, 3.0 + 1.5 * r1, 16.0 + 10.0 * r2, 0.55 + 0.25 * r2, r1 * 6.28});
     }
   }
 
@@ -6915,14 +11239,14 @@ class BootWindow {
     for (std::size_t hi = 0; hi < frame_heads_.size(); ++hi) {
       const auto& h = frame_heads_[hi];
 
-      if (static const bool vl = std::getenv("SF3N_VAHOLOG") != nullptr; vl && hi < frame_head_up_.size() && (render_frame_ % 50) == 0) std::fprintf(log, "VAHO cabeza %.0f,%.0f,%.0f altura %.0f cara.y %.2f\n", h[0], h[1], h[2], frame_head_up_[hi], h[5]);
+      if (static const bool vl = envC("SF3N_VAHOLOG") != nullptr; vl && hi < frame_head_up_.size() && (render_frame_ % 50) == 0) std::fprintf(log, "VAHO cabeza %.0f,%.0f,%.0f altura %.0f cara.y %.2f\n", h[0], h[1], h[2], frame_head_up_[hi], h[5]);
       if (hi < frame_head_up_.size() && frame_head_up_[hi] < 85.0) continue;
       if (std::fabs(h[5]) > 0.7) continue;
       BreathEmitter* em = nullptr;
       for (auto& b : breath_em_) if (std::hypot(b.head[0] - h[0], b.head[1] - h[1], b.head[2] - h[2]) < 60.0) { em = &b; break; }
       if (!em) { breath_em_.push_back({{h[0], h[1], h[2]}}); em = &breath_em_.back(); em->last_spawn = T - double((breath_em_.size() * 977u) % 1000u) / 400.0; }
       em->head = {h[0], h[1], h[2]}; em->last_seen = T;
-      const double period = 2.2 + 1.8 * double(((std::uint32_t(std::lround(em->last_spawn * 1000.0)) + std::uint32_t(breath_em_.size())) * 2654435761u >> 16) % 1000u) / 1000.0;
+      const double period = 2.2 + 1.8 * double(((std::uint32_t(sf3_lround(em->last_spawn * 1000.0)) + std::uint32_t(breath_em_.size())) * 2654435761u >> 16) % 1000u) / 1000.0;
       if (T - em->last_spawn < period || breath_.size() > 400) continue;
       em->last_spawn = T;
       spawnBreath({h[0], h[1], h[2]}, h);
@@ -6986,206 +11310,18 @@ class BootWindow {
     }
   }
   std::uint32_t smoke_rng_ = 0x2468ace1u;
+#include "lanzallamas_juego.inc"
 
-  struct FlameShot { std::array<double, 3> p, v; double t0, last, life, size; bool dead = false; };
-  struct FlameBurst { std::array<double, 3> c, v; double t0, life, s0, s1, seed; int frame; };
-  struct FlameBurn { std::uint64_t id; double until; };
-  std::vector<FlameShot> flame_shots_;
-  std::vector<FlameBurst> flame_bursts_;
-  std::vector<FlameBurn> flame_burns_;
-  double flame_emit_t_ = -1, flame_last_flash_ = -10, flame_pilot_t_ = -10;
-  std::array<double, 3> flame_tip_{}, flame_axis_{0, -1, 0}, flame_fwd_{0, 0, 1};
-  static int flameLevel() { static const int v = std::clamp(xrayCfg("lanzallamas_llamas", "SF3N_LANZALLAMAS_LLAMAS", 1), 0, 2); return v; }
-  double flameRand() { smoke_rng_ = smoke_rng_ * 1664525u + 1013904223u; return double((smoke_rng_ >> 8) & 0xffff) / 65535.0; }
-  static constexpr std::uint16_t kFireTpage = 0x00bc, kFireClut = 0x7ff0;
-
-  void noteFlame(const std::array<double, 3>& c, const Affine& xf, bool flash) {
-    const double T = fx_clock_;
-    if (T < flame_last_flash_) flame_last_flash_ = -10;
-    if (flash) flame_last_flash_ = T;
-    const auto p0 = xf.apply(0, 0, -13), p1 = xf.apply(0, 100, -13);
-    double d[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
-    const double l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    if (l < 1e-6) return;
-    for (auto& x : d) x /= l;
-    flame_axis_ = {d[0], d[1], d[2]};
-    flame_tip_ = {c[0] + d[0] * 6, c[1] + d[1] * 6, c[2] + d[2] * 6};
-    flame_pilot_t_ = T;
-    if (static const bool fl = std::getenv("SF3N_LLAMALOG") != nullptr; fl) std::fprintf(log, "LLAMA t %.3f c %.0f %.0f %.0f eje %.2f %.2f %.2f disparos %zu estallidos %zu\n", T, c[0], c[1], c[2], d[0], d[1], d[2], flame_shots_.size(), flame_bursts_.size());
-
-    if (T - flame_last_flash_ > 0.22) { flame_emit_t_ = -1; return; }
-    const double rate = flameLevel() >= 2 ? 30.0 : 22.0;
-    if (flame_emit_t_ < 0 || T - flame_emit_t_ > 0.2 || T < flame_emit_t_) flame_emit_t_ = T - 1.0 / rate;
-    int n = int((T - flame_emit_t_) * rate);
-    if (n <= 0) return;
-    flame_emit_t_ += n / rate;
-    n = std::min(n, 6);
-    if (flame_shots_.size() > 120) return;
-    for (int k = 0; k < n; ++k) {
-      FlameShot s;
-      s.p = flame_tip_;
-
-      const double up = 450.0 + 150.0 * flameRand(), j = 100.0;
-      for (int i = 0; i < 3; ++i) s.v[std::size_t(i)] = flame_axis_[std::size_t(i)] * up + flame_fwd_[std::size_t(i)] * 1500.0 + (flameRand() - 0.5) * j;
-      s.t0 = T - flameRand() / rate; s.last = s.t0;
-      s.life = 0.75 + 0.15 * flameRand();
-      s.size = 46.0 + 14.0 * flameRand() + 10.0 * flameLevel();
-      flame_shots_.push_back(s);
-    }
-  }
-
-  std::optional<double> flameRayHit(const std::array<double, 3>& a, const std::array<double, 3>& b) {
-    std::optional<double> best;
-    const double mnx = std::min(a[0], b[0]) - 2, mxx = std::max(a[0], b[0]) + 2, mny = std::min(a[1], b[1]) - 2, mxy = std::max(a[1], b[1]) + 2, mnz = std::min(a[2], b[2]) - 2, mxz = std::max(a[2], b[2]) + 2;
-    const double dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
-    for (const auto r : cur().rooms) {
-      if (r >= mis().rooms.size()) continue;
-      for (const auto& sec : mis().rooms[r].sections()) {
-        const auto& bb = sec.bounds;
-        if (mxx < bb.minimum_x || mnx > bb.maximum_x || mxy < bb.minimum_y || mny > bb.maximum_y || mxz < bb.minimum_z || mnz > bb.maximum_z) continue;
-        for (const auto& poly : sec.polygons) {
-          if (!poly.renderable || poly.degenerate) continue;
-          for (unsigned t = 0; t < (poly.quad ? 2u : 1u); ++t) {
-            const auto& A = sec.vertices[poly.vertex_indices[t == 0 ? 0 : 1]];
-            const auto& B = sec.vertices[poly.vertex_indices[t == 0 ? 1 : 3]];
-            const auto& C = sec.vertices[poly.vertex_indices[2]];
-            const double e1x = B.x - A.x, e1y = B.y - A.y, e1z = B.z - A.z, e2x = C.x - A.x, e2y = C.y - A.y, e2z = C.z - A.z;
-            const double px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
-            const double det = e1x * px + e1y * py + e1z * pz;
-            if (std::fabs(det) < 1e-9) continue;
-            const double inv = 1.0 / det;
-            const double tx = a[0] - A.x, ty = a[1] - A.y, tz = a[2] - A.z;
-            const double u = (tx * px + ty * py + tz * pz) * inv;
-            if (u < 0 || u > 1) continue;
-            const double qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
-            const double v = (dx * qx + dy * qy + dz * qz) * inv;
-            if (v < 0 || u + v > 1) continue;
-            const double tt = (e2x * qx + e2y * qy + e2z * qz) * inv;
-            if (tt < 0 || tt > 1) continue;
-            if (!best || tt < *best) best = tt;
-          }
-        }
-      }
-    }
-    return best;
-  }
-  void flameBurst(const std::array<double, 3>& c, double scale) {
-    if (flame_bursts_.size() > 220) return;
-    const double T = fx_clock_;
-    const int n = 4 + int(3 * flameRand()) + flameLevel();
-    for (int k = 0; k < n; ++k) {
-      FlameBurst b;
-      b.c = {c[0] + (flameRand() - 0.5) * 70 * scale, c[1] - flameRand() * 40 * scale, c[2] + (flameRand() - 0.5) * 70 * scale};
-      b.v = {(flameRand() - 0.5) * 260 * scale, -(120 + 220 * flameRand()) * scale, (flameRand() - 0.5) * 260 * scale};
-      b.t0 = T + k * 0.03; b.life = 0.45 + 0.35 * flameRand();
-      b.s0 = (40 + 30 * flameRand()) * scale; b.s1 = (110 + 80 * flameRand()) * scale;
-      b.seed = flameRand() * 6.2832; b.frame = flameRand() < 0.5 ? 0 : 1;
-      flame_bursts_.push_back(b);
-    }
-  }
-
-  void fireQuad(const ViewSetup& view, const std::array<double, 3>& c, double w, double h, double bright, int frame, double rot) {
-    const double depth = view.forward[0] * (c[0] - view.eye[0]) + view.forward[1] * (c[1] - view.eye[1]) + view.forward[2] * (c[2] - view.eye[2]);
-    if (depth < 20.0 || bright < 0.02) return;
-    const double cr = std::cos(rot), sr = std::sin(rot);
-    const double rgt[3] = {view.right[0] * cr + view.down[0] * sr, view.right[1] * cr + view.down[1] * sr, view.right[2] * cr + view.down[2] * sr};
-    const double dwn[3] = {view.down[0] * cr - view.right[0] * sr, view.down[1] * cr - view.right[1] * sr, view.down[2] * cr - view.right[2] * sr};
-    std::array<std::array<double, 3>, 4> q;
-    for (int k = 0; k < 4; ++k) {
-      const double sx = (k & 1) ? w / 2 : -w / 2, sy = (k & 2) ? h / 2 : -h / 2;
-      for (int a = 0; a < 3; ++a) q[std::size_t(k)][std::size_t(a)] = c[std::size_t(a)] + rgt[a] * sx + dwn[a] * sy;
-    }
-    const double u0 = frame ? 32 : 0, u1 = u0 + 31, v0 = 0, v1 = 31;
-    const double col = std::min(255.0, 128.0 * bright);
-    auto mk = [&](int k, double u, double v) { return CV{q[std::size_t(k)][0], q[std::size_t(k)][1], q[std::size_t(k)][2], u, v, col, col, col, depth}; };
-    emitClippedTriangle({mk(0, u0, v0), mk(1, u1, v0), mk(2, u0, v1)}, kFireTpage, kFireClut, true, false, true);
-    emitClippedTriangle({mk(1, u1, v0), mk(3, u1, v1), mk(2, u0, v1)}, kFireTpage, kFireClut, true, false, true);
-  }
-  void drawFlames(const ViewSetup& view) {
-    if (flameLevel() <= 0) return;
-    const double T = fx_clock_;
-    flame_fwd_ = {view.forward[0], view.forward[1] * 0.35, view.forward[2]};
-    { const double l = std::hypot(flame_fwd_[0], flame_fwd_[1], flame_fwd_[2]); if (l > 1e-6) for (auto& x : flame_fwd_) x /= l; }
-
-    if (T - flame_pilot_t_ < 0.15 && T >= flame_pilot_t_) {
-      const int fr = int(T * 14.0) & 1;
-      const double fl = 0.85 + 0.15 * std::sin(T * 31.0) + 0.1 * std::sin(T * 17.0);
-      std::array<double, 3> c1{flame_tip_[0] + flame_axis_[0] * 18, flame_tip_[1] + flame_axis_[1] * 18, flame_tip_[2] + flame_axis_[2] * 18};
-      std::array<double, 3> c2{flame_tip_[0] + flame_axis_[0] * 40, flame_tip_[1] + flame_axis_[1] * 40, flame_tip_[2] + flame_axis_[2] * 40};
-      fireQuad(view, c1, 30 * fl, 46 * fl, 1.3, fr, 0.15 * std::sin(T * 9.0));
-      fireQuad(view, c2, 20 * fl, 34 * fl, 0.9, fr ^ 1, 0.25 * std::sin(T * 7.0));
-    }
-
-    for (auto& s : flame_shots_) {
-      if (s.dead) continue;
-      const double age = T - s.t0;
-      if (age < 0) continue;
-      double dt = std::clamp(T - s.last, 0.0, 0.05);
-      while (dt > 1e-6) {
-        const double h = std::min(dt, 1.0 / 120.0); dt -= h;
-
-        const double k = 1.0 - std::exp(-h * 14.0);
-        for (int i = 0; i < 3; ++i) s.v[std::size_t(i)] += (flame_fwd_[std::size_t(i)] * 4200.0 - s.v[std::size_t(i)]) * k;
-        s.v[1] += 300.0 * h;
-        const std::array<double, 3> np{s.p[0] + s.v[0] * h, s.p[1] + s.v[1] * h, s.p[2] + s.v[2] * h};
-        bool hit = false; std::array<double, 3> hp = np;
-        if (age > 0.03) {
-          if (const auto f = flameRayHit(s.p, np)) { hit = true; for (int i = 0; i < 3; ++i) hp[std::size_t(i)] = s.p[std::size_t(i)] + (np[std::size_t(i)] - s.p[std::size_t(i)]) * *f; }
-
-          if (!hit && age > 0.12)
-            for (const auto& a : cur().actors) {
-              bool cerca = false;
-              for (const auto& pt : a.parts) if (pt && std::hypot(pt->b[0] - np[0], pt->b[1] - np[1], pt->b[2] - np[2]) < 90.0) { cerca = true; break; }
-              if (!cerca) continue;
-              bool holder = false;
-              for (const auto& pt : a.parts) if (pt && std::hypot(pt->b[0] - flame_tip_[0], pt->b[1] - flame_tip_[1], pt->b[2] - flame_tip_[2]) < 260.0) { holder = true; break; }
-              if (holder) continue;
-              hit = true;
-              bool known = false;
-              for (auto& b : flame_burns_) if (b.id == a.id) { b.until = T + 4.0; known = true; }
-              if (!known && flame_burns_.size() < 32) flame_burns_.push_back({a.id, T + 4.0});
-              break;
-            }
-        }
-        if (hit) { if (static const bool fl = std::getenv("SF3N_LLAMALOG") != nullptr; fl) std::fprintf(log, "LLAMA choque edad %.3f en %.0f %.0f %.0f desde %.0f %.0f %.0f punta %.0f %.0f %.0f\n", age, hp[0], hp[1], hp[2], s.p[0], s.p[1], s.p[2], flame_tip_[0], flame_tip_[1], flame_tip_[2]); flameBurst(hp, 1.0); s.dead = true; s.p = hp; break; }
-        s.p = np;
-      }
-      s.last = T;
-      if (!s.dead && age > s.life) { flameBurst(s.p, 0.6); s.dead = true; }
-    }
-    std::erase_if(flame_shots_, [&](const FlameShot& s) { return s.dead || T < s.t0 - 1.0; });
-    for (const auto& s : flame_shots_) {
-      const double age = T - s.t0;
-      if (age < 0) continue;
-      const double u = age / s.life;
-      const double sz = s.size * (1.0 + 1.4 * u);
-      fireQuad(view, s.p, sz, sz, 1.6 * (1.0 - 0.5 * u), int(age * 20.0 + s.size) & 1, age * 3.0 + s.size);
-    }
-
-    std::erase_if(flame_bursts_, [&](const FlameBurst& b) { return T - b.t0 > b.life || T < b.t0 - 1.0; });
-    for (const auto& b : flame_bursts_) {
-      const double age = T - b.t0;
-      if (age < 0) continue;
-      const double u = age / b.life;
-      const std::array<double, 3> c{b.c[0] + b.v[0] * age, b.c[1] + b.v[1] * age - 150.0 * age * age, b.c[2] + b.v[2] * age};
-      const double sz = b.s0 + (b.s1 - b.s0) * std::sqrt(u);
-      fireQuad(view, c, sz, sz, 1.7 * std::min(1.0, age / 0.05) * (1.0 - u), b.frame ^ (int(age * 12.0) & 1), b.seed + age * 1.5);
-    }
-
-    std::erase_if(flame_burns_, [&](const FlameBurn& b) { return T > b.until || T < b.until - 10.0; });
-    for (const auto& br : flame_burns_)
-      for (const auto& a : cur().actors) {
-        if (a.id != br.id) continue;
-        const double fade = std::min(1.0, (br.until - T) / 1.0);
-        int k = 0;
-        for (const auto& pt : a.parts) {
-          if (!pt || (k++ % 2)) continue;
-          const double ph = T * 9.0 + k * 1.7;
-          const std::array<double, 3> c{pt->b[0], pt->b[1] - 30.0 - 10.0 * std::sin(ph), pt->b[2]};
-          fireQuad(view, c, 70 + 15 * std::sin(ph * 1.3), 95 + 20 * std::sin(ph), 1.2 * fade, (int(T * 12.0) + k) & 1, 0.2 * std::sin(ph));
-        }
-      }
-  }
+#ifdef SF3_MULTIJUGADOR
+#include "girdeux_juego.inc"
+#include "demo_juego.inc"
+#else
+  void girDibuja(const ViewSetup&) {}
+ public:
+  bool girPuesto() const { return false; } bool popGirBum(double*) { return false; } const std::vector<GirFuego>& girFuegos() const { static const std::vector<GirFuego> v; return v; }
+ private:
+  void girLuz() {}
+#endif
 
   void drawSmoke(const ViewSetup& view) {
     if (smoke_.empty()) return;
@@ -7218,24 +11354,24 @@ class BootWindow {
   }
 
   void drawEffects(const ViewSetup& view) {
-    if (static const bool hf = std::getenv("SF3N_HIDEFX") != nullptr; hf) return;
+    if (static const bool hf = envC("SF3N_HIDEFX") != nullptr; hf) return;
     auto depthOf = [&](const std::array<double, 3>& w) {
       return view.forward[0] * (w[0] - view.eye[0]) + view.forward[1] * (w[1] - view.eye[1]) + view.forward[2] * (w[2] - view.eye[2]);
     };
     auto rgb = [](std::uint32_t c, int ch) { return double((c >> (8 * ch)) & 0xff); };
-    static const int skipAbr = std::getenv("SF3N_FXSKIP_ABR") ? std::atoi(std::getenv("SF3N_FXSKIP_ABR")) : -1;
+    static const int skipAbr = envC("SF3N_FXSKIP_ABR") ? std::atoi(envC("SF3N_FXSKIP_ABR")) : -1;
 
     const std::vector<EffectPrim>* glows = nullptr;
     {
       const auto& tgt = (rprev_ && alpha_ < 0.5) ? rprev_ : rcur_;
-      static const bool viejo = std::getenv("SF3N_BRILLOS_NUEVOS") != nullptr;
+      static const bool viejo = envC("SF3N_BRILLOS_NUEVOS") != nullptr;
       if (tgt && !viejo)
         for (auto it = glow_hist_.rbegin(); it != glow_hist_.rend(); ++it)
           if (it->cam.eye == tgt->camera.eye && it->cam.rot == tgt->camera.rot) { glows = &it->prims; break; }
-      if (static const bool ll = std::getenv("SF3N_LUZLOG") != nullptr; ll) { static long ok = 0, no = 0; (glows ? ok : no)++; if ((ok + no) % 50 == 0) std::fprintf(log, "brillos sincronizados %ld, sin cuadro %ld\n", ok, no); }
+      if (static const bool ll = envC("SF3N_LUZLOG") != nullptr; ll) { static long ok = 0, no = 0; (glows ? ok : no)++; if ((ok + no) % 50 == 0) std::fprintf(log, "brillos sincronizados %ld, sin cuadro %ld\n", ok, no); }
       if (!glows && !glow_hist_.empty()) glows = &glow_hist_.back().prims;
     }
-    if (static const bool lm = std::getenv("SF3N_LUZMED") != nullptr; lm) {
+    if (static const bool lm = envC("SF3N_LUZMED") != nullptr; lm) {
       int k4 = 0, k01 = 0; for (const auto& e : effects_) { if (e.kind == 4) ++k4; if (e.kind <= 1 && (e.cmd & 2) && ((e.tpage >> 5) & 3) == 1) ++k01; }
       std::fprintf(log, "CUADRO efectos %zu (brillos-luz suman %d, k4 %d) brillos del cuadro %zu sinc %d alpha %.2f\n", effects_.size(), k01, k4, glows ? glows->size() : 0, int(glows != nullptr), alpha_);
     }
@@ -7245,7 +11381,12 @@ class BootWindow {
     if (glows) fxAll.insert(fxAll.end(), glows->begin(), glows->end());
     for (const auto& e : fxAll) {
       if (skipAbr >= 0 && (e.cmd & 2) && ((e.tpage >> 5) & 3) == skipAbr) continue;
-      if (static const bool fpl = std::getenv("SF3N_FXPOSLOG") != nullptr; fpl) {
+      if (static const long long fxl = envC("SF3N_FXLOG") ? std::atoll(envC("SF3N_FXLOG")) : -1; fxl >= 0 && (long long)render_frame_ >= fxl && (long long)render_frame_ < fxl + 12) {
+        std::fprintf(log, "FXLOG cuadro %llu kind %d n %d cmd %02x tp %04x clut %04x col %06x uv %04x %04x %04x %04x prof", (unsigned long long)render_frame_, int(e.kind), int(e.n), unsigned(e.cmd), unsigned(e.tpage), unsigned(e.clut), unsigned(e.col[0] & 0xffffff), unsigned(e.uv[0]), unsigned(e.uv[1]), unsigned(e.uv[2]), unsigned(e.uv[3]));
+        for (int k = 0; k < (e.kind == 1 ? 4 : e.kind == 2 ? 2 : 3); ++k) std::fprintf(log, " %.0f", depthOf(e.w[std::size_t(k)]));
+        std::fprintf(log, " w0 %.0f %.0f %.0f\n", e.w[0][0], e.w[0][1], e.w[0][2]);
+      }
+      if (static const bool fpl = envC("SF3N_FXPOSLOG") != nullptr; fpl) {
         const int r = int(e.col[0] & 0xff), g = int((e.col[0] >> 8) & 0xff), b = int((e.col[0] >> 16) & 0xff);
         if (r > 120 && g > 30 && g < 170 && b < 80) {
           const auto& w = e.w[0]; double c[3];
@@ -7254,9 +11395,9 @@ class BootWindow {
         }
       }
 
-      static const bool keepBlobs = std::getenv("SF3N_BLOBS") && std::atoi(std::getenv("SF3N_BLOBS")) != 0;
-      static const bool logBlobs = std::getenv("SF3N_BLOBLOG") != nullptr;
-      if (!keepBlobs && shadows_mode_ && (e.cmd & 2) && ((e.tpage >> 5) & 3) == 2 && e.kind == 1 && (e.cmd & 4) && e.clut == 0x78f0 && (e.tpage & 0x1ff) == 0x15f &&
+      static const bool keepBlobs = envC("SF3N_BLOBS") && std::atoi(envC("SF3N_BLOBS")) != 0;
+      static const bool logBlobs = envC("SF3N_BLOBLOG") != nullptr;
+      if (!keepBlobs && sombrasActivas() && (e.cmd & 2) && ((e.tpage >> 5) & 3) == 2 && e.kind == 1 && (e.cmd & 4) && e.clut == 0x78f0 && (e.tpage & 0x1ff) == 0x15f &&
           (e.col[0] & 0xff) == ((e.col[0] >> 8) & 0xff) && (e.col[0] & 0xff) == ((e.col[0] >> 16) & 0xff) && !frame_casters_.empty()) {
         double cx = 0, cy = 0, cz = 0; const int nv = e.kind == 1 ? 4 : 3;
         for (int k = 0; k < nv; ++k) { cx += e.w[std::size_t(k)][0]; cy += e.w[std::size_t(k)][1]; cz += e.w[std::size_t(k)][2]; }
@@ -7272,7 +11413,7 @@ class BootWindow {
       }
       const bool semi = e.cmd & 2;
       const bool raw = e.cmd & 1;
-      if (static const bool vl = std::getenv("SF3N_VAHOLOG") != nullptr; vl && e.kind <= 1) {
+      if (static const bool vl = envC("SF3N_VAHOLOG") != nullptr; vl && e.kind <= 1) {
         const int nv = e.kind == 1 ? 4 : 3; double c[3] = {0, 0, 0}, ext = 0;
         for (int k = 0; k < nv; ++k) for (int a = 0; a < 3; ++a) c[a] += e.w[std::size_t(k)][std::size_t(a)] / nv;
         for (int k = 0; k < nv; ++k) ext = std::max(ext, std::hypot(e.w[std::size_t(k)][0] - c[0], e.w[std::size_t(k)][1] - c[1], e.w[std::size_t(k)][2] - c[2]));
@@ -7291,7 +11432,7 @@ class BootWindow {
         for (const auto& h : frame_heads_)
           if (ext < 40.0 && std::hypot(c[0] - h[0], c[1] - h[1], c[2] - h[2]) < h[3] * 2.5 + 45.0) {
             breath = true;
-            if (static const bool vl = std::getenv("SF3N_VAHOLOG") != nullptr; vl) std::fprintf(log, "VAHO efecto cmd %02x tp %04x col %06x ext %.0f dist %.0f cabeza %.0f,%.0f,%.0f mision %s\n", unsigned(e.cmd), unsigned(e.tpage), unsigned(e.col[0] & 0xffffff), ext, std::hypot(c[0] - h[0], c[1] - h[1], c[2] - h[2]), h[0], h[1], h[2], mis().name.c_str());
+            if (static const bool vl = envC("SF3N_VAHOLOG") != nullptr; vl) std::fprintf(log, "VAHO efecto cmd %02x tp %04x col %06x ext %.0f dist %.0f cabeza %.0f,%.0f,%.0f mision %s\n", unsigned(e.cmd), unsigned(e.tpage), unsigned(e.col[0] & 0xffffff), ext, std::hypot(c[0] - h[0], c[1] - h[1], c[2] - h[2]), h[0], h[1], h[2], mis().name.c_str());
             static const int vaho = envInt("SF3N_VAHO", 1);
             if (vaho >= 1) { noteBreath({c[0], c[1], c[2]}, h); }
             break;
@@ -7322,7 +11463,7 @@ class BootWindow {
         const double da = depthOf(e.w[0]), db = depthOf(e.w[1]);
         if (da < near_z || db < near_z) continue;
 
-        if (static const bool l2d = std::getenv("SF3N_LINEAS_2D") != nullptr; !l2d) {
+        if (static const bool l2d = envC("SF3N_LINEAS_2D") != nullptr; !l2d) {
           const auto& A = e.w[0]; const auto& B = e.w[1];
           const double d[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]};
 
@@ -7345,7 +11486,7 @@ class BootWindow {
         SVECTOR sv[2];
         long xy[2]{}, dq{}, fl{};
         for (int i = 0; i < 2; ++i) {
-          sv[i] = SVECTOR{short(std::lround(e.w[std::size_t(i)][0])), short(std::lround(e.w[std::size_t(i)][1])), short(std::lround(e.w[std::size_t(i)][2])), 0};
+          sv[i] = SVECTOR{short(sf3_lround(e.w[std::size_t(i)][0])), short(sf3_lround(e.w[std::size_t(i)][1])), short(sf3_lround(e.w[std::size_t(i)][2])), 0};
           PGXP_VectorRegister(&sv[i], e.w[std::size_t(i)].data());
         }
         int ixy[2]{}; long idq{}, ifl{};
@@ -7379,7 +11520,7 @@ class BootWindow {
           if (z <= 1.0) continue;
           for (int a = 0; a < 3; ++a) c[std::size_t(a)] = view.eye[std::size_t(a)] + view.right[std::size_t(a)] * x * e.ghost + view.down[std::size_t(a)] * y * e.ghost_y + view.forward[std::size_t(a)] * z;
         }
-        if (static const bool lm = std::getenv("SF3N_LUZMED") != nullptr; lm && e.size_w > 0) {
+        if (static const bool lm = envC("SF3N_LUZMED") != nullptr; lm && e.size_w > 0) {
           const double d[3] = {c[0] - view.eye[0], c[1] - view.eye[1], c[2] - view.eye[2]};
           const double x = view.right[0] * d[0] + view.right[1] * d[1] + view.right[2] * d[2], y = view.down[0] * d[0] + view.down[1] * d[1] + view.down[2] * d[2], z = view.forward[0] * d[0] + view.forward[1] * d[1] + view.forward[2] * d[2];
           const double dw[3] = {e.w[0][0] - view.eye[0], e.w[0][1] - view.eye[1], e.w[0][2] - view.eye[2]};
@@ -7444,7 +11585,7 @@ class BootWindow {
     return std::uint16_t((p + 1) * 1024 + (tpage & 0x1e0u));
   }
 
-  static bool noFogTest() { static const bool v = std::getenv("SF3N_PRUEBA_SIN_NIEBLA") != nullptr; return v; }
+  static bool noFogTest() { static const bool v = envC("SF3N_PRUEBA_SIN_NIEBLA") != nullptr; return v; }
   double fogFactor(double depth) const {
     if (noFogTest() || !(cur().fog_far > cur().fog_near && cur().fog_near > 0)) return 1.0;
     return std::clamp((cur().fog_far + fog_shift_ - depth) / (cur().fog_far - cur().fog_near), 0.0, 1.0);
@@ -7514,7 +11655,7 @@ class BootWindow {
           if (va >= verts.size() || vb >= verts.size() || vparts[va] == vparts[vb]) continue;
           nb[va][std::uint16_t(vparts[vb])]++;
         }
-      static const double wv = std::getenv("SF3N_PIEL") ? std::atof(std::getenv("SF3N_PIEL")) : 0.3;
+      static const double wv = envC("SF3N_PIEL") ? std::atof(envC("SF3N_PIEL")) : 0.3;
       for (std::size_t vi = 0; vi < verts.size(); ++vi) {
         if (nb[vi].empty() || vparts[vi] >= parts.size()) continue;
         int best = 0; std::uint16_t op = 0;
@@ -7545,9 +11686,9 @@ class BootWindow {
   std::map<std::size_t, std::map<std::uint32_t, std::pair<int, int>>> uv_off_memo_;
   void drawModels(double alpha, const ViewSetup& view) {
     if (static const void* lastMis = nullptr; lastMis != static_cast<const void*>(&mis())) { lastMis = &mis(); uv_off_memo_.clear(); }
-    if (static const bool nd = std::getenv("SF3N_NODEPTHLOG") != nullptr; nd && render_frame_ % 10 == 0) { std::fprintf(log, "SINPROF %llu conprof %llu planos %llu\n", ::g_noDepthTris, ::g_depthTris, ::g_flatTris); }
-    if (static const bool sk = std::getenv("SF3N_SKINLOG") != nullptr; sk && render_frame_ % 30 == 0) std::fprintf(log, "PIEL usados %llu rechazados %llu\n", (unsigned long long)skin_used_, (unsigned long long)skin_refused_);
-    if (static const bool tl = std::getenv("SF3N_TEXAMBIG") != nullptr; tl && render_frame_ % 30 == 0) std::fprintf(log, "TEXAMBIG %llu\n", (unsigned long long)tex_ambig_);
+    if (static const bool nd = envC("SF3N_NODEPTHLOG") != nullptr; nd && render_frame_ % 10 == 0) { std::fprintf(log, "SINPROF %llu conprof %llu planos %llu\n", ::g_noDepthTris, ::g_depthTris, ::g_flatTris); }
+    if (static const bool sk = envC("SF3N_SKINLOG") != nullptr; sk && render_frame_ % 30 == 0) std::fprintf(log, "PIEL usados %llu rechazados %llu\n", (unsigned long long)skin_used_, (unsigned long long)skin_refused_);
+    if (static const bool tl = envC("SF3N_TEXAMBIG") != nullptr; tl && render_frame_ % 30 == 0) std::fprintf(log, "TEXAMBIG %llu\n", (unsigned long long)tex_ambig_);
     frame_casters_.clear();
     frame_heads_.clear(); frame_head_up_.clear();
     if (!xray_actors_ && ++render_frame_ % 600 == 0)
@@ -7566,11 +11707,11 @@ class BootWindow {
 
     for (const auto& actor : cur().actors) {
       if (xray_world_ || nv_age_ < 0) break;
-      if (static const bool ha = std::getenv("SF3N_HIDEACT") != nullptr; ha) continue;
-      if (static const char* so = std::getenv("SF3N_SOLO"); so && mis().models[actor.model].name.find(so) == std::string::npos) continue;
-      if (static const bool ln = std::getenv("SF3N_ACTNAMES") != nullptr; ln && render_frame_ % 20 == 0) std::fprintf(log, "ACT %s id %llu\n", mis().models[actor.model].name.c_str(), (unsigned long long)actor.id);
+      if (static const bool ha = envC("SF3N_HIDEACT") != nullptr; ha) continue;
+      if (static const char* so = envC("SF3N_SOLO"); so && mis().models[actor.model].name.find(so) == std::string::npos) continue;
+      if (static const bool ln = envC("SF3N_ACTNAMES") != nullptr; ln && render_frame_ % 20 == 0) { const Affine* ra = rootOf(actor); std::fprintf(log, "ACT %s id %llu raiz %.0f %.0f %.0f ojo %.0f %.0f %.0f\n", mis().models[actor.model].name.c_str(), (unsigned long long)actor.id, ra ? ra->b[0] : 0.0, ra ? ra->b[1] : 0.0, ra ? ra->b[2] : 0.0, view.eye[0], view.eye[1], view.eye[2]); }
       const ActorPose* before = actor.prev >= 0 && std::size_t(actor.prev) < prv().actors.size() ? &prv().actors[std::size_t(actor.prev)] : nullptr;
-      if (static const bool jl = std::getenv("SF3N_EMPAREJALOG") != nullptr; jl && before) {
+      if (static const bool jl = envC("SF3N_EMPAREJALOG") != nullptr; jl && before) {
         const Affine* r1 = rootOf(actor); const Affine* r0 = rootOf(*before);
         if (r1 && r0) {
           const double d = std::sqrt(dist2(*r0, *r1));
@@ -7582,13 +11723,14 @@ class BootWindow {
       }
       const auto* hmd = std::get_if<sf::assets::HmdModel>(&mis().models[actor.model].geometry);
       if (!hmd) continue;
+      const bool dmed = !xray_; const auto dt0 = PortClock::now();
       const auto& parts = hmd->parts();
       std::vector<std::optional<Affine>> xf(parts.size());
       for (std::size_t pi = 0; pi < parts.size() && pi < actor.parts.size(); ++pi) {
         if (!actor.parts[pi]) continue;
         const Affine* prev = before && pi < before->parts.size() && before->parts[pi] ? &*before->parts[pi] : nullptr;
         xf[pi] = prev ? lerp(*prev, *actor.parts[pi], alpha) : *actor.parts[pi];
-        if (static const bool rl = std::getenv("SF3N_ROTLOG") != nullptr; rl && prev) {
+        if (static const bool rl = envC("SF3N_ROTLOG") != nullptr; rl && prev) {
           auto det = [](const Affine& m) { const auto& A = m.a; return A[0] * (A[4] * A[8] - A[5] * A[7]) - A[1] * (A[3] * A[8] - A[5] * A[6]) + A[2] * (A[3] * A[7] - A[4] * A[6]); };
           const double d0 = det(*prev), d1 = det(*actor.parts[pi]), dm = det(lerp(*prev, *actor.parts[pi], 0.5));
           const double ref = std::cbrt(std::fabs(d0 * d1)) ;
@@ -7609,6 +11751,7 @@ class BootWindow {
         const Light& L = pi < actor.lights.size() ? actor.lights[pi] : Light{};
         vert_colors_[vi] = vi < normals.size() ? shade(L, normals[vi].x, normals[vi].y, normals[vi].z, 255.0) : std::array<double, 3>{128, 128, 128};
       }
+      const auto dt1 = PortClock::now(); if (dmed) g_reparto.pm[0] += portMs(dt0, dt1);
 
       feet_pull_ = 0;
       if (static const int maxSink = std::clamp(xrayCfg("pies_hundidos", "SF3N_PIES_SUELO", 12), 0, 200); maxSink > 0) {
@@ -7624,11 +11767,12 @@ class BootWindow {
             const double sink = world_verts_[vi][1] - *fl;
             if (sink > lift && sink <= double(maxSink)) lift = sink;
           }
-          if (static const bool pl = std::getenv("SF3N_PIESLOG") != nullptr; pl && (render_frame_ % 25) == 0) std::fprintf(log, "PIES %s bajo %.0f v%zu sube %.1f\n", mis().models[actor.model].name.c_str(), low, lv, lift);
+          if (static const bool pl = envC("SF3N_PIESLOG") != nullptr; pl && (render_frame_ % 25) == 0) std::fprintf(log, "PIES %s bajo %.0f v%zu sube %.1f\n", mis().models[actor.model].name.c_str(), low, lv, lift);
 
           feet_pull_ = lift; feet_low_ = low;
         }
       }
+      const auto dt2 = PortClock::now(); if (dmed) g_reparto.pm[1] += portMs(dt1, dt2);
       {
         double hx = 0, hy = 0, hz = 0, mnY = 1e18, mxY = -1e18; int hn = 0;
         for (std::size_t vi = 0; vi < verts.size(); ++vi) if (part_ok_[vi] && vparts[vi] == 0) { const auto& w = world_verts_[vi]; hx += w[0]; hy += w[1]; hz += w[2]; mnY = std::min(mnY, w[1]); mxY = std::max(mxY, w[1]); ++hn; }
@@ -7641,8 +11785,8 @@ class BootWindow {
           frame_head_up_.push_back(feetY - hy / hn);
         }
       }
-      if (static const bool skin = std::getenv("SF3N_PIEL_SUAVE") != nullptr; skin) skinJoints(*hmd, actor.model, xf);
-      if (static const bool ms = std::getenv("SF3N_MODELSTAT") != nullptr; ms) {
+      if (static const bool skin = envC("SF3N_PIEL_SUAVE") != nullptr; skin) skinJoints(*hmd, actor.model, xf);
+      if (static const bool ms = envC("SF3N_MODELSTAT") != nullptr; ms) {
         static std::set<std::size_t> done;
         if (!done.count(actor.model) && std::all_of(part_ok_.begin(), part_ok_.end(), [](unsigned char c) { return c != 0; })) {
           done.insert(actor.model);
@@ -7651,7 +11795,7 @@ class BootWindow {
             const auto a = vparts[tri.vertex_indices[0]], b = vparts[tri.vertex_indices[1]], c = vparts[tri.vertex_indices[2]];
             if (a != b || b != c) ++cross;
           }
-          std::size_t close = 0, closeParts = 0;
+          std::size_t close = 0;
           std::map<std::pair<int, int>, int> pp;
           for (std::size_t i = 0; i < verts.size(); ++i)
             for (std::size_t j = i + 1; j < verts.size(); ++j) {
@@ -7666,12 +11810,13 @@ class BootWindow {
           for (std::size_t pi = 0; pi < parts.size(); ++pi) std::fprintf(log, "  pieza %zu verts %u\n", pi, parts[pi].vertex_count);
         }
       }
-      if (static const bool info = std::getenv("SF3N_MODELINFO") != nullptr; info && render_frame_ % 15 == 0) {
+      if (static const bool info = envC("SF3N_MODELINFO") != nullptr; info && render_frame_ % 15 == 0) {
         double sr = 0, sn = 0; int k = 0;
         for (std::size_t vi = 0; vi < verts.size(); ++vi) if (part_ok_[vi]) { sr += vert_colors_[vi][0]; ++k; if (vi < normals.size()) sn += std::sqrt(double(normals[vi].x) * normals[vi].x + double(normals[vi].y) * normals[vi].y + double(normals[vi].z) * normals[vi].z); }
         std::fprintf(log, "actor %s media R %.0f |n| %.0f\n", mis().models[actor.model].name.c_str(), k ? sr / k : 0.0, k ? sn / k : 0.0);
       }
-      if (shadows_mode_ && !xray_actors_ && !xf.empty() && xf[0]) {
+      const auto dt3 = PortClock::now(); if (dmed) g_reparto.pm[0] += portMs(dt2, dt3);
+      if (sombrasActivas() && !xray_actors_ && !xf.empty() && xf[0]) {
         const std::size_t before = frame_casters_.size();
         actorShadow(actor, *hmd, *xf[0], view);
 
@@ -7681,6 +11826,7 @@ class BootWindow {
             if (xf[pi] && parts[pi].name.find("Han") != std::string::npos) frame_casters_.back().joints.push_back({xf[pi]->b[0], xf[pi]->b[1], xf[pi]->b[2]});
         }
       }
+      const auto dt4 = PortClock::now(); if (dmed) g_reparto.pm[4] += portMs(dt3, dt4);
       const bool haveSxy = actor.vertex_sxy.size() == verts.size();
 
       auto findReal = [&](const sf::assets::HmdTriangle& tri) -> const TriTex* {
@@ -7688,7 +11834,7 @@ class BootWindow {
         const auto s0 = actor.vertex_sxy[tri.vertex_indices[0]], s1 = actor.vertex_sxy[tri.vertex_indices[1]], s2 = actor.vertex_sxy[tri.vertex_indices[2]];
         if (!s0 || !s1 || !s2) return nullptr;
 
-        static const bool noFix = std::getenv("SF3N_SIN_ARREGLO_TEX") != nullptr;
+        static const bool noFix = envC("SF3N_SIN_ARREGLO_TEX") != nullptr;
         if (!noFix && (s0 == s1 || s1 == s2 || s0 == s2)) { ++tex_ambig_; return nullptr; }
         const auto key = triKey(s0, s1, s2);
         for (std::size_t m = tritex_.size(); m-- > 0;)
@@ -7699,11 +11845,17 @@ class BootWindow {
           }
         return nullptr;
       };
+
+      const auto& htris = hmd->triangles();
+      static const bool sinMemoTri = envC("SF3N_PORT_SIN_MEMO_TRI") != nullptr;
+      port_real_.assign(htris.size(), nullptr);
+      if (!sinMemoTri && haveSxy && !tritex_.empty()) for (std::size_t i = 0; i < htris.size(); ++i) port_real_[i] = findReal(htris[i]);
+      auto realOf = [&](const sf::assets::HmdTriangle& tri) -> const TriTex* { return sinMemoTri ? findReal(tri) : port_real_[std::size_t(&tri - htris.data())]; };
       std::map<std::uint32_t, std::map<std::uint32_t, int>> votes;
       std::map<std::uint32_t, std::map<std::uint32_t, int>> uvVotes;
       if (haveSxy && !tritex_.empty())
-        for (const auto& tri : hmd->triangles())
-          if (const auto* r = findReal(tri)) {
+        for (const auto& tri : htris)
+          if (const auto* r = realOf(tri)) {
             votes[(std::uint32_t(tri.texture_page & 0x1ff) << 16) | tri.clut][(std::uint32_t(r->orig_tpage) << 16) | r->clut]++;
             if (r->moved) continue;
             int du = 999, dv = 999; bool ok = true;
@@ -7744,21 +11896,21 @@ class BootWindow {
 
       const VCopy* actorCopy = nullptr;
       if (haveSxy && !tritex_.empty())
-        for (const auto& tri : hmd->triangles())
-          if (const auto* r = findReal(tri); r && r->moved) { actorCopy = &r->copy; break; }
+        for (const auto& tri : htris)
+          if (const auto* r = realOf(tri); r && r->moved) { actorCopy = &r->copy; break; }
 
       bool actorSemi = false;
       if (haveSxy && !tritex_.empty()) {
         int nSemi = 0, nAll = 0;
-        for (const auto& tri : hmd->triangles()) if (const auto* r = findReal(tri)) { ++nAll; nSemi += r->semi; }
+        for (const auto& tri : htris) if (const auto* r = realOf(tri)) { ++nAll; nSemi += r->semi; }
         actorSemi = nAll > 0 && nSemi * 2 > nAll;
-        if (static const bool sl = std::getenv("SF3N_SEMILOG") != nullptr; sl && nSemi) std::fprintf(log, "semi %s %d/%d\n", mission_->models[actor.model].name.c_str(), nSemi, nAll);
+        if (static const bool sl = envC("SF3N_SEMILOG") != nullptr; sl && nSemi) std::fprintf(log, "semi %s %d/%d\n", mission_->models[actor.model].name.c_str(), nSemi, nAll);
       }
 
       auto& memo = tex_memo_[actor.id];
       memo.last_frame = render_frame_;
       if (actorCopy) { memo.has_copy = true; memo.copy = *actorCopy; }
-      if (static const bool fl = std::getenv("SF3N_FACELOG") != nullptr; fl) {
+      if (static const bool fl = envC("SF3N_FACELOG") != nullptr; fl) {
         static std::set<std::string> seenFace;
         char k[200];
         std::snprintf(k, sizeof k, "CARA %s %s src %d,%d %dx%d -> %d,%d", mission_->name.c_str(), mission_->models[actor.model].name.c_str(),
@@ -7767,17 +11919,19 @@ class BootWindow {
       }
       if (memo.tris.size() != hmd->triangles().size()) memo.tris.assign(hmd->triangles().size(), TexMemo{});
       if (memo.wound.size() != verts.size()) memo.wound.assign(verts.size(), 0u);
+      const auto dt5 = PortClock::now(); if (dmed) g_reparto.pm[2] += portMs(dt4, dt5);
+      struct PortFin { bool on; PortClock::time_point t; ~PortFin() { if (on) g_reparto.pm[3] += portMs(t, PortClock::now()); } } portFin{dmed, dt5};
       std::size_t ti = 0;
-      for (const auto& tri : hmd->triangles()) {
+      for (const auto& tri : htris) {
         auto& tm = memo.tris[ti++];
         std::array<CV, 3> cv;
         bool ok = true;
         std::uint16_t triTpage = tri.texture_page, triClut = tri.clut;
-        const TriTex* real = findReal(tri);
+        const TriTex* real = realOf(tri);
 
         const auto offIt = uvOff.find((std::uint32_t(tri.texture_page & 0x1ff) << 16) | tri.clut);
         const int odu = offIt != uvOff.end() ? offIt->second.first : 0, odv = offIt != uvOff.end() ? offIt->second.second : 0;
-        static const bool texLista = std::getenv("SF3N_TEX_LISTA") != nullptr;
+        static const bool texLista = envC("SF3N_TEX_LISTA") != nullptr;
         if (real && !real->moved && !texLista) {
           bool same = true;
           for (int c = 0; c < 3 && same; ++c) {
@@ -7823,7 +11977,7 @@ class BootWindow {
         {
           {
             if (real) {
-              static const bool tl = std::getenv("SF3N_TRITEXLOG") != nullptr;
+              static const bool tl = envC("SF3N_TRITEXLOG") != nullptr;
               if (tl) { ++tt_hit_; if (real->clut != tri.clut || (real->tpage & 0x1ff) != (tri.texture_page & 0x1ff)) { ++tt_diff_; if (tt_diff_ < 40) std::fprintf(stderr, "tritex dif clut %04x->%04x tp %04x->%04x\n", tri.clut, real->clut, tri.texture_page, real->tpage); } }
               triTpage = real->tpage; triClut = real->clut;
             } else if (tl0_) ++tt_miss_;
@@ -7836,8 +11990,8 @@ class BootWindow {
           if (vi >= verts.size() || !part_ok_[vi]) { ok = false; break; }
           const auto& w = world_verts_[vi];
           std::array<double, 3> col = vert_colors_[vi];
-          static const bool noWound = std::getenv("SF3N_NOWOUND") != nullptr;
-          if (static const bool cl = std::getenv("SF3N_COLLOG") != nullptr; cl && real && c == 0 && field_no_ + 3 >= std::uint64_t(std::atoll(std::getenv("SF3N_COLLOG")))) {
+          static const bool noWound = envC("SF3N_NOWOUND") != nullptr;
+          if (static const bool cl = envC("SF3N_COLLOG") != nullptr; cl && real && c == 0 && field_no_ + 3 >= std::uint64_t(std::atoll(envC("SF3N_COLLOG")))) {
             const auto sv = actor.vertex_sxy[vi];
             for (int k = 0; k < 3; ++k) if (real->uv[std::size_t(k)].first == sv) { const auto pc = real->col[std::size_t(k)]; std::fprintf(log, "COLCMP %s pc %d %d %d pc_calc %.0f %.0f %.0f\n", mis().models[actor.model].name.c_str(), int(pc & 0xff), int((pc >> 8) & 0xff), int((pc >> 16) & 0xff), col[0], col[1], col[2]); break; }
           }
@@ -7879,10 +12033,10 @@ class BootWindow {
             for (int c = 0; c < 3; ++c) { cv[std::size_t(c)].u = double(uv3[std::size_t(c)] & 0xff); cv[std::size_t(c)].v = double(uv3[std::size_t(c)] >> 8); }
           }
         }
-        if (static const long long pd = std::getenv("SF3N_PAGEDBG") ? std::atoll(std::getenv("SF3N_PAGEDBG")) : -1; pd >= 0 && ok && (triTpage & 0xf) == unsigned(pd & 0xf) && !((triTpage >> 4) & 1) && render_frame_ % 4 == 0)
+        if (static const long long pd = envC("SF3N_PAGEDBG") ? std::atoll(envC("SF3N_PAGEDBG")) : -1; pd >= 0 && ok && (triTpage & 0xf) == unsigned(pd & 0xf) && !((triTpage >> 4) & 1) && render_frame_ % 4 == 0)
           std::fprintf(log, "PAGINA campo %llu %s id %llu tri %zu %s tp %04x clut %04x modelo tp %04x clut %04x uv %d,%d %d,%d %d,%d\n", (unsigned long long)field_no_, mis().models[actor.model].name.c_str(), (unsigned long long)actor.id, ti - 1, real ? "real" : useMemo ? "memo" : "remap", triTpage, triClut, tri.texture_page, tri.clut, int(cv[0].u), int(cv[0].v), int(cv[1].u), int(cv[1].v), int(cv[2].u), int(cv[2].v));
 
-        static const bool cullActors = std::getenv("SF3N_DOS_CARAS") == nullptr;
+        static const bool cullActors = envC("SF3N_DOS_CARAS") == nullptr;
         if (ok && nv_flat_) {
 
           static const double nvc[5][3] = {{72, 255, 0}, {0, 220, 150}, {0, 165, 171}, {7, 104, 149}, {5, 26, 98}};
@@ -7906,6 +12060,7 @@ class BootWindow {
       }
     }
 
+    port_obj_t0_ = PortClock::now();
     for (const auto& obj : cur().objects) {
       if (nv_flat_ && xray_actors_) break;
       if (xray_world_ || xray_actors_) {
@@ -7916,11 +12071,11 @@ class BootWindow {
             if (std::hypot(obj.xf.b[0] - h[0], obj.xf.b[1] - h[1], obj.xf.b[2] - h[2]) < 60.0) { held = true; break; }
         if (xray_actors_ != held) continue;
       }
-      if (static const bool ho = std::getenv("SF3N_HIDEOBJ") != nullptr; ho) continue;
-      if (const char* hn = std::getenv("SF3N_HIDEOBJNOMBRE"); hn && mis().models[obj.model].name.rfind(hn, 0) == 0) continue;
+      if (static const bool ho = envC("SF3N_HIDEOBJ") != nullptr; ho) continue;
+      if (const char* hn = envC("SF3N_HIDEOBJNOMBRE"); hn && mis().models[obj.model].name.rfind(hn, 0) == 0) continue;
       Affine xf = obj.xf;
       if (obj.prev >= 0 && std::size_t(obj.prev) < prv().objects.size()) xf = lerp(prv().objects[std::size_t(obj.prev)].xf, obj.xf, alpha);
-      if (const char* odl = std::getenv("SF3N_OBJDRAWLOG"); odl && mis().models[obj.model].name.rfind(odl, 0) == 0) {
+      if (const char* odl = envC("SF3N_OBJDRAWLOG"); odl && mis().models[obj.model].name.rfind(odl, 0) == 0) {
         const Affine* pv = obj.prev >= 0 && std::size_t(obj.prev) < prv().objects.size() ? &prv().objects[std::size_t(obj.prev)].xf : nullptr;
         std::fprintf(log, "OBJDRAW cuadro %llu alpha %.2f xf=[%.2f %.2f %.2f/%.2f %.2f %.2f/%.2f %.2f %.2f|%.0f %.0f %.0f] cur=[%.2f %.2f %.2f|%.0f %.0f %.0f] prev=%s[%.2f %.2f %.2f|%.0f %.0f %.0f]\n", (unsigned long long)render_frame_, alpha,
           xf.a[0], xf.a[1], xf.a[2], xf.a[3], xf.a[4], xf.a[5], xf.a[6], xf.a[7], xf.a[8], xf.b[0], xf.b[1], xf.b[2], obj.xf.a[0], obj.xf.a[1], obj.xf.a[2], obj.xf.b[0], obj.xf.b[1], obj.xf.b[2],
@@ -7929,8 +12084,8 @@ class BootWindow {
       const auto& geo = mis().models[obj.model].geometry;
       if (const auto* gmd = std::get_if<sf::assets::GmdModel>(&geo)) {
         const auto& verts = gmd->vertices();
-        if (shadows_mode_ && !frame_casters_.empty()) objectShadow(*gmd, xf, obj.draw_flags, view);
-        if (static const bool info = std::getenv("SF3N_MODELINFO") != nullptr; info) {
+        if (sombrasActivas() && !frame_casters_.empty()) objectShadow(*gmd, xf, obj.draw_flags, view);
+        if (static const bool info = envC("SF3N_MODELINFO") != nullptr; info) {
           static std::set<std::size_t> seen;
           if (seen.insert(obj.model).second) {
             std::map<int, int> fl; int deg = 0; std::set<int> pages;
@@ -7946,13 +12101,13 @@ class BootWindow {
             double mn[3] = {1e9, 1e9, 1e9}, mx[3] = {-1e9, -1e9, -1e9};
             for (const auto& v : verts) { const auto w = obj.xf.apply(v.x, v.y, v.z); for (int k = 0; k < 3; ++k) { mn[k] = std::min(mn[k], w[std::size_t(k)]); mx[k] = std::max(mx[k], w[std::size_t(k)]); } }
             std::fprintf(log, "   caja %.0f..%.0f %.0f..%.0f %.0f..%.0f (%zu vertices)\n", mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], verts.size());
-            if (const char* td = std::getenv("SF3N_TRIDUMP"); td && mis().models[obj.model].name.rfind(td, 0) == 0)
+            if (const char* td = envC("SF3N_TRIDUMP"); td && mis().models[obj.model].name.rfind(td, 0) == 0)
               for (const auto& t : gmd->triangles()) { std::fprintf(log, "   tri fl %d tp %04x clut %04x semi %d:", t.flags, t.texture_page, t.clut, int(t.semi_transparent)); for (int k = 0; k < 3; ++k) { const auto vi = t.vertex_indices[std::size_t(k)]; if (vi < verts.size()) std::fprintf(log, " v%u(%d,%d,%d) uv(%d,%d)", unsigned(vi), verts[vi].x, verts[vi].y, verts[vi].z, t.uv[std::size_t(k)].u, t.uv[std::size_t(k)].v); } std::fprintf(log, "\n"); }
           }
         }
 
         double bbScale = 1.0;
-        if (static const bool sinPanel = std::getenv("SF3N_PANEL_SIN_ACERCAR") != nullptr; !sinPanel && cur().camera.valid && !gmd->triangles().empty()) {
+        if (static const bool sinPanel = envC("SF3N_PANEL_SIN_ACERCAR") != nullptr; !sinPanel && cur().camera.valid && !gmd->triangles().empty()) {
           bool allSemi = true; for (const auto& t : gmd->triangles()) if (!t.semi_transparent) { allSemi = false; break; }
           if (allSemi) {
             const auto& cr = cur().camera.rot;
@@ -7973,17 +12128,22 @@ class BootWindow {
             }
           }
         }
-        if (static const char* pl = std::getenv("SF3N_PANELLOG"); pl && mis().models[obj.model].name.rfind(pl, 0) == 0) {
+        if (static const char* pl = envC("SF3N_PANELLOG"); pl && mis().models[obj.model].name.rfind(pl, 0) == 0) {
           bool allSemi = true; for (const auto& t : gmd->triangles()) if (!t.semi_transparent) allSemi = false;
           const auto& cr = cur().camera.rot; double err = 0;
           for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) err += std::fabs(xf.a[std::size_t(i * 3 + j)] - cr[std::size_t(j * 3 + i)] * (j == 1 ? 1.0 : -1.0));
           std::fprintf(log, "PANEL %s semi %d err %.3f escala %.3f\n", mis().models[obj.model].name.c_str(), int(allSemi), err, bbScale);
         }
         if (bbScale != 1.0) no_glow_pull_ = true;
+        const bool esLanza = mis().models[obj.model].name == "FLAMETRK.GMD";
+
+        static constexpr int kSirena[2][4][2] = {{{32, 0}, {64, 0}, {96, 0}, {0, 32}}, {{64, -64}, {32, 0}, {0, -32}, {32, -32}}};
+        const bool esSirena = mis().models[obj.model].name == "LIGHT.GMD" && mis().name.find("ARENA43") != std::string::npos;
+        const std::size_t sirF = std::size_t(cur().field / 6 % 4);
         for (const auto& tri : gmd->triangles()) {
           if (tri.degenerate) continue;
 
-          if (tri.flags == 0 && !(obj.draw_flags & 0x10)) continue;
+          if (tri.flags == 0 && (!(obj.draw_flags & 0x10) || esLanza)) continue;
           if (tri.flags == 1 && (obj.draw_flags & 0x80)) continue;
           std::array<CV, 3> cv;
           bool ok = true;
@@ -8002,13 +12162,17 @@ class BootWindow {
             }
             if (tri.flags != 0 && !xray_actors_) { const double f = fogFactor(fogDepth); col = {col[0] * f, col[1] * f, col[2] * f}; }
             if (xray_actors_ && tri.flags != 0) col = xrayTint(col);
-            if (const char* gl = std::getenv("SF3N_OBJCOLLOG"); gl && mis().models[obj.model].name.rfind(gl, 0) == 0 && c == 0) std::fprintf(log, "OBJCOL %s col %.0f %.0f %.0f niebla %.2f prof %.0f xray %d\n", mis().models[obj.model].name.c_str(), col[0], col[1], col[2], fogFactor(fogDepth), fogDepth, int(xray_));
+            if (const char* gl = envC("SF3N_OBJCOLLOG"); gl && mis().models[obj.model].name.rfind(gl, 0) == 0 && c == 0) std::fprintf(log, "OBJCOL %s col %.0f %.0f %.0f niebla %.2f prof %.0f xray %d\n", mis().models[obj.model].name.c_str(), col[0], col[1], col[2], fogFactor(fogDepth), fogDepth, int(xray_));
             cv[std::size_t(c)] = CV{w[0], w[1], w[2], double(tri.uv[std::size_t(c)].u), double(tri.uv[std::size_t(c)].v), col[0], col[1], col[2], depthOf(w)};
           }
 
           std::uint16_t tp = tri.texture_page;
           if ((tp & 0xf) < 6) tp = std::uint16_t(tp + 6);
           std::uint16_t triClutObj = tri.clut;
+          if (esSirena && ok) {
+            double u1 = 0, v0 = 255, v1 = 0; for (const auto& c : cv) { u1 = std::max(u1, c.u); v0 = std::min(v0, c.v); v1 = std::max(v1, c.v); }
+            if (u1 < 32 && (v1 < 32 || v0 >= 96)) for (auto& c : cv) { const auto& q = kSirena[v0 >= 96 ? 1 : 0][sirF]; c.u += q[0]; c.v += q[1]; }
+          }
 
           if (const int bk = mis().models[obj.model].bank; bk >= 0 && std::size_t(bk) < weapon_bank_.models.size()) {
             const auto& bt = weapon_bank_.models[std::size_t(bk)].tris;
@@ -8019,11 +12183,11 @@ class BootWindow {
             }
           }
           if (tri.flags == 0) tp = std::uint16_t((tp & ~0x60u) | (1u << 5));
-          static const bool noCullObj = std::getenv("SF3N_NOCULLOBJ") != nullptr;
-          static const bool objDebug = std::getenv("SF3N_OBJDEBUG") != nullptr;
+          static const bool noCullObj = envC("SF3N_NOCULLOBJ") != nullptr;
+          static const bool objDebug = envC("SF3N_OBJDEBUG") != nullptr;
           if (static const int dbgSec = envInt("SF3N_SECDBG", 0); dbgSec == 2) continue;
-          static const int objMode = std::getenv("SF3N_OBJMODE") ? std::atoi(std::getenv("SF3N_OBJMODE")) : 0;
-          if (static const bool scd = std::getenv("SF3N_SCONCEDBG") != nullptr; scd && ok && mis().models[obj.model].name.rfind("SCONCE", 0) == 0) {
+          static const int objMode = envC("SF3N_OBJMODE") ? std::atoi(envC("SF3N_OBJMODE")) : 0;
+          if (static const bool scd = envC("SF3N_SCONCEDBG") != nullptr; scd && ok && mis().models[obj.model].name.rfind("SCONCE", 0) == 0) {
             static const double cols[6][3] = {{255, 0, 0}, {255, 128, 0}, {0, 255, 0}, {0, 128, 255}, {255, 0, 255}, {255, 255, 0}};
             const auto ti = std::size_t(&tri - &gmd->triangles()[0]);
             for (auto& v : cv) { v.r = cols[ti % 6][0]; v.g = cols[ti % 6][1]; v.b = cols[ti % 6][2]; }
@@ -8080,7 +12244,7 @@ class BootWindow {
               const auto& v = sec.vertices[poly.vertex_indices[c]];
               auto w = xf.apply(v.x, v.y, v.z);
 
-              static const bool sinNiebla = std::getenv("SF3N_EMD_SIN_NIEBLA") != nullptr;
+              static const bool sinNiebla = envC("SF3N_EMD_SIN_NIEBLA") != nullptr;
               const double f = (bgScale != 1.0 || sinNiebla) ? 1.0 : fogFactor(depthOf(w));
               if (bgScale != 1.0) for (int k = 0; k < 3; ++k) w[std::size_t(k)] = view.eye[std::size_t(k)] + (w[std::size_t(k)] - view.eye[std::size_t(k)]) * bgScale;
               return CV{w[0], w[1], w[2], double(poly.uv[c].u), double(poly.uv[c].v), double((v.color & 31) << 3) * f, double(((v.color >> 5) & 31) << 3) * f, double(((v.color >> 10) & 31) << 3) * f, depthOf(w)};
@@ -8089,7 +12253,7 @@ class BootWindow {
             const bool semiPoly = !(poly.texture_page & 0x80);
             const auto tp = aliasTpage(std::uint16_t(poly.texture_page | 0x80), std::min<unsigned>(emd->textureBank(), 1u));
             const bool two = twoSidedRoom(poly, semiPoly);
-            if (static const char* ed = std::getenv("SF3N_EMDDBG"); ed && mis().models[obj.model].name.rfind(ed, 0) == 0) {
+            if (static const char* ed = envC("SF3N_EMDDBG"); ed && mis().models[obj.model].name.rfind(ed, 0) == 0) {
               auto a = mk(0), b2 = mk(1), c2 = mk(2);
               for (auto* v : {&a, &b2, &c2}) { v->r = 255; v->g = 0; v->b = 255; }
               emitClippedTriangle({a, b2, c2}, tp, poly.clut, false, false, false);
@@ -8148,6 +12312,115 @@ class BootWindow {
   Camera disp_cam_{};
   bool disp_aim_ = false;
   struct ReticleFix { bool on = false; std::array<double, 9> rg{}, rr{}; double fx = 1, fy = 1; } reticle_;
+ public:
+
+  std::atomic<std::uint32_t> tiro_mano_seq_{0};
+  struct TiroMano { std::uint32_t id = 0; int zona = 0; double t = 0; double p[3]{}; };
+  bool takeTiroMano(TiroMano& r) { std::lock_guard<std::mutex> g(tiro_mano_mtx_); if (tiro_mano_res_.empty()) return false; r = tiro_mano_res_.front(); tiro_mano_res_.erase(tiro_mano_res_.begin()); return true; }
+ private:
+  std::mutex tiro_mano_mtx_; std::vector<TiroMano> tiro_mano_res_; std::uint32_t tiro_mano_visto_ = 0;
+
+  bool rayoPosturas(const double* o, const double* d, double& bestT, std::uint32_t& bestId, int& bestZona) {
+    bestT = 1e18; bestId = 0; bestZona = 1;
+    for (const auto& a : cur().actors) {
+      if ((a.id >> 48) != 0xf00dull || a.model >= mis().models.size()) continue;
+      const auto* hmd = std::get_if<sf::assets::HmdModel>(&mis().models[a.model].geometry);
+      if (!hmd) continue;
+      const auto& verts = hmd->vertices(); const auto& vparts = hmd->vertexParts();
+
+      if (const Affine* r = rootOf(a)) { const double v[3] = {r->b[0] - o[0], r->b[1] - o[1], r->b[2] - o[2]}; const double t = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+        const double q[3] = {v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]}; if (t < -250.0 || q[0] * q[0] + q[1] * q[1] + q[2] * q[2] > 250.0 * 250.0) continue; }
+      std::vector<std::array<double, 3>> w(verts.size()); std::vector<char> ok(verts.size(), 0);
+      std::vector<double> sumY(a.parts.size(), 0.0); std::vector<int> cnt(a.parts.size(), 0);
+      for (std::size_t vi = 0; vi < verts.size() && vi < vparts.size(); ++vi) {
+        const auto pi = vparts[vi]; if (pi >= a.parts.size() || !a.parts[pi]) continue;
+        w[vi] = a.parts[pi]->apply(verts[vi].x, verts[vi].y, verts[vi].z); ok[vi] = 1; sumY[pi] += w[vi][1]; ++cnt[pi];
+      }
+      int headK = -1; double headY = 1e30;
+      for (std::size_t k = 0; k < cnt.size(); ++k) if (cnt[k] > 0 && sumY[k] / cnt[k] < headY) { headY = sumY[k] / cnt[k]; headK = int(k); }
+      for (std::size_t k = 0; k < hmd->parts().size() && k < cnt.size(); ++k) { const auto& nm = hmd->parts()[k].name;
+        if (nm.size() >= 4 && (nm[0] == 'H' || nm[0] == 'h') && (nm[1] == 'e' || nm[1] == 'E') && (nm[2] == 'a' || nm[2] == 'A') && (nm[3] == 'd' || nm[3] == 'D')) { headK = int(k); break; } }
+      if (static int nd = 0; envC("SF3O_DIAG_PIEZAS") && nd++ < 3) { std::fprintf(log, "piezas %s:", mis().models[a.model].name.c_str()); for (std::size_t k = 0; k < cnt.size() && k < hmd->parts().size(); ++k) std::fprintf(log, " [%zu %s padre %d y %.0f n %d]", k, hmd->parts()[k].name.c_str(), int(hmd->parts()[k].parent), cnt[k] ? sumY[k] / cnt[k] : 0.0, cnt[k]); std::fprintf(log, " -> cabeza %d\n", headK); }
+      for (const auto& tri : hmd->triangles()) {
+        const auto i0 = tri.vertex_indices[0], i1 = tri.vertex_indices[1], i2 = tri.vertex_indices[2];
+        if (i0 >= w.size() || i1 >= w.size() || i2 >= w.size() || !ok[i0] || !ok[i1] || !ok[i2]) continue;
+        const double e1[3] = {w[i1][0] - w[i0][0], w[i1][1] - w[i0][1], w[i1][2] - w[i0][2]}, e2[3] = {w[i2][0] - w[i0][0], w[i2][1] - w[i0][1], w[i2][2] - w[i0][2]};
+        const double pv[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+        const double det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2]; if (std::fabs(det) < 1e-9) continue;
+        const double inv = 1.0 / det, tv[3] = {o[0] - w[i0][0], o[1] - w[i0][1], o[2] - w[i0][2]};
+        const double u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) * inv; if (u < -0.02 || u > 1.02) continue;
+        const double qv[3] = {tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0]};
+        const double v = (d[0] * qv[0] + d[1] * qv[1] + d[2] * qv[2]) * inv; if (v < -0.02 || u + v > 1.04) continue;
+        const double t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) * inv;
+        if (t > 1.0 && t < bestT) { bestT = t; bestId = std::uint32_t(a.id & 0xffffffffu); bestZona = (i0 < vparts.size() && int(vparts[i0]) == headK) ? 0 : 1; }
+      }
+    }
+    return bestId != 0;
+  }
+ public:
+  std::atomic<bool> hud_parpadeo_{false};
+  std::atomic<bool> mano_activa_{false};
+  std::atomic<std::uint32_t> mira_cabeza_id_{0};
+  std::atomic<double> mira_cabeza_t_{0.0};
+ private:
+  std::vector<char> mira_es_; double mira_acc_[3] = {0, 0, 0}; bool mira_lienzo_ok_ = false; double mira_lienzo_[2] = {192, 120};
+
+  bool dirMira(double* d, bool* deMira = nullptr) {
+    if (!disp_cam_.valid || disp_cam_.fx < 1 || disp_cam_.fy < 1) return false;
+    double X = 0, Y = 0; const bool mm = mira_lienzo_ok_ && splitActive();
+    if (mm) { X = (mira_lienzo_[0] - 192.0) / (disp_cam_.fx * (canvas_w * 0.5) / 184.0); Y = (mira_lienzo_[1] - 120.0) / disp_cam_.fy; }
+    for (int j = 0; j < 3; ++j) d[j] = disp_cam_.rot[std::size_t(j)] * X + disp_cam_.rot[std::size_t(3 + j)] * Y + disp_cam_.rot[std::size_t(6 + j)];
+    const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]); if (n < 1e-9) return false; for (int j = 0; j < 3; ++j) d[j] /= n;
+    if (deMira) *deMira = mm; return true;
+  }
+  double mira_escala_ = 1.0;
+
+  void miraPosturasCuadro() {
+    mira_escala_ = 1.0;
+    if (!mano_activa_.load() || !on_rep_play_.load() || !modoMarionetas() || !disp_cam_.valid || disp_cam_.fx < 1) { mira_cabeza_id_ = 0; return; }
+    double d[3]; if (!dirMira(d)) return;
+    const double o[3] = {disp_cam_.eye[0], disp_cam_.eye[1], disp_cam_.eye[2]};
+    double t = 0; std::uint32_t id = 0; int zona = 1;
+    if (!rayoPosturas(o, d, t, id, zona)) { mira_cabeza_id_ = 0; return; }
+    const double pared = rayoSalas(o, d, 12000.0);
+    if (pared < t - 4.0) { mira_cabeza_id_ = 0; return; }
+    static const double maxE = envC("SF3O_MIRA_ESCALA_MAX") ? std::atof(envC("SF3O_MIRA_ESCALA_MAX")) : 3.0;
+    if (t > 1.0) mira_escala_ = std::clamp(pared / t, 1.0, maxE);
+    if (zona == 0) { mira_cabeza_id_ = id; mira_cabeza_t_ = nowSeconds(); } else mira_cabeza_id_ = 0;
+  }
+  void tiroManoPrueba() {
+    const std::uint32_t seq = tiro_mano_seq_.load();
+    if (seq == tiro_mano_visto_) return;
+    tiro_mano_visto_ = seq;
+    if (!cur().camera.valid) return;
+    double d[3];
+    const char* via = "mira";
+    const bool vista = disp_cam_.valid && disp_cam_.fx > 1 && disp_cam_.fy > 1;
+    bool deMira = false;
+    if (vista && splitActive() && dirMira(d, &deMira) && deMira) {
+      via = "mira dibujada";
+    } else if (vista) {
+      const bool nr = nret_.init && nret_.aim && !splitActive() && nowSeconds() - nret_.seen < 0.3;
+      const double rx = nr ? nret_.x / disp_cam_.fx : 0.0, ry = nr ? nret_.y / disp_cam_.fy : 0.0;
+      if (!nr) via = "centro de la vista";
+      for (int j = 0; j < 3; ++j) d[j] = disp_cam_.rot[std::size_t(j)] * rx + disp_cam_.rot[std::size_t(3 + j)] * ry + disp_cam_.rot[std::size_t(6 + j)];
+    } else {
+      via = "apuntado";
+      constexpr double k2pi = 6.283185307179586 / 4096.0;
+      const double y = cur().aim_yaw * k2pi, pt = cur().aim_pitch * k2pi;
+      d[0] = std::sin(y) * std::cos(pt); d[1] = std::sin(pt); d[2] = std::cos(y) * std::cos(pt);
+    }
+    const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]); if (n < 1e-9) return;
+    for (double& v : d) v /= n;
+    const double o[3] = {vista ? disp_cam_.eye[0] : cur().camera.eye[0], vista ? disp_cam_.eye[1] : cur().camera.eye[1], vista ? disp_cam_.eye[2] : cur().camera.eye[2]};
+    double bestT = 1e18; std::uint32_t bestId = 0; int bestZona = 1;
+    rayoPosturas(o, d, bestT, bestId, bestZona);
+    const double pared = bestId ? rayoSalas(o, d, bestT) : 0.0;
+    if (static int nl = 0; nl++ < 60) std::fprintf(log, "multijugador: mi tiro a mano (%s): %s %08x a %.0f (pared a %.0f)\n", via, bestId ? (bestZona == 0 ? "CABEZA de" : "cuerpo de") : "nadie", bestId, bestId ? bestT : 0.0, pared);
+    if (!bestId || pared < bestT - 4.0) return;
+    std::lock_guard<std::mutex> g(tiro_mano_mtx_);
+    if (tiro_mano_res_.size() < 16) tiro_mano_res_.push_back({bestId, bestZona, bestT, {o[0] + d[0] * bestT, -(o[1] + d[1] * bestT), o[2] + d[2] * bestT}});
+  }
 
   template <class Map> std::uint32_t reticlePoint(std::uint32_t xy, const Map& map) const {
     const double gx = sx11(xy), gy = sy11(xy);
@@ -8157,27 +12430,74 @@ class BootWindow {
     double c[3];
     for (int i = 0; i < 3; ++i) c[i] = reticle_.rr[std::size_t(i * 3)] * w[0] + reticle_.rr[std::size_t(i * 3 + 1)] * w[1] + reticle_.rr[std::size_t(i * 3 + 2)] * w[2];
     if (c[2] < 1e-3) return xy;
-    const int nx = int(std::lround(c[0] / c[2] * reticle_.fx + 192.0 - map.ox + map.ax)), ny = int(std::lround(c[1] / c[2] * reticle_.fy + Map::center_y - map.oy + map.ay));
+    const int nx = int(sf3_lround(c[0] / c[2] * reticle_.fx + 192.0 - map.ox + map.ax)), ny = int(sf3_lround(c[1] / c[2] * reticle_.fy + Map::center_y - map.oy + map.ay));
     return (std::uint32_t(ny & 0x7ff) << 16) | std::uint32_t(nx & 0x7ff);
   }
 
+  void drawSplitWorlds() {
+    const bool arriba = split_layout_ == 2;
+    auto half = [&](int v) {
+      if (arriba) PsyX_SetSubView(1, 0.0f, v ? 0.5f : 0.0f, 1.0f, 0.5f, 1);
+      else PsyX_SetSubView(1, v ? 0.5f : 0.0f, 0.0f, 0.5f, 1.0f, 1);
+    };
+    half(0); drawNativeWorld();
+    DrawSync(0);
+    swapViewHist();
+    half(1); drawNativeWorld();
+    DrawSync(0);
+    swapViewHist();
+    PsyX_SetSubView(0, 0.0f, 0.0f, 1.0f, 1.0f, 1);
+
+    setVideoMode(canvas_w, canvas_h, false); SetGeomOffset(0, 0);
+    GR_SetBlendMode(BM_NONE); GR_SetDepthState(0, 0); GR_EnableDepth(0);
+    const double wf = std::max(1.0, wideFactor());
+    POLY_F4 q{}; setPolyF4(&q); setRGB0(&q, 0, 0, 0);
+    if (arriba) setXY4(&q, -2000.f, 119.f, 2400.f, 119.f, -2000.f, 121.f, 2400.f, 121.f);
+    else { const float c = 192.f, d = float(1.0 / wf); setXY4(&q, c - d, -100.f, c + d, -100.f, c - d, 400.f, c + d, 400.f); }
+    DrawPrim(&q);
+    DrawSync(0);
+  }
+
+  void drawSplitHuds() {
+    int ww = 0, wh = 0; SDL_GetWindowSize(g_window, &ww, &wh);
+    const double wfFull = wide_factor_.load();
+    const double wfBand = wh > 0 ? std::max(1.0, (double(ww) / (double(wh) * 0.5)) / (4.0 / 3.0)) : wfFull;
+    for (int v : {0, 1}) {
+      PsyX_SetSubView(1, 0.0f, v ? 0.5f : 0.0f, 1.0f, 0.5f, 0);
+      hud_half_ = v; wide_factor_.store(wfBand);
+      drawHud();
+      DrawSync(0);
+    }
+    hud_half_ = -1; wide_factor_.store(wfFull);
+    PsyX_SetSubView(0, 0.0f, 0.0f, 1.0f, 1.0f, 1);
+  }
   void drawNativeWorld() {
+    if (mira_acc_[2] > 0) { mira_lienzo_[0] = mira_acc_[0] / mira_acc_[2]; mira_lienzo_[1] = mira_acc_[1] / mira_acc_[2]; mira_lienzo_ok_ = true; } else mira_lienzo_ok_ = false;
+    mira_acc_[0] = mira_acc_[1] = mira_acc_[2] = 0;
+    tiroManoPrueba();
+    miraPosturasCuadro();
     reticle_.on = false;
     uploadMissionVram();
     ensureOwnAliases();
-    if (static const long long af = std::getenv("SF3N_AUDITEX") ? std::atoll(std::getenv("SF3N_AUDITEX")) : -1; af >= 0) {
+    if (static const long long af = envC("SF3N_AUDITEX") ? std::atoll(envC("SF3N_AUDITEX")) : -1; af >= 0) {
       static bool done = false;
       if (!done && (long long)cur().field >= af) { done = true; auditTextures(); }
     }
     const double now = nowSeconds();
     const double alpha = prv().camera.valid ? alpha_ : 1.0;
     Camera cam = interpolate(prv().camera, cur().camera, alpha);
+#ifdef SF3_MULTIJUGADOR
+    if (cam.valid && camaraEspectador(cam)) { for (std::size_t j = 0; j < 3; ++j) { espect_ojo_[j] = int(std::lround(cam.eye[j])); espect_ojo_[3 + j] = int(std::lround(cam.eye[j] + cam.rot[6 + j] * 1000.0)); } espect_ojo_t_ = nowSeconds(); }
+    else
+#endif
+    if (static const bool camJuego = envC("SF3N_CAMARA_JUEGO_EXTRA") != nullptr; !camJuego && pass_view_mode_ && pass_target_ok_ && pass_yaw_ok_ && cam.valid) camaraPropia(cam);
+    else if (static const bool sinEsq = envC("SF3N_SIN_ESQUIVA_PARED") != nullptr; !sinEsq && pass_view_mode_ && pass_target_ok_ && cam.valid) esquivaPared(cam);
     zoom_fy_ = (aim_mode_ && nowSeconds() - last_aim_take_ < 0.3 && cur().camera.valid) ? cur().camera.fy : 0.0;
     if (!(aim_mode_ && nowSeconds() - last_aim_take_ < 0.3)) aim_locked_ = false;
-    if (aim_mode_ && nowSeconds() - last_aim_take_ < 0.3 && std::getenv("SF3N_SIN_ADELANTO") == nullptr) {
+    if (aim_mode_ && nowSeconds() - last_aim_take_ < 0.3 && envC("SF3N_SIN_ADELANTO") == nullptr) {
       double ly = 0, lp = 0;
 
-      const bool direct = cur().aim_valid && prv().aim_valid && std::getenv("SF3N_AIM_CAMARA") == nullptr;
+      const bool direct = cur().aim_valid && prv().aim_valid && envC("SF3N_AIM_CAMARA") == nullptr;
       if (direct) {
         auto wrap = [](double d) { while (d > 2048) d -= 4096; while (d < -2048) d += 4096; return d; };
         const double aimY = prv().aim_yaw + wrap(cur().aim_yaw - prv().aim_yaw) * alpha, aimP = prv().aim_pitch + (cur().aim_pitch - prv().aim_pitch) * alpha;
@@ -8189,7 +12509,7 @@ class BootWindow {
 
         if (!aim_locked_ && std::fabs(ly) < 300 && std::fabs(lp) < 300) aim_locked_ = true;
         if (!aim_locked_) { ly = 0; lp = 0; }
-        else if (std::getenv("SF3N_MIRA_JUEGO") == nullptr) {
+        else if (envC("SF3N_MIRA_JUEGO") == nullptr) {
 
           const auto& gc = cur().camera;
           const double gY = std::atan2(gc.rot[6], gc.rot[8]) * 4096.0 / (2 * 3.14159265358979);
@@ -8208,7 +12528,7 @@ class BootWindow {
           const double now = nowSeconds(), dt = std::clamp(now - aim_blend_t_, 0.0, 0.1);
           aim_blend_t_ = now;
           if (!scope) { scope_ry_ = 0; scope_rp_ = 0; }
-          else if (idle && std::getenv("SF3N_RESTO") != nullptr) {
+          else if (idle && envC("SF3N_RESTO") != nullptr) {
             const double a = 1.0 - std::exp(-dt / 0.25);
             scope_ry_ += (-ly - scope_ry_) * a; scope_rp_ += (-lp - scope_rp_) * a;
           }
@@ -8226,13 +12546,13 @@ class BootWindow {
         }
       } else
       lookLead(prv().camera.valid ? prv().field : cur().field, cur().field, alpha, ly, lp);
-      static const double sy = std::getenv("SF3N_LEAD_SY") ? std::atof(std::getenv("SF3N_LEAD_SY")) : 1.0;
-      static const double sp = std::getenv("SF3N_LEAD_SP") ? std::atof(std::getenv("SF3N_LEAD_SP")) : 1.0;
+      static const double sy = envC("SF3N_LEAD_SY") ? std::atof(envC("SF3N_LEAD_SY")) : 1.0;
+      static const double sp = envC("SF3N_LEAD_SP") ? std::atof(envC("SF3N_LEAD_SP")) : 1.0;
       ly = std::clamp(ly, -2048.0, 2048.0); lp = std::clamp(lp, -1024.0, 1024.0);
       lookRotate(cam.rot, sy * ly, sp * lp);
     }
 
-    static const bool sinOrbita = std::getenv("SF3N_ORBITA") == nullptr;
+    static const bool sinOrbita = envC("SF3N_ORBITA") == nullptr;
     if (!sinOrbita && camera_firm_ && !(aim_mode_ && nowSeconds() - last_aim_take_ < 0.3) && in_play_.load() && cur().aim_valid && prv().aim_valid &&
         cur().cam_point_valid && prv().cam_point_valid && cam.valid) {
       auto wrap = [](double d) { while (d > 2048) d -= 4096; while (d < -2048) d += 4096; return d; };
@@ -8258,9 +12578,9 @@ class BootWindow {
         cam.eye[0] = P[0] + dx * c - dz * sn; cam.eye[2] = P[2] + dx * sn + dz * c;
         lookRotate(cam.rot, ly, 0.0);
       }
-      if (static const bool ol = std::getenv("SF3N_ORBITALOG") != nullptr; ol) std::fprintf(log, "ORBITA %.4f base %.1f giro %.1f peso %.2f\n", nowSeconds(), base, ly, w);
+      if (static const bool ol = envC("SF3N_ORBITALOG") != nullptr; ol) std::fprintf(log, "ORBITA %.4f base %.1f giro %.1f peso %.2f\n", nowSeconds(), base, ly, w);
     }
-    if (static const bool at = std::getenv("SF3N_AIMTRACE") != nullptr; at) {
+    if (static const bool at = envC("SF3N_AIMTRACE") != nullptr; at) {
       double ly = 0, lp = 0; lookLead(prv().camera.valid ? prv().field : cur().field, cur().field, alpha, ly, lp);
       const double yawRaw = std::atan2(cur().camera.rot[6], cur().camera.rot[8]) * 4096.0 / (2 * 3.14159265358979);
       const double yawShown = std::atan2(cam.rot[6], cam.rot[8]) * 4096.0 / (2 * 3.14159265358979);
@@ -8268,13 +12588,18 @@ class BootWindow {
       const double pShown = std::atan2(cam.rot[7], std::hypot(cam.rot[6], cam.rot[8])) * 4096.0 / (2 * 3.14159265358979);
       std::fprintf(log, "AIM %.4f campo %llu prv %llu a %.2f yawJuego %.1f mostrado %.1f adelanto %.1f modo %d apuntado %.0f %.0f pitch %.1f %.1f fy %.0f\n", nowSeconds(), (unsigned long long)cur().field, (unsigned long long)prv().field, alpha, yawRaw, yawShown, ly, int(aim_mode_), cur().aim_yaw, cur().aim_pitch, pRaw, pShown, cur().camera.fy);
     }
-    if (static const bool trace = std::getenv("SF3N_TRACE") != nullptr; trace) {
+    if (static const bool trace = envC("SF3N_TRACE") != nullptr; trace) {
       const Affine* g = !cur().actors.empty() ? rootOf(cur().actors[0]) : nullptr;
       std::fprintf(log, "traza %.4f a=%.2f seq=%llu ojo %.1f %.1f %.1f gabe %.1f %.1f\n", nowSeconds(), alpha, (unsigned long long)cur().sequence,
                    cam.eye[0], cam.eye[1], cam.eye[2], g ? g->b[0] : 0.0, g ? g->b[2] : 0.0);
     }
     disp_cam_ = cam; disp_aim_ = aim_mode_ && nowSeconds() - last_aim_take_ < 0.3;
-    if (static const bool fl4 = std::getenv("SF3N_FREELOG") != nullptr; fl4 && !cur().actors.empty()) if (const Affine* g = rootOf(cur().actors[0])) {
+    if (static const int dr = envC("SF3N_DIAG_ROLL") ? std::atoi(envC("SF3N_DIAG_ROLL")) : 0; dr > 0 && render_frame_ % std::uint64_t(dr) == 0u) {
+      const double k = 4096.0 / (2 * 3.14159265358979);
+      std::fprintf(log, "ROLL campo %llu rumbo %.0f cabeceo %.0f alabeo %.1f (der %.3f %.3f %.3f arr %.3f %.3f %.3f) ojo %.0f %.0f %.0f\n", (unsigned long long)cur().field, std::atan2(cam.rot[6], cam.rot[8]) * k,
+                   std::atan2(cam.rot[7], std::hypot(cam.rot[6], cam.rot[8])) * k, std::atan2(cam.rot[1], std::hypot(cam.rot[0], cam.rot[2])) * k, cam.rot[0], cam.rot[1], cam.rot[2], cam.rot[3], cam.rot[4], cam.rot[5], cam.eye[0], cam.eye[1], cam.eye[2]);
+    }
+    if (static const bool fl4 = envC("SF3N_FREELOG") != nullptr; fl4 && !cur().actors.empty()) if (const Affine* g = rootOf(cur().actors[0])) {
       const double k = 4096.0 / (2 * 3.14159265358979);
       const auto pl = player_ptr_addr_ ? ramWord(player_ptr_addr_) : 0u;
       std::fprintf(log, "RUMBO cuadro %llu pos %.0f %.0f z %.0f x %.0f -z %.0f mem220 %d vista %.0f\n", (unsigned long long)render_frame_, g->b[0], g->b[2], std::atan2(g->a[2], g->a[8]) * k, std::atan2(g->a[0], g->a[6]) * k, std::atan2(-g->a[2], -g->a[8]) * k, (pl >> 24) == 0x80u ? int(std::int32_t(ramWord(pl + 0x220))) : -1, std::atan2(cam.rot[6], cam.rot[8]) * k);
@@ -8339,10 +12664,217 @@ class BootWindow {
   std::vector<std::uint16_t> xray_noise_;
   std::uint32_t xray_rng_ = 0x12345678u;
 
+  double rayoSalas(const double* O, const double* D, double tmax) {
+    double best = tmax;
+    if (!cur().mission) return best;
+    for (const auto r : cur().rooms) {
+      if (r >= mis().rooms.size()) continue;
+      const auto& scene = mis().rooms[r];
+      for (std::size_t si = 0; si < scene.sections().size(); ++si) {
+        const auto& sec = scene.sections()[si];
+        const std::vector<std::array<std::int16_t, 3>>* livePos = nullptr;
+        if (auto it = cur().room_positions.find({r, std::uint16_t(si)}); it != cur().room_positions.end() && it->second.size() == sec.vertices.size()) livePos = &it->second;
+
+        auto P = [&](std::size_t i, int k) -> double {
+          if (livePos) return (*livePos)[i][std::size_t(k)];
+          return k == 0 ? sec.vertices[i].x : k == 1 ? sec.vertices[i].y : sec.vertices[i].z;
+        };
+        for (const auto& poly : sec.polygons) {
+          if (!poly.renderable || poly.degenerate) continue;
+          auto tri = [&](unsigned a, unsigned b, unsigned c) {
+            const std::size_t ia = poly.vertex_indices[a], ib = poly.vertex_indices[b], ic = poly.vertex_indices[c];
+            if (ia >= sec.vertices.size() || ib >= sec.vertices.size() || ic >= sec.vertices.size()) return;
+            const double e1[3] = {P(ib, 0) - P(ia, 0), P(ib, 1) - P(ia, 1), P(ib, 2) - P(ia, 2)};
+            const double e2[3] = {P(ic, 0) - P(ia, 0), P(ic, 1) - P(ia, 1), P(ic, 2) - P(ia, 2)};
+            const double pv[3] = {D[1] * e2[2] - D[2] * e2[1], D[2] * e2[0] - D[0] * e2[2], D[0] * e2[1] - D[1] * e2[0]};
+            const double det = e1[0] * pv[0] + e1[1] * pv[1] + e1[2] * pv[2];
+            if (std::fabs(det) < 1e-9) return;
+            const double tv[3] = {O[0] - P(ia, 0), O[1] - P(ia, 1), O[2] - P(ia, 2)};
+            const double u = (tv[0] * pv[0] + tv[1] * pv[1] + tv[2] * pv[2]) / det;
+            if (u < 0 || u > 1) return;
+            const double qv[3] = {tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0]};
+            const double v = (D[0] * qv[0] + D[1] * qv[1] + D[2] * qv[2]) / det;
+            if (v < 0 || u + v > 1) return;
+            const double t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) / det;
+            if (t > 1.0 && t < best) best = t;
+          };
+          tri(0, 1, 2);
+          if (poly.quad) tri(1, 3, 2);
+        }
+      }
+    }
+    return best;
+  }
+
+  double own_yaw_ = 0, own_eye_[3] = {0, 0, 0}, own_t_ = -1;
+  bool own_ok_ = false;
+
+  void camaraPropia(Camera& cam, const double* Td = nullptr, double rumboD = 0.0) {
+    static const double kDist = envInt("SF3N_CAMARA_DIST", 500), kAlto = envInt("SF3N_CAMARA_ALTO", 190), kMira = envInt("SF3N_CAMARA_MIRA", 90);
+    static const int kGiroOff = envInt("SF3N_CAMARA_GIRO", 0);
+    double T[3] = {double(pass_target_[0].load()), double(pass_target_[1].load()), double(pass_target_[2].load())};
+    if (Td) for (int j = 0; j < 3; ++j) T[j] = Td[j];
+    const double uy = cam.rot[4] > 0 ? -1.0 : 1.0;
+
+    bool deCuerpo = Td != nullptr;
+    if (!Td) { double best = 400.0 * 400.0; for (const auto& a : cur().actors) if (const Affine* ra = rootOf(a)) { const double dx = ra->b[0] - T[0], dz = ra->b[2] - T[2], d2 = dx * dx + dz * dz; if (d2 < best) { best = d2; T[0] = ra->b[0]; T[1] = ra->b[1]; T[2] = ra->b[2]; deCuerpo = true; } } }
+    if (!deCuerpo) T[1] += -uy * 220.0;
+    const double kPi = 3.14159265358979;
+    const double rumbo = (Td ? rumboD : double(pass_yaw_.load() + kGiroOff)) * 2.0 * kPi / 4096.0;
+    const double now = nowSeconds();
+    double dt = own_t_ < 0 ? 1.0 : std::clamp(now - own_t_, 0.0, 0.25);
+    own_t_ = now;
+    auto wrapR = [&](double a) { while (a > kPi) a -= 2 * kPi; while (a < -kPi) a += 2 * kPi; return a; };
+
+    const double jx = T[0] - own_eye_[0], jz = T[2] - own_eye_[2];
+    if (!own_ok_ || jx * jx + jz * jz > 3000.0 * 3000.0) { own_yaw_ = rumbo; own_ok_ = false; dt = 1.0; }
+    own_yaw_ = wrapR(own_yaw_ + wrapR(rumbo - own_yaw_) * (1.0 - std::exp(-dt / 0.16)));
+    const double F[3] = {std::sin(own_yaw_), 0.0, std::cos(own_yaw_)};
+    const double L[3] = {T[0] + F[0] * 40.0, T[1] + uy * kMira, T[2] + F[2] * 40.0};
+
+    const double base = std::atan2(kAlto - kMira, kDist + 40.0);
+    double mejorH = -1, mejorE = base, mejorDist = kDist;
+    for (int k = 0; k < 5; ++k) {
+      const double e = base + k * (0.14);
+      if (e > 0.8) break;
+      const double d[3] = {-F[0] * std::cos(e), uy * std::sin(e), -F[2] * std::cos(e)};
+      const double want = std::hypot(kDist + 40.0, kAlto - kMira);
+      const double h = rayoSalas(L, d, want + 60.0);
+      const double libre = std::min(want, h - 50.0);
+      if (libre >= 200.0 || libre >= want - 1.0) { mejorE = e; mejorDist = libre; break; }
+      if (libre > mejorH) { mejorH = libre; mejorE = e; mejorDist = std::max(90.0, libre); }
+    }
+    const double d[3] = {-F[0] * std::cos(mejorE), uy * std::sin(mejorE), -F[2] * std::cos(mejorE)};
+    double E[3]; for (int j = 0; j < 3; ++j) E[j] = L[j] + d[j] * std::max(90.0, mejorDist);
+
+    if (own_ok_) {
+      const double a = 1.0 - std::exp(-dt / 0.07);
+      const double dOld = std::sqrt((own_eye_[0] - L[0]) * (own_eye_[0] - L[0]) + (own_eye_[1] - L[1]) * (own_eye_[1] - L[1]) + (own_eye_[2] - L[2]) * (own_eye_[2] - L[2]));
+      const double dNew = std::max(90.0, mejorDist);
+      if (dNew >= dOld - 1.0) for (int j = 0; j < 3; ++j) E[j] = own_eye_[j] + (E[j] - own_eye_[j]) * a;
+    }
+    for (int j = 0; j < 3; ++j) own_eye_[j] = E[j];
+    own_ok_ = true;
+    if (!ponCamara(cam, L, E, uy)) return;
+    if (static const bool el = envC("SF3N_CAMARALOG") != nullptr; el) { static int n = 0; if ((n++ % 60) == 0) std::fprintf(log, "CAMARA PROPIA: blanco %.0f %.0f %.0f (cuerpo %d) rumbo %d (juego mira a %.0f) ojo %.0f %.0f %.0f elev %.2f dist %.0f arriba %.0f\n", T[0], T[1], T[2], int(deCuerpo), pass_yaw_.load(), std::atan2(cam.rot[6], cam.rot[8]) * 4096.0 / (2 * kPi), E[0], E[1], E[2], mejorE, mejorDist, uy); }
+  }
+
+  static bool ponCamara(Camera& cam, const double* L, const double* E, double uy) {
+    double f[3] = {L[0] - E[0], L[1] - E[1], L[2] - E[2]};
+    const double fl = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]); if (fl < 1e-6) return false;
+    for (double& x : f) x /= fl;
+    double dn[3] = {0.0, -uy, 0.0}; const double df = dn[0] * f[0] + dn[1] * f[1] + dn[2] * f[2]; for (int j = 0; j < 3; ++j) dn[j] -= df * f[j];
+    const double dl = std::sqrt(dn[0] * dn[0] + dn[1] * dn[1] + dn[2] * dn[2]); if (dl < 1e-6) return false;
+    for (double& x : dn) x /= dl;
+    const auto& R = cam.rot; const double cx = R[4] * R[8] - R[5] * R[7], cy = R[5] * R[6] - R[3] * R[8], cz = R[3] * R[7] - R[4] * R[6];
+    const double mano = (cx * R[0] + cy * R[1] + cz * R[2]) >= 0 ? 1.0 : -1.0;
+    const double r[3] = {mano * (dn[1] * f[2] - dn[2] * f[1]), mano * (dn[2] * f[0] - dn[0] * f[2]), mano * (dn[0] * f[1] - dn[1] * f[0])};
+    for (int j = 0; j < 3; ++j) { cam.rot[std::size_t(j)] = r[j]; cam.rot[std::size_t(3 + j)] = dn[j]; cam.rot[std::size_t(6 + j)] = f[j]; cam.eye[std::size_t(j)] = E[j]; }
+    return true; }
+
+  struct { double p[3], y1, y2, d1, dist, elev, t; bool ok = false; } mirar_{};
+  void camaraMirar(Camera& cam, const double* T, double rumbo, bool nuevo) {
+    const double kPi = 3.14159265358979, uy = cam.rot[4] > 0 ? -1.0 : 1.0, now = nowSeconds(); auto& m = mirar_;
+    auto wrapR = [&](double a) { while (a > kPi) a -= 2 * kPi; while (a < -kPi) a += 2 * kPi; return a; };
+    const double dt = m.ok ? std::clamp(now - m.t, 0.0, 0.1) : 0.0; m.t = now; auto k = [&](double tau) { return 1.0 - std::exp(-dt / tau); };
+    nuevo = nuevo || !m.ok || std::hypot(T[0] - m.p[0], T[2] - m.p[2]) > 700.0;
+    if (nuevo) { for (int j = 0; j < 3; ++j) m.p[j] = T[j]; m.y1 = m.y2 = rumbo; }
+    else { m.p[0] += (T[0] - m.p[0]) * k(0.09); m.p[2] += (T[2] - m.p[2]) * k(0.09); m.p[1] += (T[1] - m.p[1]) * k(0.16);
+      m.y1 = wrapR(m.y1 + wrapR(rumbo - m.y1) * k(0.36)); m.y2 = wrapR(m.y2 + wrapR(m.y1 - m.y2) * k(0.26)); }
+    const double kDist = 540.0, kSube = 100.0, kMira = 90.0, base = std::atan2(kSube, kDist), want = std::hypot(kDist, kSube);
+    const double L[3] = {m.p[0] + std::sin(m.y2) * 40.0, m.p[1] + uy * kMira, m.p[2] + std::cos(m.y2) * 40.0};
+    auto dir = [&](double y, double e, double* d) { d[0] = -std::sin(y) * std::cos(e); d[1] = uy * std::sin(e); d[2] = -std::cos(y) * std::cos(e); };
+    double mE = base, mH = -1; for (int q = 0; q < 5; ++q) { const double e = base + q * 0.14; if (e > 0.8) break;
+      double h = want; for (int g = -4; g <= 4; ++g) { double d[3]; dir(m.y2 + g * 0.09, e, d); h = std::min(h, rayoSalas(L, d, want + 60.0) - 50.0 + 45.0 * std::abs(g)); }
+      if (h >= want - 1.0 || h >= 260.0) { mE = e; mH = h; break; } if (h > mH + 25.0) { mH = h; mE = e; } }
+    const double quiere = std::clamp(mH, 90.0, want);
+    if (nuevo) { m.d1 = m.dist = quiere; m.elev = mE; } else { m.elev += (mE - m.elev) * k(0.35); m.d1 += (quiere - m.d1) * k(quiere < m.d1 ? 0.06 : 0.30); m.dist += (m.d1 - m.dist) * k(m.d1 < m.dist ? 0.07 : 0.25); }
+    double d[3]; dir(m.y2, m.elev, d); if (const double tope = std::max(60.0, rayoSalas(L, d, m.dist + 60.0) - 18.0); m.dist > tope) m.dist = nuevo ? tope : tope + (m.dist - tope) * std::exp(-dt / 0.035); m.ok = true;
+    const double E[3] = {L[0] + d[0] * m.dist, L[1] + d[1] * m.dist, L[2] + d[2] * m.dist}; ponCamara(cam, L, E, uy);
+    if (static const bool el = envC("SF3O_ESPECT_LOG") != nullptr; el) std::fprintf(log, "ESPECT %.4f T %.1f %.1f %.1f ojo %.1f %.1f %.1f rumbo %.4f dist %.1f elev %.3f\n", now, T[0], T[1], T[2], E[0], E[1], E[2], m.y2, m.dist, m.elev);
+  }
+  void esquivaPared(Camera& cam) {
+    const double T[3] = {double(pass_target_[0].load()), double(pass_target_[1].load()), double(pass_target_[2].load())};
+    double D[3] = {cam.eye[0] - T[0], cam.eye[1] - T[1], cam.eye[2] - T[2]};
+    const double dist = std::sqrt(D[0] * D[0] + D[1] * D[1] + D[2] * D[2]);
+    if (dist < 1.0 || dist > 20000.0) return;
+    for (double& x : D) x /= dist;
+
+    if (static const bool sinGiro = envC("SF3N_SIN_GIRO_ESQUIVA") != nullptr; !sinGiro) {
+      const double hueco = std::min(dist, 260.0);
+      auto giraD = [&](double a, double* o) { const double c = std::cos(a), sn = std::sin(a); o[0] = c * D[0] + sn * D[2]; o[1] = D[1]; o[2] = -sn * D[0] + c * D[2]; };
+      double objetivo = 0.0;
+      { double d0[3]; giraD(esq_ang_, d0); if (rayoSalas(T, d0, dist + 60.0) >= hueco) objetivo = esq_ang_; else objetivo = 1e9; }
+      if (rayoSalas(T, D, dist + 60.0) >= hueco) objetivo = 0.0;
+      if (objetivo > 1e8) {
+        double mejorA = 0.0, mejorH = -1.0;
+        for (int k = 1; k <= 12 && objetivo > 1e8; ++k) for (int sg = -1; sg <= 1; sg += 2) {
+          const double a = sg * k * (M_PI / 12.0); double dd[3]; giraD(a, dd); const double h = rayoSalas(T, dd, dist + 60.0);
+          if (h >= hueco) { objetivo = a; break; }
+          if (h > mejorH) { mejorH = h; mejorA = a; }
+        }
+        if (objetivo > 1e8) objetivo = mejorA;
+      }
+
+      const double paso = 8.0 * M_PI / 180.0;
+      double dif = objetivo - esq_ang_; while (dif > M_PI) dif -= 2 * M_PI; while (dif < -M_PI) dif += 2 * M_PI;
+      esq_ang_ += std::clamp(dif, -paso, paso);
+      if (std::abs(esq_ang_) > 1e-4) {
+        const double c = std::cos(esq_ang_), sn = std::sin(esq_ang_);
+        double nd[3]; giraD(esq_ang_, nd); for (int j = 0; j < 3; ++j) D[j] = nd[j];
+
+        for (int r = 0; r < 3; ++r) { const double x = cam.rot[std::size_t(3 * r)], z = cam.rot[std::size_t(3 * r + 2)]; cam.rot[std::size_t(3 * r)] = c * x + sn * z; cam.rot[std::size_t(3 * r + 2)] = -sn * x + c * z; }
+      }
+    }
+
+    if (static const bool arriba = envC("SF3N_CAMARA_ARRIBA") != nullptr; arriba && D[1] > -0.2) {
+      const double hz = std::hypot(D[0], D[2]);
+      if (hz > 1e-3) {
+        const double ny = -0.35, nh = std::sqrt(1.0 - ny * ny);
+        D[0] = D[0] / hz * nh; D[2] = D[2] / hz * nh; D[1] = ny;
+        double f[3] = {-D[0], -D[1], -D[2]};
+        double r[3] = {cam.rot[0], cam.rot[1], cam.rot[2]};
+        const double rf = r[0] * f[0] + r[1] * f[1] + r[2] * f[2]; for (int j = 0; j < 3; ++j) r[j] -= rf * f[j];
+        const double rl = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        if (rl > 1e-6) {
+          for (double& x : r) x /= rl;
+          double u[3] = {f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]};
+          if (u[0] * cam.rot[3] + u[1] * cam.rot[4] + u[2] * cam.rot[5] < 0) for (double& x : u) x = -x;
+          for (int j = 0; j < 3; ++j) { cam.rot[std::size_t(j)] = r[j]; cam.rot[std::size_t(3 + j)] = u[j]; cam.rot[std::size_t(6 + j)] = f[j]; }
+        }
+      }
+    }
+    const double hit = rayoSalas(T, D, dist + 60.0);
+    double want = hit < dist + 60.0 ? std::max(120.0, hit - 80.0) : dist;
+    want = std::min(want, dist);
+
+    if (esq_prev_ > 0 && want > esq_prev_) want = std::min(want, esq_prev_ + dist * 0.08);
+    esq_prev_ = want;
+    if (static const bool el = envC("SF3N_ESQUIVALOG") != nullptr; el) { static int n = 0; if ((n++ % 60) == 0) std::fprintf(log, "ESQUIVA: blanco %.0f %.0f %.0f ojo %.0f %.0f %.0f dist %.0f pared %.0f -> %.0f adelante %.2f %.2f %.2f D %.2f %.2f %.2f giro %.2f\n", T[0], T[1], T[2], cam.eye[0], cam.eye[1], cam.eye[2], dist, hit, want, cam.rot[6], cam.rot[7], cam.rot[8], D[0], D[1], D[2], esq_ang_); }
+    for (int j = 0; j < 3; ++j) cam.eye[j] = T[j] + D[j] * want;
+
+    if (static const bool cab = envC("SF3N_CABECEO_EXTRA") != nullptr; cab) {
+      double c[3];
+      for (int i = 0; i < 3; ++i) c[i] = cam.rot[std::size_t(i * 3)] * (T[0] - cam.eye[0]) + cam.rot[std::size_t(i * 3 + 1)] * (T[1] - cam.eye[1]) + cam.rot[std::size_t(i * 3 + 2)] * (T[2] - cam.eye[2]);
+      if (c[2] > 1.0) {
+        const double a = std::atan2(c[1], c[2]);
+        if (std::fabs(a) > 0.25) {
+          const double d = a - (a > 0 ? 0.19 : -0.19), cs = std::cos(d), sn = std::sin(d);
+          for (int j = 0; j < 3; ++j) {
+            const double u = cam.rot[std::size_t(3 + j)], f = cam.rot[std::size_t(6 + j)];
+            cam.rot[std::size_t(3 + j)] = cs * u - sn * f;
+            cam.rot[std::size_t(6 + j)] = sn * u + cs * f;
+          }
+        }
+      }
+    }
+  }
+  double esq_prev_ = -1, esq_ang_ = 0.0;
   double xrayCut(const ViewSetup& view) {
     const double* E = view.eye.data(); const double* F = view.forward.data();
     std::vector<double> hits;
     for (const auto r : cur().rooms) {
+      if (r >= mis().rooms.size()) continue;
       const auto& scene = mis().rooms[r];
       for (std::size_t si = 0; si < scene.sections().size(); ++si) {
         const auto& sec = scene.sections()[si];
@@ -8377,7 +12909,7 @@ class BootWindow {
     }
     if (hits.empty()) return near_base_;
     std::sort(hits.begin(), hits.end());
-    if (static const bool xl = std::getenv("SF3N_RAYOSXLOG") != nullptr; xl) { std::fprintf(log, "RAYOSX salas %zu (", cur().rooms.size()); for (auto r : cur().rooms) std::fprintf(log, " %u", unsigned(r)); std::fprintf(log, ") objetos"); for (const auto& o : cur().objects) { const double d = F[0] * (o.xf.b[0] - E[0]) + F[1] * (o.xf.b[1] - E[1]) + F[2] * (o.xf.b[2] - E[2]); const double rx = view.right[0] * (o.xf.b[0] - E[0]) + view.right[1] * (o.xf.b[1] - E[1]) + view.right[2] * (o.xf.b[2] - E[2]); std::fprintf(log, " %s(prof %.0f lado %.0f fl %x)", mis().models[o.model].name.c_str(), d, rx, unsigned(o.draw_flags)); } std::fprintf(log, " | actores %zu impactos", cur().actors.size()); for (std::size_t i = 0; i < hits.size() && i < 12; ++i) std::fprintf(log, " %.0f", hits[i]); std::fprintf(log, "\n"); }
+    if (static const bool xl = envC("SF3N_RAYOSXLOG") != nullptr; xl) { std::fprintf(log, "RAYOSX salas %zu (", cur().rooms.size()); for (auto r : cur().rooms) std::fprintf(log, " %u", unsigned(r)); std::fprintf(log, ") objetos"); for (const auto& o : cur().objects) { const double d = F[0] * (o.xf.b[0] - E[0]) + F[1] * (o.xf.b[1] - E[1]) + F[2] * (o.xf.b[2] - E[2]); const double rx = view.right[0] * (o.xf.b[0] - E[0]) + view.right[1] * (o.xf.b[1] - E[1]) + view.right[2] * (o.xf.b[2] - E[2]); std::fprintf(log, " %s(prof %.0f lado %.0f fl %x)", mis().models[o.model].name.c_str(), d, rx, unsigned(o.draw_flags)); } std::fprintf(log, " | actores %zu impactos", cur().actors.size()); for (std::size_t i = 0; i < hits.size() && i < 12; ++i) std::fprintf(log, " %.0f", hits[i]); std::fprintf(log, "\n"); }
     const double d1 = hits.front();
     static const double maxD = envInt("SF3N_RAYOSX_MAX", 6000), thick = envInt("SF3N_RAYOSX_GROSOR", 200);
     if (d1 > maxD) return near_base_;
@@ -8449,7 +12981,7 @@ class BootWindow {
       const bool ox = xray_; const auto rf = render_frame_;
       xray_ = true; xray_actors_ = true;
       emitWorld(xray_view_, xray_alpha_);
-      if (static const bool xl = std::getenv("SF3N_RAYOSXLOG") != nullptr; xl) std::fprintf(log, "RAYOSX modelos: actores %zu tris %zu\n", cur().actors.size(), tris_.size());
+      if (static const bool xl = envC("SF3N_RAYOSXLOG") != nullptr; xl) std::fprintf(log, "RAYOSX modelos: actores %zu tris %zu\n", cur().actors.size(), tris_.size());
       DrawSync(0);
       xray_actors_ = false; xray_ = ox; render_frame_ = rf;
       PutDrawEnv(&draw);
@@ -8458,7 +12990,7 @@ class BootWindow {
     };
     GR_SetDepthState(0, 0);
     GR_EnableDepth(0);
-    if (static const bool xl = std::getenv("SF3N_RAYOSXLOG") != nullptr; xl) {
+    if (static const bool xl = envC("SF3N_RAYOSXLOG") != nullptr; xl) {
       int np = 0; for (const auto& pk : pks) if (!pk.empty() && (pk[0] >> 24) >= 0x20 && (pk[0] >> 24) < 0x40) ++np;
       std::fprintf(log, "RAYOSX dibujo: %zu paquetes, %d poligonos, caja %.1f,%.1f-%.1f,%.1f rc %d,%d %dx%d", pks.size(), np, double(x0), double(y0), double(x1), double(y1), rc.x, rc.y, rc.w, rc.h);
       { std::map<int,int> cc; for (const auto& pk : pks) if (!pk.empty()) cc[int(pk[0] >> 24)]++; std::fprintf(log, " frame %llu cmds", (unsigned long long)render_frame_); for (auto [k, v] : cc) std::fprintf(log, " %02x:%d", k, v); }
@@ -8477,7 +13009,7 @@ class BootWindow {
       near_z = corte;
       xray_ = true; xray_world_ = true;
       world_gain_ = std::clamp(xrayCfg("rayosx_brillo", "SF3N_RAYOSX_BRILLO", 35), 5, 200) / 100.0;
-      static const bool sinRecorte = std::getenv("SF3N_RAYOSX_SIN_RECORTE") != nullptr;
+      static const bool sinRecorte = envC("SF3N_RAYOSX_SIN_RECORTE") != nullptr;
       xray_cull_ = !sinRecorte; xray_cull_rc_ = rc;
       emitWorld(xray_view_, xray_alpha_);
       xray_cull_ = false;
@@ -8493,7 +13025,7 @@ class BootWindow {
       HudMap pm;
       pm.ox = 192.0 + adjX; pm.oy = 120.0 + adjY;
 
-      static const bool gameOrder = std::getenv("SF3N_RAYOSX_ORDEN_JUEGO") != nullptr;
+      static const bool gameOrder = envC("SF3N_RAYOSX_ORDEN_JUEGO") != nullptr;
       auto actorPk = [&](std::size_t pi) {
         const auto& pk = pks[pi];
         const auto c = pk[0] >> 24;
@@ -8512,7 +13044,7 @@ class BootWindow {
         if (c == 0xe1) { DR_TPAGE t{}; SetDrawTPage(&t, 1, 0, int(pk[0] & 0x1ff)); DrawPrim(&t); continue; }
         if (c >= 0x20 && c < 0x40) {
 
-          static const bool opaque = std::getenv("SF3N_RAYOSX_OPACO") != nullptr;
+          static const bool opaque = envC("SF3N_RAYOSX_OPACO") != nullptr;
           const bool keepSemi = !opaque;
           auto q = pk;
           if ((c & 4) && (c & 2) && !keepSemi) q[0] &= ~0x02000000u;
@@ -8547,7 +13079,7 @@ class BootWindow {
             if (gour) { std::size_t idx = 1 + (tex ? 2 : 1); for (int k = 1; k < n && idx < q.size(); ++k) { gr(q[idx]); idx += tex ? 3 : 2; } }
             q[0] &= ~0x02000000u;
           }
-          if (static const bool st = std::getenv("SF3N_RAYOSX_SINTEX") != nullptr; st && (c & 4)) {
+          if (static const bool st = envC("SF3N_RAYOSX_SINTEX") != nullptr; st && (c & 4)) {
             const bool quad = c & 8, gour = c & 0x10; const int n = quad ? 4 : 3;
             std::vector<std::uint32_t> f; f.push_back((q[0] & 0xe8ffffffu & ~0x04000000u) | 0x00ff00u);
             std::size_t idx = 1;
@@ -8591,7 +13123,7 @@ class BootWindow {
         const int band = int((render_frame_ * 2) % unsigned(h + 40)) - 20;
         const float sx = (x1 - x0) / float(w), sy = (y1 - y0) / float(h);
 
-        static const bool ruidoViejo = std::getenv("SF3N_RAYOSX_RUIDO_VIEJO") != nullptr;
+        static const bool ruidoViejo = envC("SF3N_RAYOSX_RUIDO_VIEJO") != nullptr;
         if (!ruidoViejo) {
           if (!xray_noise_up_ || xray_noise_mis_ != &mis()) {
             xray_noise_up_ = true; xray_noise_mis_ = &mis();
@@ -8651,19 +13183,25 @@ class BootWindow {
     return true;
   }
   void emitWorld(const ViewSetup& view, double alpha) {
-    if (static const char* cl = std::getenv("SF3N_CARASLOG"); cl && !xray_) {
+    using RClock = std::chrono::steady_clock;
+    const bool rep = !xray_;
+    const auto r0 = RClock::now();
+    double pm0[6]; for (int k = 0; k < 6; ++k) pm0[k] = g_reparto.pm[k];
+    auto rms = [](RClock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    if (static const char* cl = envC("SF3N_CARASLOG"); cl && !xray_) {
       static bool done = false;
       double b6[6]{};
-      static const unsigned long long desde = std::getenv("SF3N_CARASLOG_DESDE") ? std::strtoull(std::getenv("SF3N_CARASLOG_DESDE"), nullptr, 10) : 0;
-      static std::uint64_t lastF = 0; const bool cada = std::getenv("SF3N_CARASLOG_CADA") != nullptr;
+      static const unsigned long long desde = envC("SF3N_CARASLOG_DESDE") ? std::strtoull(envC("SF3N_CARASLOG_DESDE"), nullptr, 10) : 0;
+      static std::uint64_t lastF = 0; const bool cada = envC("SF3N_CARASLOG_CADA") != nullptr;
       if (cada && cur().field >= lastF + 25) { done = false; lastF = cur().field; }
       FILE* cf = cada ? nullptr : log;
       if (!done && cur().field >= desde && std::sscanf(cl, "%lf,%lf,%lf,%lf,%lf,%lf", &b6[0], &b6[1], &b6[2], &b6[3], &b6[4], &b6[5]) == 6 && !cur().rooms.empty()) {
         done = true;
         if (cada) { cf = std::fopen("caras.txt", "w"); if (!cf) return; const auto& C = cur().camera; std::fprintf(cf, "campo %llu\nCAM %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f eye %.3f %.3f %.3f f %.3f %.3f\n", (unsigned long long)cur().field, C.rot[0], C.rot[1], C.rot[2], C.rot[3], C.rot[4], C.rot[5], C.rot[6], C.rot[7], C.rot[8], C.eye[0], C.eye[1], C.eye[2], C.fx, C.fy); }
         std::vector<std::uint16_t> lista(cur().rooms.begin(), cur().rooms.end());
-        if (std::getenv("SF3N_CARASLOG_TODAS")) { lista.clear(); for (std::size_t q = 0; q < mis().rooms.size(); ++q) lista.push_back(std::uint16_t(q)); }
+        if (envC("SF3N_CARASLOG_TODAS")) { lista.clear(); for (std::size_t q = 0; q < mis().rooms.size(); ++q) lista.push_back(std::uint16_t(q)); }
         for (const auto r : lista) {
+          if (r >= mis().rooms.size()) continue;
           const auto& sc = mis().rooms[r].sections();
           for (std::size_t si = 0; si < sc.size(); ++si)
             for (std::size_t pi = 0; pi < sc[si].polygons.size(); ++pi) {
@@ -8692,7 +13230,7 @@ class BootWindow {
     room_pass_ = true;
     shadow_prims_.clear();
     std::size_t polys = 0;
-    for (const auto r : cur().rooms) polys += mis().rooms[r].polygonCount();
+    for (const auto r : cur().rooms) if (r < mis().rooms.size()) polys += mis().rooms[r].polygonCount();
     for (const auto& a : cur().actors)
       if (const auto* h = std::get_if<sf::assets::HmdModel>(&mis().models[a.model].geometry)) polys += h->triangles().size();
     for (const auto& o : cur().objects) {
@@ -8705,7 +13243,7 @@ class BootWindow {
     quads_.reserve(polys + 64);
     fx_tpages_.clear(); fx_tpages_.reserve(effects_.size() * 4 + 8 + kSnowTris + 4000);
     fx_lines_.clear(); fx_lines_.reserve(effects_.size() + 8);
-    fx_g3_.clear(); fx_g3_.reserve(effects_.size() * 4 + 8 + kSnowTris + 4000 + (std::getenv("SF3N_OBJDEBUG") ? polys * 4 : 0));
+    fx_g3_.clear(); fx_g3_.reserve(effects_.size() * 4 + 8 + kSnowTris + 4000 + (envC("SF3N_OBJDEBUG") ? polys * 4 : 0));
     {
       std::size_t at = 0;
       for (const auto& a : cur().actors)
@@ -8714,26 +13252,28 @@ class BootWindow {
         if (const auto* g = std::get_if<sf::assets::GmdModel>(&mis().models[o.model].geometry)) at += g->triangles().size();
       if (shadow_prims_.capacity() < at * 2 + 64) shadow_prims_.reserve(at * 2 + 64);
     }
-    if (twins_mission_ != &mis()) buildTwins();
+    if (twins_mission_ != &mis()) { const auto bt0 = RClock::now(); buildTwins(); std::fprintf(log, "port salas: buildTwins %.1f ms\n", rms(RClock::now() - bt0)); }
 
     if (!xray_) {
     flash_gain_ = 1.0;
 
     flash_pts_.clear();
+    lanzaLuz();
+    girLuz();
     if (static const int fz = envInt("SF3N_FOGONAZO_LUZ", 150); fz > 0)
       for (const auto& o : cur().objects) {
-        const bool isFlame = flameLevel() > 0 && mis().models[o.model].name == "FLAMETRK.GMD";
-        if (!(o.draw_flags & 0x10) && !isFlame) continue;
+        if (const auto& nm = mis().models[o.model].name; nm == "FLAMETRK.GMD" || nm == "FLAMEGDF.GMD") { const bool gir = nm[5] == 'G'; auto& bo = gir ? gir_boca_ : lanza_boca_; auto& ej = gir ? gir_eje_ : lanza_eje_; const auto p = o.xf.apply(kLanzaBoca[0], kLanzaBoca[1], kLanzaBoca[2]), q = o.xf.apply(kLanzaBoca[0], kLanzaBoca[1] - 50.0, kLanzaBoca[2]);
+          const double l = std::max(1e-6, std::hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2])); for (std::size_t i = 0; i < 3; ++i) { bo[i] = p[i]; ej[i] = (p[i] - q[i]) / l; } (gir ? gir_boca_t_ : lanza_boca_t_) = nowSeconds(); if (!gir) continue; }
+        if (!(o.draw_flags & 0x10)) continue;
         const auto* g = std::get_if<sf::assets::GmdModel>(&mis().models[o.model].geometry);
         if (!g) continue;
         double c[3] = {0, 0, 0}; int n = 0;
         for (const auto& t : g->triangles()) if (t.flags == 0 && !t.degenerate)
           for (int k = 0; k < 3; ++k) { const auto vi = t.vertex_indices[std::size_t(k)]; if (vi < g->vertices().size()) { const auto w = o.xf.apply(g->vertices()[vi].x, g->vertices()[vi].y, g->vertices()[vi].z); c[0] += w[0]; c[1] += w[1]; c[2] += w[2]; ++n; } }
         if (n && (o.draw_flags & 0x10)) flash_seen_.push_back({c[0] / n, c[1] / n, c[2] / n, nowSeconds()});
-        if (n && isFlame) noteFlame({c[0] / n, c[1] / n, c[2] / n}, o.xf, (o.draw_flags & 0x10) != 0);
-        else if (n) {
+        if (n) {
           const auto* wc = weaponConfigFor(mis().models[o.model].name);
-          if (static const bool hl = std::getenv("SF3N_HUMOLOG") != nullptr; hl) std::fprintf(log, "HUMO %s %s\n", mis().models[o.model].name.c_str(), (!wc || wc->humo) ? "si" : "no");
+          if (static const bool hl = envC("SF3N_HUMOLOG") != nullptr; hl) std::fprintf(log, "HUMO %s %s\n", mis().models[o.model].name.c_str(), (!wc || wc->humo) ? "si" : "no");
           if (!wc || wc->humo) noteMuzzle({c[0] / n, c[1] / n, c[2] / n}, o.xf);
         }
       }
@@ -8773,7 +13313,7 @@ class BootWindow {
         const double amt = std::min(140.0, sw / nv);
         taser_amt_ = std::max(taser_amt_ * 0.8, amt); taser_seen_ = now;
       } else if (now - taser_seen_ > 0.12) taser_amt_ = std::max(0.0, taser_amt_ - dt * 600.0);
-      if (static const bool tl = std::getenv("SF3N_TASERLOG") != nullptr; tl && (nv || taser_amt_ > 0)) std::fprintf(log, "TASER cuadro %llu vertices %d fuerza %.0f centro %.0f,%.0f,%.0f\n", (unsigned long long)render_frame_, nv, taser_amt_, taser_c_[0], taser_c_[1], taser_c_[2]);
+      if (static const bool tl = envC("SF3N_TASERLOG") != nullptr; tl && (nv || taser_amt_ > 0)) std::fprintf(log, "TASER cuadro %llu vertices %d fuerza %.0f centro %.0f,%.0f,%.0f\n", (unsigned long long)render_frame_, nv, taser_amt_, taser_c_[0], taser_c_[1], taser_c_[2]);
     }
     if (!flash_pts_.empty() && live_cache_mission_ == &mis()) {
       double sum = 0, wsum = 0;
@@ -8794,9 +13334,9 @@ class BootWindow {
         }
       }
       if (wsum > 0.5) flash_amp_ = std::clamp(sum / wsum, 0.0, 4.0);
-      if (static const bool fl = std::getenv("SF3N_FOGONAZOLOG") != nullptr; fl) std::fprintf(log, "FOGONAZO fuerza medida %.2f (peso %.1f)\n", flash_amp_, wsum);
+      if (static const bool fl = envC("SF3N_FOGONAZOLOG") != nullptr; fl) std::fprintf(log, "FOGONAZO fuerza medida %.2f (peso %.1f)\n", flash_amp_, wsum);
     }
-    if (static const bool fl = std::getenv("SF3N_FOGONAZOLOG") != nullptr; fl) { int nf = 0; for (const auto& o : cur().objects) nf += (o.draw_flags & 0x10) ? 1 : 0; std::fprintf(log, "FOGONAZO cuadro %llu objetos %zu con bit10 %d puntos %zu efectos %zu\n", (unsigned long long)render_frame_, cur().objects.size(), nf, flash_pts_.size(), effects_.size()); }
+    if (static const bool fl = envC("SF3N_FOGONAZOLOG") != nullptr; fl) { int nf = 0; for (const auto& o : cur().objects) nf += (o.draw_flags & 0x10) ? 1 : 0; std::fprintf(log, "FOGONAZO cuadro %llu objetos %zu con bit10 %d puntos %zu efectos %zu\n", (unsigned long long)render_frame_, cur().objects.size(), nf, flash_pts_.size(), effects_.size()); }
     if (static const bool on = envInt("SF3N_FOGONAZO_GLOBAL", 0) != 0; on) {
       double sl = 0, ss = 0;
       for (const auto& [key, cols] : cur().room_colors) {
@@ -8818,12 +13358,12 @@ class BootWindow {
         if (r < flash_base_) flash_base_ += (r - flash_base_) * 0.3; else flash_base_ += (r - flash_base_) * 0.01;
         flash_gain_ = std::clamp(r / std::max(flash_base_, 1e-3), 1.0, 3.0);
         if (flash_gain_ < 1.04) flash_gain_ = 1.0;
-        if (static const bool fl = std::getenv("SF3N_FOGONAZOLOG") != nullptr; fl) std::fprintf(log, "FOGONAZO cuadro %llu r %.3f base %.3f ganancia %.2f\n", (unsigned long long)render_frame_, r, flash_base_, flash_gain_);
+        if (static const bool fl = envC("SF3N_FOGONAZOLOG") != nullptr; fl) std::fprintf(log, "FOGONAZO cuadro %llu r %.3f base %.3f ganancia %.2f\n", (unsigned long long)render_frame_, r, flash_base_, flash_gain_);
       }
     }
     }
 
-    if (static const bool ll = std::getenv("SF3N_LUZSALALOG") != nullptr; ll && (render_frame_ % 10) == 0) std::fprintf(log, "LUZSALA cuadro %llu fg %.3f nv %d xa %d colores %zu\n", (unsigned long long)render_frame_, flash_gain_, int(night_vision_.load()), int(xray_actors_), cur().room_colors.size());
+    if (static const bool ll = envC("SF3N_LUZSALALOG") != nullptr; ll && (render_frame_ % 10) == 0) std::fprintf(log, "LUZSALA cuadro %llu fg %.3f nv %d xa %d colores %zu\n", (unsigned long long)render_frame_, flash_gain_, int(night_vision_.load()), int(xray_actors_), cur().room_colors.size());
     if (static const bool lzOn = envInt("SF3N_LUZ_SALA", 0) != 0; lzOn && !xray_actors_ && !night_vision_.load()) {
       if (room_luz_mission_ != &mis()) { room_luz_.clear(); room_luz_mission_ = &mis(); }
       std::map<std::uint16_t, std::array<double, 6>> acc;
@@ -8843,11 +13383,11 @@ class BootWindow {
         }
       }
       for (const auto& [rr, a] : acc) {
-        if (static const bool ll = std::getenv("SF3N_LUZSALALOG") != nullptr; ll && (render_frame_ % 10) == 0) std::fprintf(log, "LUZSALA suma sala %u vivo %.0f disco %.0f niebla %d\n", unsigned(rr), a[0] + a[1] + a[2], a[3] + a[4] + a[5], int(cur().fog_near));
+        if (static const bool ll = envC("SF3N_LUZSALALOG") != nullptr; ll && (render_frame_ % 10) == 0) std::fprintf(log, "LUZSALA suma sala %u vivo %.0f disco %.0f niebla %d\n", unsigned(rr), a[0] + a[1] + a[2], a[3] + a[4] + a[5], int(cur().fog_near));
         if (a[3] + a[4] + a[5] < 3000) continue;
         auto& g = room_luz_[rr];
         for (int ch = 0; ch < 3; ++ch) g[ch] = std::clamp(a[ch] / std::max(a[3 + ch], 1.0), 0.0, 4.0);
-        if (static const bool ll = std::getenv("SF3N_LUZSALALOG") != nullptr; ll && (render_frame_ % 10) == 0) std::fprintf(log, "LUZSALA sala %u %.3f %.3f %.3f\n", unsigned(rr), g[0], g[1], g[2]);
+        if (static const bool ll = envC("SF3N_LUZSALALOG") != nullptr; ll && (render_frame_ % 10) == 0) std::fprintf(log, "LUZSALA sala %u %.3f %.3f %.3f\n", unsigned(rr), g[0], g[1], g[2]);
       }
     }
 
@@ -8863,9 +13403,9 @@ class BootWindow {
       }
     }
     static const double smoothR = std::clamp(double(xrayCfg("luz_mezcla", "SF3N_LUZ_SUAVE", 0)), 0.0, 2000.0);
-    if (smoothR > 0 && smooth_mission_ != &mis()) buildSmooth(smoothR);
+    if (smoothR > 0 && smooth_mission_ != &mis()) { const auto bs0 = RClock::now(); buildSmooth(smoothR); std::fprintf(log, "port salas: buildSmooth %.1f ms\n", rms(RClock::now() - bs0)); }
     if (!xray_actors_) for (const auto r : cur().rooms) {
-      if (static const bool rl = std::getenv("SF3N_ROOMLIST") != nullptr; rl && log && (render_frame_ % 50) == 0) { std::fprintf(log, "ROOMLIST %u secs %zu live %d\n", unsigned(r), mis().rooms[r].sections().size(), int(std::count_if(cur().room_colors.begin(), cur().room_colors.end(), [&](const auto& kv) { return kv.first.first == r; }))); }
+      if (static const bool rl = envC("SF3N_ROOMLIST") != nullptr; rl && log && (render_frame_ % 50) == 0) { std::fprintf(log, "ROOMLIST %u secs %zu live %d\n", unsigned(r), mis().rooms[r].sections().size(), int(std::count_if(cur().room_colors.begin(), cur().room_colors.end(), [&](const auto& kv) { return kv.first.first == r; }))); }
       const auto& scene = mis().rooms[r];
       const unsigned bank = std::min<unsigned>(scene.textureBank(), 1u);
       for (std::size_t si = 0; si < scene.sections().size(); ++si) {
@@ -8880,7 +13420,7 @@ class BootWindow {
         if (static const bool keep = envInt("SF3N_COLOR_RECORDADO", 1) != 0; keep) {
           if (live_cache_mission_ != &mis()) { live_cache_.clear(); live_cache_mission_ = &mis(); }
           const auto key = std::make_pair(std::uint16_t(r), std::uint16_t(si));
-          if (live && !flash_pts_.empty()) if (static const bool fl = std::getenv("SF3N_FOGONAZOLOG") != nullptr; fl) {
+          if (live && !flash_pts_.empty()) if (static const bool fl = envC("SF3N_FOGONAZOLOG") != nullptr; fl) {
             if (auto ci = live_cache_.find(key); ci != live_cache_.end() && ci->second.size() == live->size()) {
               double a = 0, b = 0, dmin = 1e9;
               for (std::size_t i = 0; i < live->size(); ++i) { a += ((*live)[i] & 0xff) + (((*live)[i] >> 8) & 0xff); b += (ci->second[i] & 0xff) + ((ci->second[i] >> 8) & 0xff);
@@ -8949,7 +13489,7 @@ class BootWindow {
         }
         if (static const int dbgSec = envInt("SF3N_SECDBG", 0); dbgSec == 1 && !live) continue;
 
-        if (static const char* hr = std::getenv("SF3N_HIDEROOM"); hr) {
+        if (static const char* hr = envC("SF3N_HIDEROOM"); hr) {
 
           bool skip = false;
           for (const char* q = hr; q && *q; ) {
@@ -8992,7 +13532,7 @@ class BootWindow {
           if (rv.size() == sec.vertices.size()) ratioV = &rv;
         }
         for (const auto& poly : sec.polygons) {
-          static int trR = -1, trS = -1, trP = -1; if (static bool tr0 = false; !tr0) { tr0 = true; if (const char* e = std::getenv("SF3N_POLYTRACE")) std::sscanf(e, "%d:%d:%d", &trR, &trS, &trP); }
+          static int trR = -1, trS = -1, trP = -1; if (static bool tr0 = false; !tr0) { tr0 = true; if (const char* e = envC("SF3N_POLYTRACE")) std::sscanf(e, "%d:%d:%d", &trR, &trS, &trP); }
           const bool traced = int(r) == trR && int(si) == trS && int(&poly - sec.polygons.data()) == trP && render_frame_ % 20 == 0;
           if (traced) std::fprintf(log, "POLYTRACE cuadro %llu sala %d sec %d pol %d: vivo %d\n", (unsigned long long)render_frame_, trR, trS, trP, int(live != nullptr));
           if (!poly.renderable || poly.degenerate || poly.duplicate) continue;
@@ -9003,13 +13543,13 @@ class BootWindow {
             if (pi < twinsSec->size())
               for (const auto& tw : (*twinsSec)[pi]) if (cur().room_colors.count({tw.r, tw.s})) { other = true; break; }
             if (traced) std::fprintf(log, "POLYTRACE   gemelo dibujado %d\n", int(other));
-            if (other && std::getenv("SF3N_GEMELOS") == nullptr) continue;
+            if (other && envC("SF3N_GEMELOS") == nullptr) continue;
           }
           const unsigned count = poly.quad ? 4u : 3u;
           double doff[3] = {0, 0, 0};
           if (r < decal_n_.size() && si < decal_n_[r].size()) {
             const auto& dn = decal_n_[r][si][std::size_t(&poly - sec.polygons.data())];
-            if ((dn[0] != 0.f || dn[1] != 0.f || dn[2] != 0.f) && std::getenv("SF3N_SIN_CALCO") == nullptr) {
+            if ((dn[0] != 0.f || dn[1] != 0.f || dn[2] != 0.f) && envC("SF3N_SIN_CALCO") == nullptr) {
               const auto v0 = poly.vertex_indices[0];
               const double toEye = dn[0] * (view.eye[0] - VX(v0)) + dn[1] * (view.eye[1] - VY(v0)) + dn[2] * (view.eye[2] - VZ(v0));
               const double k = toEye >= 0 ? 2.0 : -2.0;
@@ -9029,7 +13569,7 @@ class BootWindow {
             const double pull = std::min({double(buriedGap) / std::max(std::fabs(ey) / l, 0.2) + 3.0, 120.0, l * 0.5});
             x += ex / l * pull; y += ey / l * pull; z += ez / l * pull;
           };
-          if (static const int pd = std::getenv("SF3N_POLYDBG") ? int(std::strtol(std::getenv("SF3N_POLYDBG"), nullptr, 16)) : -1; pd >= 0 && poly.texture_page == pd && (render_frame_ % 60) == 0) {
+          if (static const int pd = envC("SF3N_POLYDBG") ? int(std::strtol(envC("SF3N_POLYDBG"), nullptr, 16)) : -1; pd >= 0 && poly.texture_page == pd && (render_frame_ % 60) == 0) {
             std::fprintf(log, "POLYDBG cuadro %llu sala %u sec %zu poli %zu vivo %d clut %04x uv", (unsigned long long)render_frame_, unsigned(r), si, std::size_t(&poly - sec.polygons.data()), int(live != nullptr), poly.clut);
             for (unsigned c = 0; c < count; ++c) std::fprintf(log, " (%u,%u)", poly.uv[c].u, poly.uv[c].v);
             std::fprintf(log, " v");
@@ -9041,7 +13581,7 @@ class BootWindow {
 
           const bool rampaParque = mis().name.find("ARENA05") != std::string::npos;
           if (behind == count) continue;
-          if (static const double nc = std::getenv("SF3N_NEARCULL") ? std::atof(std::getenv("SF3N_NEARCULL")) : 0.0; nc > 0) {
+          if (static const double nc = envC("SF3N_NEARCULL") ? std::atof(envC("SF3N_NEARCULL")) : 0.0; nc > 0) {
             bool nearV = false; for (unsigned c = 0; c < count; ++c) nearV |= depth_[poly.vertex_indices[c]] < nc;
             if (nearV) continue;
           }
@@ -9049,18 +13589,19 @@ class BootWindow {
           if (smoothR > 0 && r < smooth_.size() && si < smooth_[r].size()) { const auto pi = std::size_t(&poly - sec.polygons.data()); if (pi < smooth_[r][si].size()) sm = &smooth_[r][si][pi]; }
           auto colRaw = [&](unsigned c, int ch) -> double {
 
-            if (static const bool rt = std::getenv("SF3N_ROOMTINT") != nullptr; rt) return ch == 0 ? double((r * 4) & 0xff) : ch == 1 ? double((si * 4) & 0xff) : 64.0;
+            if (static const bool rt = envC("SF3N_ROOMTINT") != nullptr; rt) return ch == 0 ? double((r * 4) & 0xff) : ch == 1 ? double((si * 4) & 0xff) : 64.0;
 
             auto taserAdd = [&] {
-              if (taser_amt_ <= 0.5) return 0.0;
+              const auto fvi = poly.vertex_indices[c]; const double fuego = fuego_luz_.empty() ? 0.0 : fuegoSuma(double(VX(fvi)), double(VY(fvi)), double(VZ(fvi)), ch);
+              if (taser_amt_ <= 0.5) return fuego;
               static const double R = 1100.0, tint[3] = {0.04, 0.10, 1.0};
               const auto vi = poly.vertex_indices[c];
               const double d = std::hypot(double(VX(vi)) - taser_c_[0], double(VY(vi)) - taser_c_[1], double(VZ(vi)) - taser_c_[2]);
-              if (d >= R) return 0.0;
+              if (d >= R) return fuego;
               const double t = 1.0 - d / R;
               const double flick = 0.85 + 0.15 * std::sin(nowSeconds() * 47.0);
               static const double ta = envInt("SF3N_TASER_FUERZA", 120) / 100.0;
-              return taser_amt_ * ta * flick * tint[ch] * t * t;
+              return fuego + taser_amt_ * ta * flick * tint[ch] * t * t;
             };
             auto flashGain = [&] {
               double g = 1.0;
@@ -9089,7 +13630,7 @@ class BootWindow {
                 return std::min(255.0, std::max(0.0, val) * flashGain() + taserAdd());
               }
               {
-                static const bool nv = std::getenv("SF3N_NIEBLA_VIVA") != nullptr;
+                static const bool nv = envC("SF3N_NIEBLA_VIVA") != nullptr;
                 double fv = 1.0;
                 if (nv && cur().fog_far > cur().fog_near && cur().fog_near > 0) fv = std::clamp((cur().fog_far + fog_shift_ - depth_[poly.vertex_indices[c]]) / (cur().fog_far - cur().fog_near), 0.0, 1.0);
                 return std::min(255.0, double(((*base)[poly.vertex_indices[c]] >> (8 * ch)) & 0xff) * fv * flashGain() + taserAdd());
@@ -9099,7 +13640,7 @@ class BootWindow {
             const auto v = baseCol(poly.vertex_indices[c]);
 
             double f = 1.0;
-            static const bool nvTest = std::getenv("SF3N_PRUEBA_NOVIVA_SIN_NIEBLA") != nullptr;
+            static const bool nvTest = envC("SF3N_PRUEBA_NOVIVA_SIN_NIEBLA") != nullptr;
             if (!noFogTest() && !nvTest && cur().fog_far > cur().fog_near && cur().fog_near > 0)
               f = std::clamp((cur().fog_far + fog_shift_ - depth_[poly.vertex_indices[c]]) / (cur().fog_far - cur().fog_near), 0.0, 1.0);
             const double g = flash_gain_ * flashGain();
@@ -9115,7 +13656,7 @@ class BootWindow {
               }
               return std::min(255.0, S * f * g + taserAdd() * f);
             }
-            if (static const bool rec = std::getenv("SF3N_LUZ_RECORDADA") != nullptr; rec && ratioV) {
+            if (static const bool rec = envC("SF3N_LUZ_RECORDADA") != nullptr; rec && ratioV) {
               const float rr = (*ratioV)[poly.vertex_indices[c]][std::size_t(ch)];
               const double dv = double(((sec.vertices[poly.vertex_indices[c]].color >> (5 * ch)) & 31) << 3);
               if (rr >= 0.f) return std::min(255.0, dv * double(rr) * f * g + taserAdd() * f);
@@ -9124,7 +13665,7 @@ class BootWindow {
             if (!fixCol.empty()) {
               const auto& fc = fixCol[poly.vertex_indices[c]];
 
-              static const bool sinCorte = std::getenv("SF3N_BORDES_SIN_CORTE") != nullptr;
+              static const bool sinCorte = envC("SF3N_BORDES_SIN_CORTE") != nullptr;
               const bool beyond = !sinCorte && !noFogTest() && cur().fog_far > 0 && depth_[poly.vertex_indices[c]] >= cur().fog_far + fog_shift_;
               const double ff = fc[3] > 0.5f ? (beyond ? 0.0 : 1.0) : f;
               return std::min(255.0, double(fc[std::size_t(ch)]) * ff * g + taserAdd() * ff);
@@ -9136,18 +13677,18 @@ class BootWindow {
             }
             return std::min(255.0, double(((v >> (5 * ch)) & 31) << 3) * lz * f * g + taserAdd() * f);
           };
-          static int dbgR = -1, dbgS = -1; if (static bool rd = false; !rd) { rd = true; if (const char* e = std::getenv("SF3N_SECCION_ROJA")) std::sscanf(e, "%d:%d", &dbgR, &dbgS); }
+          static int dbgR = -1, dbgS = -1; if (static bool rd = false; !rd) { rd = true; if (const char* e = envC("SF3N_SECCION_ROJA")) std::sscanf(e, "%d:%d", &dbgR, &dbgS); }
           const bool dbgRed = (dbgR == -5) || (int(r) == dbgR && (dbgS < 0 || int(si) == dbgS) && !(dbgS == -3 && si != 2));
           auto col = [&](unsigned c, int ch) { if (dbgR == -5) { static const int pr[6][3] = {{255,0,0},{0,255,0},{0,0,255},{255,255,0},{255,0,255},{0,255,255}}; if (int(r) == 74) return colRaw(c, ch) * world_gain_; return double(pr[r % 6][ch]); } if (dbgRed && dbgS == -3) { const std::size_t pi = std::size_t(&poly - sec.polygons.data()); static const int pl2[8][3] = {{255,0,0},{0,255,0},{0,0,255},{255,255,0},{255,0,255},{0,255,255},{255,128,0},{255,255,255}}; return double(pl2[pi % 8][ch]); } if (dbgRed && dbgS == -2) { static const int pal[13][3] = {{255,0,0},{0,255,0},{0,0,255},{255,255,0},{255,0,255},{0,255,255},{255,128,0},{128,0,255},{255,255,255},{128,128,0},{0,128,128},{128,0,0},{0,0,128}}; return double(pal[si % 13][ch]); } if (dbgRed) return ch == 0 ? 255.0 : 0.0; return (nv_flat_ && nv_tint_ && ch != 1) ? 0.0 : colRaw(c, ch) * world_gain_; };
 
           const bool semiPoly = !(poly.texture_page & 0x80);
-          if (static const bool sd = std::getenv("SF3N_SEMIDBG") != nullptr; sd && (behind > 0 || semiPoly)) {
+          if (static const bool sd = envC("SF3N_SEMIDBG") != nullptr; sd && (behind > 0 || semiPoly)) {
             double dmin = 1e9, dmax = -1e9;
             for (unsigned c = 0; c < count; ++c) { dmin = std::min(dmin, depth_[poly.vertex_indices[c]]); dmax = std::max(dmax, depth_[poly.vertex_indices[c]]); }
             if (dmin < 300) std::fprintf(log, "SEMIDBG cuadro %llu campo %llu sala %u sec %zu poli %zu semi %d detras %u prof %.0f..%.0f tp %04x vivo %d\n", (unsigned long long)render_frame_, (unsigned long long)cur().field, unsigned(r), si, std::size_t(&poly - sec.polygons.data()), int(semiPoly), behind, dmin, dmax, unsigned(poly.texture_page), int(live != nullptr));
           }
           if (traced) std::fprintf(log, "POLYTRACE   detras %u semi %d\n", behind, int(semiPoly));
-          if (static const bool sr = std::getenv("SF3N_PRUEBA_SIN_RECORTE") != nullptr; sr) behind = 0;
+          if (static const bool sr = envC("SF3N_PRUEBA_SIN_RECORTE") != nullptr; sr) behind = 0;
           if (behind > 0 || semiPoly) {
 
             static const bool comoPs1 = xrayCfg("cerca_como_ps1", "SF3N_CERCA_COMO_PS1", 0) != 0;
@@ -9183,7 +13724,7 @@ class BootWindow {
           for (unsigned c = 0; c < count; ++c) {
             const std::size_t vi = poly.vertex_indices[c];
             double x = double(VX(vi)) + doff[0], y = double(VY(vi)) + doff[1], z = double(VZ(vi)) + doff[2]; pullV(x, y, z);
-            sv[c] = SVECTOR{short(std::lround(x)), short(std::lround(y)), short(std::lround(z)), 0};
+            sv[c] = SVECTOR{short(sf3_lround(x)), short(sf3_lround(y)), short(sf3_lround(z)), 0};
           }
           long xy[4]{}, dq{}, fl{};
           if (poly.quad) {
@@ -9242,17 +13783,22 @@ class BootWindow {
       }
     }
     room_pass_ = false;
+    const auto r1 = RClock::now();
     drawModels(alpha, view);
+    const auto r2 = RClock::now();
+    if (rep) g_reparto.pm[5] += portMs(port_obj_t0_, r2);
     if (!xray_) {
       tickFxClock();
       if (nowSeconds() - effects_time_ < 0.25) drawEffects(view);
       drawSnow(view);
       drawBreath(view);
       drawSmoke(view);
-      drawFlames(view);
+      lanzaDibuja(view);
+      girDibuja(view);
     }
+    const auto r3 = RClock::now();
     last_pgxp_ = PGXP_GetIndex(0);
-    if (static const bool pl = std::getenv("SF3N_PGXPLOG") != nullptr; pl) {
+    if (static const bool pl = envC("SF3N_PGXPLOG") != nullptr; pl) {
       static unsigned mx = 0; const unsigned ix = PGXP_GetIndex(0);
       if (ix > mx || ix == 0xffffu) { mx = ix; std::fprintf(log, "PGXP indice %u (cuadro %llu)\n", ix, (unsigned long long)render_frame_); }
     }
@@ -9263,14 +13809,83 @@ class BootWindow {
     {
       static const float pf = float(envInt("SF3N_SALA_ATRAS", 0)) / 100.0f;
       GR_SetPolygonOffset(1.0F * pf, 32.0F * pf);
+      if (rep) g_gpumarks.mark(GpuMarks::kSalasAntes);
+      static const bool od = envC("SF3N_SOBREDIBUJO") != nullptr;
+      static GLuint odq = 0; if (od && !odq) glGenQueries(1, &odq);
+      if (od && rep) glBeginQuery(GL_SAMPLES_PASSED, odq);
+
+      static const int tileCfg = xrayCfg("teselas_gpu", "SF3N_TESELAS_GPU", 2);
+      static const int prepCfg = xrayCfg("prepasada_salas", "SF3N_PREPASADA", 2);
+      static int tileChoice = tileCfg == 2 ? -1 : tileCfg, prepChoice = prepCfg == 2 ? -1 : prepCfg;
+      static unsigned long long abFrames = 0;
+
+      static const std::string tarjeta = [] { const char* r = reinterpret_cast<const char*>(glGetString(GL_RENDERER)); const char* v = reinterpret_cast<const char*>(glGetString(GL_VERSION)); return std::string(r ? r : "?") + " | " + (v ? v : "?"); }();
+      static const std::string cachePath = BootWindow::dataDir() + "rendimiento_tarjeta.txt";
+      auto saveCache = [&] {
+        if (FILE* cf = std::fopen(cachePath.c_str(), "w")) {
+          std::fprintf(cf, "tarjeta=%s\nteselas=%d\nprepasada=%d\n", tarjeta.c_str(), tileCfg == 2 ? tileChoice : -1, prepCfg == 2 ? prepChoice : -1);
+          std::fclose(cf);
+        }
+      };
+      if (static bool leido = false; !leido) {
+        leido = true;
+        if (FILE* cf = std::fopen(cachePath.c_str(), "r")) {
+          char line[512]; std::string tj; int te = -1, pr = -1;
+          while (std::fgets(line, sizeof line, cf)) {
+            std::string l(line); while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            if (l.rfind("tarjeta=", 0) == 0) tj = l.substr(8);
+            else if (l.rfind("teselas=", 0) == 0) te = std::atoi(l.c_str() + 8);
+            else if (l.rfind("prepasada=", 0) == 0) pr = std::atoi(l.c_str() + 10);
+          }
+          std::fclose(cf);
+          if (tj == tarjeta) {
+            if (tileCfg == 2 && (te == 0 || te == 1)) tileChoice = te;
+            if (prepCfg == 2 && (pr == 0 || pr == 1)) prepChoice = pr;
+            std::fprintf(log, "rendimiento: decisiones guardadas para esta tarjeta (%s): teselas %d, prepasada %d\n", tarjeta.c_str(), tileChoice, prepChoice);
+          } else std::fprintf(log, "rendimiento: tarjeta distinta a la guardada: se vuelve a probar\n");
+        }
+      }
+      bool tilesOn = tileChoice == 1, prep = prepChoice == 1;
+      auto decide = [&](int& choice, const char* what) {
+        tilesOn = tileChoice == 1; prep = prepChoice == 1;
+        const bool on = ((abFrames++ / 120) & 1) == 0;
+        if (abFrames >= 2400 && g_gpumarks.prepN[0] > 300 && g_gpumarks.prepN[1] > 300) {
+          const double a0 = g_gpumarks.prepSum[0] / g_gpumarks.prepN[0], a1 = g_gpumarks.prepSum[1] / g_gpumarks.prepN[1];
+          choice = a1 < a0 * 0.97 ? 1 : 0;
+          std::fprintf(log, "%s: sin %.2f ms, con %.2f ms por cuadro (salas) -> %s\n", what, a0, a1, choice ? "con" : "sin");
+          saveCache();
+          abFrames = 0; g_gpumarks.prepSum[0] = g_gpumarks.prepSum[1] = 0; g_gpumarks.prepN[0] = g_gpumarks.prepN[1] = 0;
+          return false;
+        }
+        if (abFrames >= 20000 || !g_gpumarks.ok) { choice = 0; abFrames = 0; return false; }
+        g_gpumarks.curMode = on ? 1 : 0;
+        return on;
+      };
+      g_gpumarks.curMode = -1;
+      if (tileChoice < 0) { const bool on = decide(tileChoice, "teselas de las salas"); if (tileChoice < 0) { tilesOn = on; prep = false; } }
+      else if (prepChoice < 0) { const bool on = decide(prepChoice, "prepasada de salas"); if (prepChoice < 0) prep = on; }
+      if (tileChoice >= 0) tilesOn = tileChoice == 1;
+      if (prepChoice >= 0) prep = prepChoice == 1;
+      g_psyx_tilesActive = tilesOn ? 1 : 0;
+      g_psyx_depthPrepass = prep ? 1 : 0;
+      g_psyx_roomPass = 1;
+      if (rep) GR_TileFrame();
       DrawOTag(reinterpret_cast<u_long*>(&ot_room_.back()));
+      g_psyx_roomPass = 0;
+      g_psyx_depthPrepass = 0;
+      if (od && rep) {
+        glEndQuery(GL_SAMPLES_PASSED); GLuint n = 0; glGetQueryObjectuiv(odq, GL_QUERY_RESULT, &n);
+        static double acc = 0; static int k = 0; acc += n; if (++k == 120) { GLint vp[4]; glGetIntegerv(GL_VIEWPORT, vp); std::fprintf(log, "SOBREDIBUJO salas %.2f fragmentos por pixel (%.0f por cuadro, vista %dx%d)\n", acc / k / (double(vp[2]) * vp[3]), acc / k, vp[2], vp[3]); acc = 0; k = 0; }
+      }
+      if (rep) g_gpumarks.mark(GpuMarks::kSalas);
       GR_SetPolygonOffset(0.0F, 0.0F);
     }
     DrawOTag(reinterpret_cast<u_long*>(&ot_.back()));
+    if (rep) g_gpumarks.mark(GpuMarks::kPersonajes);
     if (!shadow_prims_.empty()) {
 
       DR_TPAGE sp{};
-      static const bool dbg = std::getenv("SF3N_SHADOWDEBUG") != nullptr;
+      static const bool dbg = envC("SF3N_SHADOWDEBUG") != nullptr;
       SetDrawTPage(&sp, 1, 0, GetTPage(0, dbg ? 1 : 2, 0, 0));
       DrawPrim(&sp);
       GR_SetBlendMode(BM_SUBTRACT);
@@ -9287,13 +13902,25 @@ class BootWindow {
     GR_SetDepthState(1, 0);
 
     static float semiSlope = 0.5F, semiUnits = 1.0F;
-    if (static bool rd = false; !rd) { rd = true; if (const char* po = std::getenv("SF3N_SEMI_OFFSET")) std::sscanf(po, "%f:%f", &semiSlope, &semiUnits); }
+    if (static bool rd = false; !rd) { rd = true; if (const char* po = envC("SF3N_SEMI_OFFSET")) std::sscanf(po, "%f:%f", &semiSlope, &semiUnits); }
+    if (rep) g_gpumarks.mark(GpuMarks::kSombras);
     GR_SetPolygonOffset(semiSlope, semiUnits);
     DrawOTag(reinterpret_cast<u_long*>(&ot_semi_.back()));
+    if (rep) g_gpumarks.mark(GpuMarks::kTransp);
     GR_SetPolygonOffset(0.0F, 0.0F);
     GR_SetBlendMode(BM_NONE);
     GR_SetDepthState(0, 0);
     GR_EnableDepth(0);
+    if (rep) {
+      const auto r4 = RClock::now();
+      g_reparto.salas += rms(r1 - r0); g_reparto.modelos += rms(r2 - r1); g_reparto.efectos += rms(r3 - r2); g_reparto.envio += rms(r4 - r3); ++g_reparto.n;
+    }
+    if (rep) if (const double tot = rms(RClock::now() - r0); tot > 20.0) {
+      static int lineas = 0;
+      double tms[3]; GR_TileFrameMs(tms);
+      if (lineas++ < 20) std::fprintf(log, "port cuadro lento del mundo: %.1f ms (salas %.1f, personajes y objetos %.1f [vertices y luz %.1f, pies %.1f, texturas %.1f, triangulos %.1f, sombras %.1f, objetos %.1f], efectos %.1f, envio %.1f [teselas: crear %.1f, descodificar %.1f (%.0f)]), campo %llu\n",
+                                       tot, rms(r1 - r0), rms(r2 - r1), g_reparto.pm[0] - pm0[0], g_reparto.pm[1] - pm0[1], g_reparto.pm[2] - pm0[2], g_reparto.pm[3] - pm0[3], g_reparto.pm[4] - pm0[4], g_reparto.pm[5] - pm0[5], rms(r3 - r2), rms(RClock::now() - r3), tms[0], tms[1], tms[2], (unsigned long long)field_no_);
+    }
   }
 
   struct HudMap {
@@ -9306,7 +13933,8 @@ class BootWindow {
       if (dw == 368 || dw <= 0) return float(192.0 + (gx + ox - ax - 192.0) * (384.0 / 368.0));
       return float(192.0 + (gx + ox - ax - dw * 0.5) * (384.0 / dw));
     }
-    float x(double gx) const { return float(gax + (bx(gx) - gax) * gsc + gsx); }
+    double hsx = 0;
+    float x(double gx) const { return float(gax + (bx(gx) - gax) * gsc + gsx + hsx); }
 
     static inline double center_y = 120.0;
     float y(double gy) const { return float(gay + (gy + oy - ay - center_y + 120.0 - gay) * gsc); }
@@ -9328,8 +13956,10 @@ class BootWindow {
 
   static void e3Area(HudMap& m, std::uint32_t w) {
     const double x = double(w & 0x3ff), y = double((w >> 10) & 0x3ff);
-    if (x != 0) { m.ax = 0; m.ay = 0; } else { m.ax = x; m.ay = y; }
+    if (x != 0) { m.ax = 0; m.ay = e3_buffer_base_ ? (y >= 240.0 ? 240.0 : 0.0) : 0.0; } else { m.ax = x; m.ay = y; }
   }
+
+  static inline bool e3_buffer_base_ = false;
   static bool blackish(std::uint32_t c) { return (c & 0xff) < 0x18 && ((c >> 8) & 0xff) < 0x18 && ((c >> 16) & 0xff) < 0x18; }
   static double sx11(std::uint32_t xy) { return double(std::int32_t(xy << 21) >> 21); }
   static double sy11(std::uint32_t xy) { return double(std::int32_t((xy >> 16) << 21) >> 21); }
@@ -9361,7 +13991,7 @@ class BootWindow {
       auto img = sf::disc::Iso9660Image::open(cue);
       const std::string id = discIdOf(cue);
       auto exe = img.readFile(id);
-      if (g_idioma_actual && *g_idioma_actual == "ru") (void)rufont::patchExe(dataDir() + "textos_ru.pak", exe);
+      if (g_idioma_actual && *g_idioma_actual == "ru") { std::string pk; (void)rufont::patchRu(dataDir(), exe, pk); }
       loadGameFont(exe, id.rfind("SLUS", 0) == 0 || id.rfind("SCUS", 0) == 0);
     } catch (const std::exception&) {}
   }
@@ -9430,8 +14060,17 @@ class BootWindow {
   std::vector<StyledGlyph> gameLayout(const std::string& s0, bool allCaps = false) const {
 
     const bool ruText = uiLang() == 2 || rufont::hasCyrillic(s0);
-    const std::string s = ruText ? rufont::utf8ToRu(s0) : s0;
+    const std::string s = ruText ? rufont::utf8ToRu(s0, allCaps) : s0;
     std::vector<StyledGlyph> out;
+    if (ruText && rufont::vit) {
+      for (const unsigned char c : s) {
+        if (c == '<' || c == '>') { out.push_back({{c == '<' ? -1 : -2, 0}, 4, false}); continue; }
+        if (c == '%' || c == '/') { out.push_back({{c == '%' ? -3 : -4, 0}, c == '%' ? 7 : 5, false}); continue; }
+        const unsigned char* g = rufont::vitTab + c * 3u;
+        if (c == ' ' || !g[2]) out.push_back({{0, 0}, 4, true}); else out.push_back({{g[0], g[1]}, g[2], false});
+      }
+      return out;
+    }
     bool capNext = true;
     for (std::size_t i = 0; i < s.size();) {
       std::uint32_t cp = static_cast<unsigned char>(s[i]);
@@ -9441,6 +14080,7 @@ class BootWindow {
       if (cp == ' ') { out.push_back({{0, 0}, 4, true}); continue; }
       GameGlyph g{};
       if (cp == '<' || cp == '>') { out.push_back({{cp == '<' ? -1 : -2, 0}, 4, false}); continue; }
+      if (cp == '%' || cp == '/') { out.push_back({{cp == '%' ? -3 : -4, 0}, cp == '%' ? 7 : 5, false}); capNext = false; continue; }
       const bool cap = ruText ? (cp >= 'A' && cp <= 'Z') : (allCaps || (capNext && ((cp | 0x20) >= 'a' && (cp | 0x20) <= 'z' || cp >= 0xc0)));
       if (!gameGlyph(cp, cap, g)) { out.push_back({{0, 0}, 4, true}); continue; }
       out.push_back({g, gameGlyphWidth(g), false});
@@ -9467,6 +14107,13 @@ class BootWindow {
     for (const auto& gl : gameLayout(s, allCaps)) {
       if (gl.space) { cx += float(gl.w) * scale; prevGlyph = false; continue; }
       if (prevGlyph) cx += 2.0f * scale;
+      if (gl.g.u == -3 || gl.g.u == -4) {
+        const float w = float(gl.w) * scale, t = 1.3f * scale, ya = y + 0.5f * scale, yb = y + 7.5f * scale;
+        POLY_F4 q{}; setPolyF4(&q); setRGB0(&q, r, g, b); setXY4(&q, cx + w - t, ya, cx + w, ya, cx, yb, cx + t, yb); DrawPrim(&q);
+        if (gl.g.u == -3) { const float s = 2.0f * scale;
+          menuRect(cx, ya, cx + s, ya + s, r, g, b, false); menuRect(cx + w - s, yb - s, cx + w, yb, r, g, b, false); }
+        cx += w; prevGlyph = true; continue;
+      }
       if (gl.g.u < 0) {
 
         POLY_F3 t{};
@@ -9511,6 +14158,11 @@ class BootWindow {
         {'h', {0, 48}}, {'i', {8, 48}}, {'j', {16, 48}}, {'k', {24, 48}}, {'l', {0, 56}}, {'m', {8, 56}}, {'n', {16, 56}},
         {'o', {24, 56}}, {'p', {32, 0}}, {'q', {40, 0}}, {'r', {48, 0}}, {'s', {56, 0}}, {'t', {32, 8}}, {'u', {40, 8}},
         {'v', {48, 8}}, {'w', {56, 8}}, {'x', {32, 16}}, {'y', {40, 16}}, {'z', {48, 16}}};
+    if (rufont::vit && uiLang() == 2) {
+      static std::array<FontCell, 256> T{}; const auto k = std::size_t(static_cast<unsigned char>(c)); const unsigned char* g = rufont::vitTab + k * 3u;
+      if (c == ' ' || !g[2]) return nullptr;
+      T[k] = {g[0], g[1]}; return &T[k];
+    }
     auto it = m.find(c);
     return it == m.end() ? nullptr : &it->second;
   }
@@ -9528,6 +14180,7 @@ class BootWindow {
   }
 
   int glyphWidth(unsigned tpage, std::uint16_t clut, const FontCell& fc) const {
+    if (rufont::vit && uiLang() == 2) for (int c = 33; c < 256; ++c) if (const unsigned char* g = rufont::vitTab + c * 3; g[2] && g[0] == fc.u && g[1] == fc.v) return g[2];
     int w = 0;
     const int maxw = fc.u >= 64 ? 14 : 8;
     for (int x = 0; x < maxw; ++x) {
@@ -9576,6 +14229,7 @@ class BootWindow {
         {"IZQUIERDA", "ВЛЕВО"}, {"DERECHA", "ВПРАВО"}, {"FLECHAS", "СТРЕЛКИ"}, {"CRUCETA", "КРЕСТОВИНА"}, {"CLIC IZQ", "ЛКМ"}, {"CLIC DER", "ПКМ"},
         {"RUEDA", "КОЛЕСО"}, {"RATON", "МЫШЬ"}, {"MAYUS", "shift"}, {"RETROCESO", "backspace"}};
     if (auto it = kRu.find(l); it != kRu.end()) l = it->second;
+    if (rufont::vit) return rufont::utf8ToVit(l);
     std::string o;
     for (std::size_t i = 0; i < l.size();) {
       const unsigned char c = static_cast<unsigned char>(l[i]);
@@ -9602,7 +14256,7 @@ class BootWindow {
   }
 
   bool promptRound(int action, char& letter, int& r, int& g, int& b) const {
-    static const bool fakeXbox = std::getenv("SF3N_PRUEBA_MANDO_XBOX") != nullptr;
+    static const bool fakeXbox = envC("SF3N_PRUEBA_MANDO_XBOX") != nullptr;
     if (!((last_input_pad_ && pad_) || fakeXbox) || action < 0) return false;
     static const bool off = envInt("SF3N_BOTONES_REDONDOS", 1) == 0;
     if (off) return false;
@@ -9669,7 +14323,7 @@ class BootWindow {
         sprs.push_back(s);
       }
     }
-    if (static const bool pl = std::getenv("SF3N_PROMPTLOG") != nullptr; pl) {
+    if (static const bool pl = envC("SF3N_PROMPTLOG") != nullptr; pl) {
       static int n = 0;
       if (n++ % 200 == 0) {
         std::fprintf(log, "prompts: %zu sprites, icono=%d:", sprs.size(), int(anyIcon));
@@ -9720,7 +14374,7 @@ class BootWindow {
       const std::uint32_t flat = 0x60000000u | std::uint32_t(r) | (std::uint32_t(g) << 8) | (std::uint32_t(b) << 16);
       Packets rep;
       auto xy = [](int x, int y) { return (std::uint32_t(y & 0x7ff) << 16) | std::uint32_t(x & 0x7ff); };
-      const int x0 = int(std::lround(ic.x)), y0 = int(std::lround(ic.y)) - 2;
+      const int x0 = int(sf3_lround(ic.x)), y0 = int(sf3_lround(ic.y)) - 2;
       if (round) {
 
         const std::uint32_t fc = 0xfd000000u | std::uint32_t(rr) | (std::uint32_t(rg) << 8) | (std::uint32_t(rb) << 16);
@@ -9728,12 +14382,12 @@ class BootWindow {
         rep.push_back({fc, xy(x0 + 6, y0 + 6), (6u * 16u + 8u) | (std::uint32_t(std::uint8_t(rl)) << 16) | (darkLetter ? 1u << 24 : 0u)});
         replace[ic.idx] = std::move(rep);
         continue;
-        if (static const bool pl = std::getenv("SF3N_PROMPTLOG") != nullptr; pl) std::fprintf(log, "boton redondo %c glifos %zu ancho %d\n", rl, glyphs.size(), glyphs.empty() ? -1 : glyphs.front().second);
+        if (static const bool pl = envC("SF3N_PROMPTLOG") != nullptr; pl) std::fprintf(log, "boton redondo %c glifos %zu ancho %d\n", rl, glyphs.size(), glyphs.empty() ? -1 : glyphs.front().second);
         if (!glyphs.empty() && glyphs.front().first) {
           const auto& [gfc, gw] = glyphs.front();
 
           const std::uint32_t white = (orig[0] & 0xfe000000u) | (rl == 'Y' && rr > 200 && rg > 150 ? 0x202020u : 0x808080u);
-          rep.push_back({white, xy(x0 + 6 - gw / 2, int(std::lround(ic.y))), std::uint32_t(gfc->u) | (std::uint32_t(gfc->v) << 8) | (std::uint32_t(ic.clut) << 16), (8u << 16) | std::uint32_t(gw)});
+          rep.push_back({white, xy(x0 + 6 - gw / 2, int(sf3_lround(ic.y))), std::uint32_t(gfc->u) | (std::uint32_t(gfc->v) << 8) | (std::uint32_t(ic.clut) << 16), (8u << 16) | std::uint32_t(gw)});
         }
         replace[ic.idx] = std::move(rep);
         continue;
@@ -9748,7 +14402,7 @@ class BootWindow {
         if (!fc) { gx += 4; first = true; continue; }
         if (!first) gx += 2;
         first = false;
-        rep.push_back({(orig[0] & 0xff000000u) | col, xy(gx, int(std::lround(ic.y))), std::uint32_t(fc->u) | (std::uint32_t(fc->v) << 8) | (std::uint32_t(ic.clut) << 16), (8u << 16) | std::uint32_t(gw)});
+        rep.push_back({(orig[0] & 0xff000000u) | col, xy(gx, int(sf3_lround(ic.y))), std::uint32_t(fc->u) | (std::uint32_t(fc->v) << 8) | (std::uint32_t(ic.clut) << 16), (8u << 16) | std::uint32_t(gw)});
         gx += gw;
       }
       replace[ic.idx] = std::move(rep);
@@ -9760,7 +14414,7 @@ class BootWindow {
       const double dx = shift.count(i) ? shift[i] : 0.0;
       auto mv = [&](std::vector<std::uint32_t> pk) {
         if (dx != 0.0 && pk.size() >= 2) {
-          const int x = int(sx11(pk[1])) + int(std::lround(dx));
+          const int x = int(sx11(pk[1])) + int(sf3_lround(dx));
           pk[1] = (pk[1] & 0xffff0000u) | std::uint32_t(x & 0x7ff);
         }
         return pk;
@@ -9797,6 +14451,7 @@ class BootWindow {
       SetDrawTPage(&page, 1, 0, GetTPage(2, 0, 0, 0));
       DrawPrim(&page);
       drawTitleSideFill(x0, x1, y0, y1, W, H);
+      if (canvasImageHQ(bg_tex_, W, H, x0, y0, x1, y1)) return;
       DR_PSYX_TEX tex{};
       SetPsyXTexture(&tex, bg_tex_, 255, 255);
       DrawPrim(&tex);
@@ -9839,6 +14494,7 @@ class BootWindow {
     SetDrawTPage(&page, 1, 0, GetTPage(2, 0, 0, 0));
     DrawPrim(&page);
     drawTitleSideFill(x0, x1, y0, y1, w, h);
+    if (canvasImageHQ(bg_tex_, w, h, x0, y0, x1, y1)) return;
     const int qw = (w + 3) / 4, qh = (h + 3) / 4;
     DR_PSYX_TEX tex{};
     SetPsyXTexture(&tex, bg_tex_, qw, qh);
@@ -9854,6 +14510,19 @@ class BootWindow {
     DrawPrim(&restore);
   }
 
+  static bool canvasImageHQ(TextureID tex, int w, int h, float x0, float y0, float x1, float y1) {
+    static const bool viejo = envC("SF3N_VIDEO_CUADRO_VIEJO") != nullptr;
+    if (viejo || !g_cfg_bilinearFiltering) return false;
+    double A = 4.0 / 3.0;
+    if (g_cfg_aspectMode == PSYX_ASPECT_ADAPTIVE && g_windowWidth > 0 && g_windowHeight > 0) A = double(g_windowWidth) / double(g_windowHeight);
+    const double sx = std::min(1.0, (4.0 / 3.0) / A), sy = std::min(1.0, A / (4.0 / 3.0));
+    auto X = [&](double x) { return float(0.5 + (x / canvas_w - 0.5) * sx); };
+    auto Y = [&](double y) { return float(0.5 + (y / canvas_h - 0.5) * sy); };
+
+    DR_PSYX_TEX quita{}; SetPsyXTexture(&quita, 0u, 0, 0); DrawPrim(&quita);
+    DrawSync(0);
+    return GR_DrawImageHQ(tex, w, h, X(x0), Y(y0), X(x1), Y(y1)) != 0;
+  }
   TextureID blur_tex_{};
   int blur_w_ = 0, blur_h_ = 0;
   std::uint64_t blur_seq_ = ~0ull;
@@ -9911,7 +14580,7 @@ class BootWindow {
     const float sc = std::max(visHalf * 2.0f / (x1 - x0), 240.0f / (y1 - y0)) * 1.06f;
     const float hw = (x1 - x0) * 0.5f * sc, hh = (y1 - y0) * 0.5f * sc;
     static const int bright = std::clamp(std::atoi(iniString("titulo_bordes_brillo", "50").c_str()), 0, 100);
-    const u_char lv = u_char(std::lround(128.0 * bright / 100.0));
+    const u_char lv = u_char(sf3_lround(128.0 * bright / 100.0));
     const int qw = (bw + 3) / 4, qh = (bh + 3) / 4;
     DR_PSYX_TEX tex{};
     SetPsyXTexture(&tex, blur_tex_, qw, qh);
@@ -9930,62 +14599,79 @@ class BootWindow {
   std::uint64_t bg_seq_ = ~0ull;
   std::vector<unsigned char> bg_px_;
 
-  std::uint64_t portraits_patched_seq_ = ~0ull;
-
   static constexpr int kPortraitAlias = 120;
+  struct RetratoVis { bool on = false, fundiendo = false; double t0 = 0; std::uint64_t cambio = 0; std::vector<std::uint16_t> a, de; bool hecho = false; };
+  std::array<RetratoVis, 3> retratos_{};
   std::uint64_t forced_ver_ = ~0ull;
-  std::array<bool, 3> forced_on_{};
-  void syncForcedPortraits() {
-    auto& F = portraitForce();
-    std::lock_guard<std::mutex> lk(F.m);
-    if (F.ver == forced_ver_) return;
-    forced_ver_ = F.ver;
-    std::vector<std::uint16_t> page(64 * 256, 0);
-    for (int k = 0; k < 3; ++k) {
-      forced_on_[std::size_t(k)] = F.on[std::size_t(k)] && F.pix[std::size_t(k)].size() == 64 * 56;
-      if (forced_on_[std::size_t(k)]) for (int y = 0; y < 56; ++y) std::memcpy(page.data() + (k * 64 + y) * 64, F.pix[std::size_t(k)].data() + y * 64, 64 * 2);
-    }
-    GR_UploadVRAMAliasPage(kPortraitAlias, page.data());
-  }
-  void patchPortraits() {
-    static const bool off = std::getenv("SF3N_RETRATOS_8BITS") != nullptr;
-    if (off || portraits_patched_seq_ == frame_seq_seen_ || frame_vram_.size() < 1024 * 512) return;
-    portraits_patched_seq_ = frame_seq_seen_;
-    const auto& vr = frame_vram_;
-    auto markOk = [&](int slot, int sx, int sy) {
-      const std::size_t m = std::size_t(slot * 64 + 56) * 1024 + 512;
-      if (vr[m + 2] != 0x5F3A) return false;
-      std::uint32_t h = 2166136261u;
-      for (int y = 0; y < 56; ++y) for (int x = 0; x < 32; ++x) h = (h ^ vr[std::size_t((sy + y) & 511) * 1024 + std::size_t((sx + x) & 1023)]) * 16777619u;
-      if (vr[m] == (h & 0xffff) && vr[m + 1] == (h >> 16)) return true;
+  static double retratoFase(const RetratoVis& r, double ahora) { return r.fundiendo ? std::clamp((ahora - r.t0) / (26.0 / 59.94), 0.0, 1.0) : 1.0; }
 
-      const std::uint32_t hc = std::uint32_t(vr[m + 3]) | (std::uint32_t(vr[m + 4]) << 16);
-      return hc != 0 && h == hc && std::getenv("SF3N_RETRATO_DESTELLO_VIEJO") == nullptr;
-    };
-    std::uint32_t e1 = 0;
-    for (std::size_t i = 0; i < frame_.size(); ++i) {
-      auto& pk = frame_[i];
-      if (pk.empty()) continue;
-      const std::uint32_t c = pk[0] >> 24;
-      if (c == 0xe1) { e1 = pk[0] & 0xffffff; continue; }
-      if (c < 0x64 || c > 0x67 || pk.size() < 4) continue;
-      if ((pk[2] >> 16) != 0x7930u || (pk[3] & 0xffff) != 64 || (pk[3] >> 16) != 56) continue;
-      int slot = -1, sx = 0, sy = 0;
-      const int u = int(pk[2] & 0xff), v = int((pk[2] >> 8) & 0xff), tx = int(e1 & 15) * 64;
-      if (tx == 384 && v == 112 && u == 0) { slot = 0; sx = 384; sy = 112; }
-      else { const int scrx = int(std::int16_t(pk[1] & 0xffff)); slot = scrx < 0 ? 1 : 2; sx = slot == 1 ? 384 : 416; sy = 56; }
-      if (!markOk(slot, sx, sy)) continue;
-      if (static const bool lg = std::getenv("SF3N_ROSTERLOG") != nullptr; lg) std::fprintf(log, "RETRATO 15 bits casilla %d cuadro %llu\n", slot, (unsigned long long)frame_seq_seen_);
-      const std::uint32_t hiE1 = 0xe1000000u | (e1 & ~0x19fu & 0xffffffu) | 8u | (2u << 7);
-      pk[2] = (pk[2] & 0xffff0000u) | (std::uint32_t(slot * 64) << 8);
-      frame_.insert(frame_.begin() + std::ptrdiff_t(i), std::vector<std::uint32_t>{hiE1});
-      frame_.insert(frame_.begin() + std::ptrdiff_t(i) + 2, std::vector<std::uint32_t>{0xe1000000u | e1});
-      i += 2;
+  static std::vector<std::uint16_t> retratoMezcla(const RetratoVis& r, double ahora) {
+    const double f = retratoFase(r, ahora);
+    if (f >= 1.0 || r.de.size() != r.a.size()) return r.a;
+    const int q = int(f * 256.0); std::vector<std::uint16_t> o(r.a.size(), 0);
+    for (std::size_t i = 0; i < o.size(); ++i) {
+      const unsigned x = r.de[i], y = r.a[i];
+      if (!(x | y)) continue;
+      auto m = [&](int s) { return unsigned((int((x >> s) & 31) * (256 - q) + int((y >> s) & 31) * q + 128) >> 8); };
+      o[i] = std::uint16_t(0x8000u | m(0) | (m(5) << 5) | (m(10) << 10));
     }
+    return o;
+  }
+  void syncForcedPortraits() {
+    const double ahora = nowSeconds();
+    for (auto& r : retratos_) { r.hecho = false; if (r.fundiendo && retratoFase(r, ahora) >= 1.0) r.fundiendo = false; }
+    auto& F = portraitForce();
+    {
+      std::lock_guard<std::mutex> lk(F.m);
+      if (F.ver == forced_ver_) return;
+      forced_ver_ = F.ver;
+      for (std::size_t k = 0; k < 3; ++k) {
+        RetratoVis& r = retratos_[k];
+        if (!F.on[k] || F.pix[k].size() != 64 * 56) { r = RetratoVis{}; continue; }
+        if (r.on && r.cambio == F.cambio[k]) continue;
+        if (r.on) { r.de = retratoMezcla(r, ahora); r.fundiendo = true; r.t0 = ahora; }
+        r.a = F.pix[k]; r.cambio = F.cambio[k]; r.on = true;
+      }
+    }
+    retratos_sucios_ = true;
+  }
+
+  bool retratos_sucios_ = true;
+  void subeRetratos() {
+    if (!retratos_sucios_) return;
+    retratos_sucios_ = false;
+    for (int q = 0; q < 2; ++q) {
+      std::vector<std::uint16_t> page(64 * 256, 0);
+      for (std::size_t k = 0; k < 3; ++k) if (const auto& p = q ? retratos_[k].de : retratos_[k].a; p.size() == 64 * 56) for (std::size_t y = 0; y < 56; ++y) std::memcpy(page.data() + (k * 64 + y) * 64, p.data() + y * 64, 64 * 2);
+      GR_UploadVRAMAliasPage(kPortraitAlias + q, page.data());
+    }
+    scope_seq_up_ = ~0ull;
+  }
+
+  bool dibujaRetrato(int sx, int sy, float x0, float y0, float x1, float y1) {
+    const int k = sy == -55 ? (sx < 0 ? 1 : 2) : sx == 50 && sy == -2 ? 0 : -1;
+    if (k < 0 || !retratos_[std::size_t(k)].on) return false;
+    RetratoVis& r = retratos_[std::size_t(k)];
+    if (r.hecho) return true;
+    r.hecho = true;
+    subeRetratos();
+    auto pinta = [&](int pagina, int luz, bool suma) {
+      POLY_FT4 p{}; setPolyFT4(&p); setRGB0(&p, u_char(luz), u_char(luz), u_char(luz));
+      p.x0 = x0; p.y0 = y0; p.x1 = x1; p.y1 = y0; p.x2 = x0; p.y2 = y1; p.x3 = x1; p.y3 = y1;
+      p.u0 = 0; p.v0 = u_char(k * 64); p.u1 = 64; p.v1 = p.v0; p.u2 = 0; p.v2 = u_char(k * 64 + 56); p.u3 = 64; p.v3 = p.v2;
+      p.clut = 0; p.tpage = WeaponBank::aliasTpage(kPortraitAlias + pagina, std::uint16_t((2u << 7) | (suma ? 1u << 5 : 0u)));
+      if (suma) setSemiTrans(&p, 1);
+      DrawPrim(&p);
+    };
+    const double f = retratoFase(r, nowSeconds());
+    if (f >= 1.0) { pinta(0, 128, false); return true; }
+    const int luz = int(f * 128.0 + 0.5);
+    pinta(1, 128 - luz, true); pinta(0, luz, true);
+    return true;
   }
   bool drawGuestNative() {
     static const bool off = envInt("SF3N_MENUS_NATIVOS", 1) == 0;
-    if (static const char* d2 = std::getenv("SF3N_FRAMEDUMP2"); d2) {
+    if (static const char* d2 = envC("SF3N_FRAMEDUMP2"); d2) {
       static int lo = std::atoi(d2), hi = lo + 50;
       static std::uint64_t lastSeq = 0;
       if (int(field_no_) >= lo && int(field_no_) <= hi && pub_frame_seq_ != lastSeq) {
@@ -9998,14 +14684,13 @@ class BootWindow {
         }
       }
     }
-    if (off || disp_.rgb24 || frame_.empty()) return false;
-    patchPortraits();
+    port_why_ = 1; if (off || disp_.rgb24 || frame_.empty()) { port_why_ = disp_.rgb24 ? 8 : 1; return false; }
     syncForcedPortraits();
     {
 
       int poly3d = 0;
       for (const auto& pk : frame_) { const auto c = pk[0] >> 24; if ((c & 0xf4) == 0x34) ++poly3d; }
-      if (poly3d > 200) return false;
+      if (poly3d > 200) { port_why_ = 2; return false; }
     }
     bool cleared = false;
     for (const auto& pk : frame_) {
@@ -10033,11 +14718,22 @@ class BootWindow {
       }
       static const bool off2 = envInt("SF3N_FONDO_TITULO", 1) == 0;
       bgUpload = !off2 && covered >= long(disp_.w) * disp_.h * 9 / 10;
-      if (covered < 0) return false;
+      if (covered < 0) { port_why_ = 3; return false; }
     }
     if (bgUpload) cleared = true;
-    if (!cleared) return false;
-    if (static const char* dump = std::getenv("SF3N_FRAMEDUMP"); dump) {
+
+    if (static const bool negroPs1 = envC("SF3N_PORT_NEGRO_PS1") != nullptr; !cleared && !negroPs1) {
+      bool prim = false;
+      for (const auto& pk : frame_) { if (pk.empty()) continue; const auto c = pk[0] >> 24; if (c >= 0x20 && c < 0x80) { prim = true; break; } }
+      if (!prim) {
+        bool black = true;
+        for (int yy = disp_.y; yy < disp_.y + disp_.h && yy < 512 && black; ++yy)
+          for (int xx = disp_.x; xx < disp_.x + disp_.w && xx < 1024; ++xx) if (vram_[std::size_t(yy) * 1024 + std::size_t(xx)] & 0x7fff) { black = false; break; }
+        if (black) cleared = true;
+      }
+    }
+    if (!cleared) { port_why_ = 4; return false; }
+    if (static const char* dump = envC("SF3N_FRAMEDUMP"); dump) {
 
       static int n = 0;
       static const int every = envInt("SF3N_FRAMEDUMP_EVERY", 100);
@@ -10059,13 +14755,14 @@ class BootWindow {
       if (c >= 0x80 && c < 0xa0 && pk.size() >= 4) {
 
         const int x = int(pk[2] & 0x3ff), y = int((pk[2] >> 16) & 0x1ff), w = int(pk[3] & 0xffff), h = int(pk[3] >> 16);
-        if (x < disp_.x + 384 && x + w > disp_.x && y < disp_.y + 256 && y + h > disp_.y && w * h > 4) return false;
-      } else if (c >= 0x80 && c < 0xa0) return false;
+        if (x < disp_.x + 384 && x + w > disp_.x && y < disp_.y + 256 && y + h > disp_.y && w * h > 4) { port_why_ = 5; return false; }
+      } else if (c >= 0x80 && c < 0xa0) { port_why_ = 6; return false; }
       if (c == 0xa0 && pk.size() >= 3 && !bgUpload) {
         const int x = int(pk[1] & 0x3ff), y = int((pk[1] >> 16) & 0x1ff), w = int(pk[2] & 0xffff), h = int(pk[2] >> 16);
-        if (x < disp_.x + 384 && x + w > disp_.x && y < disp_.y + 256 && y + h > disp_.y) return false;
+        if (x < disp_.x + 384 && x + w > disp_.x && y < disp_.y + 256 && y + h > disp_.y) { port_why_ = 7; return false; }
       }
     }
+    port_why_ = 0;
 
     if ((frame_vram_dirty_ || guest_vram_dirty_) && frame_vram_.size() >= 1024 * 512) {
       frame_vram_dirty_ = guest_vram_dirty_ = false;
@@ -10120,7 +14817,7 @@ class BootWindow {
       if (cmd >= 0x20 && cmd < 0x40) { hudPolygon(pk, map); continue; }
       if (cmd >= 0x40 && cmd < 0x60 && !(cmd & 0x08)) { hudLine(pk, map); continue; }
       if (cmd >= 0x60 && cmd < 0x80) {
-        if (static const bool tpl = std::getenv("SF3N_TITLEPK") != nullptr; tpl && pk.size() >= 4 && ((pk[3] >> 16) & 0x1ff) == 66) {
+        if (static const bool tpl = envC("SF3N_TITLEPK") != nullptr; tpl && pk.size() >= 4 && ((pk[3] >> 16) & 0x1ff) == 66) {
           static int n = 0; if (n++ < 60) std::fprintf(log, "TITLEPK campo %llu x %.0f y %.0f w %u col %06x uvclut %08x tpage %03x\n", (unsigned long long)field_count_, sx11(pk[1]), sy11(pk[1]), pk[3] & 0x3ff, pk[0] & 0xffffff, pk[2], hud_tpage_);
         }
 
@@ -10174,7 +14871,7 @@ class BootWindow {
     double ymin = 1e9, ymax = -1e9;
     for (const auto& l : mainL) if (l.y0 == l.y1 && l.x0 != l.x1) { ymin = std::min(ymin, l.y0); ymax = std::max(ymax, l.y0); }
     if (mainL.size() < 6 || ymax - ymin < 2) {
-      if (static const bool dl = std::getenv("SF3N_MIRADBG") != nullptr; dl) std::fprintf(log, "MIRAFALLA main %zu\n", mainL.size());
+      if (static const bool dl = envC("SF3N_MIRADBG") != nullptr; dl) std::fprintf(log, "MIRAFALLA main %zu\n", mainL.size());
       nret_.init = false; return in;
     }
     double xmin = 1e9, xmax = -1e9;
@@ -10223,7 +14920,7 @@ class BootWindow {
     for (auto k : trail) drop[k] = true;
     Packets out;
 
-    const int ddx = int(std::lround(nret_.x - cx)), ddy = int(std::lround(nret_.y - cy));
+    const int ddx = int(sf3_lround(nret_.x - cx)), ddy = int(sf3_lround(nret_.y - cy));
     auto moved = [&](std::uint32_t xy) { return (std::uint32_t((int(sy11(xy)) + ddy) & 0x7ff) << 16) | std::uint32_t((int(sx11(xy)) + ddx) & 0x7ff); };
     for (std::size_t k = 0; k < in.size(); ++k) {
       if (drop[k]) continue;
@@ -10237,7 +14934,7 @@ class BootWindow {
     }
     reticle_shift_x_ = nret_.x - cx; reticle_shift_y_ = nret_.y - cy;
     reticle_draw_ = true;
-    if (static const bool dl = std::getenv("SF3N_MIRADBG") != nullptr; dl) {
+    if (static const bool dl = envC("SF3N_MIRADBG") != nullptr; dl) {
       std::size_t hudGreen = 0;
       for (const auto& pk : hud_) if (!pk.empty() && (pk[0] >> 24) >= 0x40 && (pk[0] >> 24) < 0x60) ++hudGreen;
       std::fprintf(log, "MIRADBG in %zu main %zu estela %zu quedan %zu lineasHUD %zu centro %.0f %.0f caja %.0f %.0f rayos %.0f %.0f aim %d\n", in.size(), mainL.size(), trail.size(), out.size(), hudGreen, cx, cy, hw, hh, rh, rv, int(aim));
@@ -10262,6 +14959,93 @@ class BootWindow {
     L(-1, 0, 1, 0);
   }
 
+  void drawMiraSf1() {
+    const int pi = std::min(12, mira_sf1_p_.load()); if (pi < 1 || !disp_cam_.valid) return;
+    const double k = pi / 12.0; HudMap m; m.ox = 192.0; m.oy = HudMap::center_y; constexpr double W = 368.0 / 320.0;
+    auto abr = [](int a) { DR_TPAGE t{}; SetDrawTPage(&t, 1, 0, GetTPage(0, a, 0, 0)); DrawPrim(&t); };
+    auto cuad = [&](const float (&x)[4], const float (&y)[4], int r, int g, int b, bool semi) { POLY_F4 p{}; setPolyF4(&p); p.r0 = u_char(r); p.g0 = u_char(g); p.b0 = u_char(b); setSemiTrans(&p, semi ? 1 : 0);
+      p.x0 = x[0]; p.y0 = y[0]; p.x1 = x[1]; p.y1 = y[1]; p.x2 = x[2]; p.y2 = y[2]; p.x3 = x[3]; p.y3 = y[3]; DrawPrim(&p); };
+    auto caja = [&](double x0, double y0, double x1, double y1, int r, int g, int b, bool semi) { const float X0 = m.x(x0 * W), X1 = m.x(x1 * W), Y0 = m.y(y0), Y1 = m.y(y1); cuad({X0, X1, X0, X1}, {Y0, Y0, Y1, Y1}, r, g, b, semi); };
+    auto tenue = [&](double x0, double y0, double x1, double y1) { caja(std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1), 0x40, 0xff, 0x40, true); };
+    auto clara = [&](double x0, double y0, double x1, double y1) { caja(std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1), 0x40, 0xff, 0x40, false); };
+    abr(0);
+    const double hx = 100.0 * k, hy = 45.0 * k;
+
+    const double l = pi >= 12 ? 60.0 : hx; tenue(-l, -hy, l, -hy + 1); tenue(-l, hy, l, hy + 1);
+    if (pi >= 12) { tenue(-100, -15, -99, 15); tenue(100, -15, 101, 15); }
+
+    tenue(-119, -hy, -117, hy + 1); tenue(-117, -hy, -110, -hy + 1); tenue(-117, hy, -110, hy + 1);
+    for (int i = -4; i <= 4; ++i) { const double y = 9 * i * k; tenue(-119 - 3 * k, y, -119 + (i & 1 ? 6 : 8) * k, y + 1); }
+
+    tenue(-hx, 60, hx + 1, 61); tenue(-hx, 54, -hx + 2, 60); tenue(hx - 1, 54, hx + 1, 60);
+    for (int i = -4; i <= 4; ++i) { const double x = 20 * i * k; tenue(x, 60 - (i & 1 ? 4 : 6) * k, x + 1, 60 + 3 * k); }
+
+    const double sube = std::min(1.0, pi / 4.0), cruza = std::clamp((pi - 4) / 4.0, 0.0, 1.0), baja = std::clamp((pi - 8) / 3.0, 0.0, 1.0);
+    tenue(0, -hy, 1, -hy + (-65 + hy) * sube); if (cruza > 0) tenue(1, -65, 1 + 115 * cruza, -64); if (baja > 0) tenue(116, -64, 117, -64 + 58 * baja); if (pi >= 12) tenue(111, -5, 141, -4);
+
+    for (int a = -1; a <= 1; a += 2) for (int b = -1; b <= 1; b += 2) { const double x = a < 0 ? -hx : hx + 1, y = b < 0 ? -hy : hy + 1; clara(x, y, x - a * 3, y - b * 15); clara(x - a * 3, y, x - a * 20, y - b * 2); }
+
+    for (int c = 0; c < 4; ++c) for (int i = 0; i < 14; ++i) {
+      const double u = (c * 90 + 11 + 68.0 * i / 14) * 3.14159265358979 / 180.0, v = (c * 90 + 11 + 68.0 * (i + 1) / 14) * 3.14159265358979 / 180.0;
+      auto X = [&](double an, double r) { return m.x((std::cos(an) * r * k + 0.5) * W); }; auto Y = [&](double an, double r) { return m.y(std::sin(an) * r + 0.5); };
+      cuad({X(u, 15.6), X(v, 15.6), X(u, 9.6), X(v, 9.6)}, {Y(u, 12.9), Y(v, 12.9), Y(u, 7.6), Y(v, 7.6)}, 0, 0x68, 0, true); }
+    caja(0.5 - 1.5 * k, -1, 0.5 + 1.5 * k, 2, 0, 0x68, 0, true);
+
+    auto tri = [&](double x0, double y0, double x1, double y1, double x2, double y2) { cuad({m.x(x0 * W), m.x(x1 * W), m.x(x2 * W), m.x(x2 * W)}, {m.y(y0), m.y(y1), m.y(y2), m.y(y2)}, 0x10, 0x60, 0x10, false); };
+    tri(-117, 0.5, -117 + 9 * k, -2.5, -117 + 9 * k, 3.5); tri(0.5, 60, -3.5, 60 - 7 * k, 4.5, 60 - 7 * k);
+
+    struct Cif { int w; std::uint16_t f[8]; };
+    static const Cif cif[8] = {{6, {0x000e, 0x000b, 0x001b, 0x001b, 0x001b, 0x001b, 0x000f, 0x0006}},
+        {12, {0x0398, 0x00dc, 0x01dc, 0x03da, 0x061b, 0x067f, 0x03d8, 0x0188}},
+        {12, {0x038e, 0x02da, 0x06db, 0x06db, 0x06de, 0x06da, 0x03de, 0x0184}},
+        {16, {0x79c6, 0x1b67, 0x3b07, 0x7dc6, 0x6306, 0x6b26, 0x79e6, 0x30c4}},
+        {16, {0x71cc, 0x5b6e, 0xdb4f, 0xd9cc, 0xdb4c, 0xdb6c, 0x7bcc, 0x3184}},
+        {16, {0x71ce, 0x1b7b, 0x3b18, 0x7b0c, 0xc186, 0xc8c6, 0x7bcf, 0x33cf}},
+        {16, {0x73ee, 0x5b1b, 0xd998, 0xd98c, 0xd8c6, 0xd8c6, 0x78cf, 0x304f}},
+        {16, {0x7987, 0x19cd, 0x39ec, 0x7d8e, 0x618c, 0x698d, 0x798f, 0x3086}}};
+    auto cifra = [&](int q, double cx, double cy) { const Cif& c = cif[q]; for (int y = 0; y < 8; ++y) for (int x = 0; x < c.w;) { if (!(c.f[y] >> x & 1)) { ++x; continue; } int z = x; while (z < c.w && (c.f[y] >> z & 1)) ++z;
+        caja(cx - c.w / 2.0 + x, cy - 4 + y, cx - c.w / 2.0 + z, cy - 3 + y, 0x04, 0x60, 0x04, false); x = z; } };
+    if (pi >= 12) {
+      const double rumbo = std::atan2(disp_cam_.rot[6], disp_cam_.rot[8]) * 180.0 / 3.14159265358979, incl = std::asin(std::clamp(double(disp_cam_.rot[7]), -1.0, 1.0)) * 180.0 / 3.14159265358979;
+      for (int i = 0; i < 8; ++i) { const double x = (std::fmod(i * 45.0 - rumbo + 900.0, 360.0) - 180.0) * 60.0 / 45.0; if (std::fabs(x) < 100) cifra(i, x + 0.5, 70); }
+      static const int inc[5] = {2, 1, 0, 1, 2}; for (int i = 0; i < 5; ++i) { const double y = -60 + 30 * i - incl * 30.0 / 45.0; if (std::fabs(y) < 45) cifra(inc[i], -129, y); }
+    }
+  }
+
+  double lock_vis_t_ = 0, lock_vis_x_ = 0, lock_vis_y_ = 0;
+  void drawLockMark() {
+    if (!envC("SF3O_MJ_MIRA_DIBUJADA")) { lock_vis_t_ = 0; return; }
+    const double now = nowSeconds();
+    const bool on = on_mj_.load() && rep_lock_r1_.load() && rep_lock_ok_.load() && !on_cover_.load() && !on_yo_fundido_.load() && disp_cam_.valid && disp_cam_.fx > 1 && disp_cam_.fy > 1 && !envC("SF3O_SIN_MIRA_FIJADO");
+    if (!on) { lock_vis_t_ = 0; return; }
+    const double w[3] = {double(rep_lock_pos_[0].load()), double(rep_lock_pos_[1].load()), double(rep_lock_pos_[2].load())};
+    double c[3];
+    for (int i = 0; i < 3; ++i) c[i] = disp_cam_.rot[std::size_t(i) * 3] * (w[0] - disp_cam_.eye[0]) + disp_cam_.rot[std::size_t(i) * 3 + 1] * (w[1] - disp_cam_.eye[1]) + disp_cam_.rot[std::size_t(i) * 3 + 2] * (w[2] - disp_cam_.eye[2]);
+    if (c[2] < 50) { lock_vis_t_ = 0; return; }
+    const double x = disp_cam_.fx * c[0] / c[2], y = disp_cam_.fy * c[1] / c[2];
+    if (std::fabs(x) > 200 || std::fabs(y) > 130) { lock_vis_t_ = 0; return; }
+    if (lock_vis_t_ == 0 || now - lock_vis_t_ > 0.5) { lock_vis_x_ = x; lock_vis_y_ = y; lock_vis_t_ = now; lock_first_ = now; }
+    lock_vis_t_ = now;
+    HudMap m; m.ox = 192.0; m.oy = HudMap::center_y;
+    const double e = std::min(1.0, (now - lock_first_) / 0.14), slide = (1.0 - e * e) * 12.0;
+    const double hw = std::clamp(2400.0 / std::max(120.0, c[2]), 9.0, 26.0), hh = hw;
+    const std::uint32_t col = 0x40ff40;
+    auto L = [&](double ax, double ay, double bx, double by) { hudLineF(m.x(x + ax), m.y(y + ay), m.x(x + bx), m.y(y + by), col, col, false); };
+    {
+      const double cl = std::max(5.0, hw * 0.45), o = slide;
+      for (int sx = -1; sx <= 1; sx += 2) for (int sy = -1; sy <= 1; sy += 2) {
+        const double ex = sx * (hw + o), ey = sy * (hh + o);
+        L(ex, ey, ex - sx * cl, ey); L(ex, ey, ex, ey - sy * cl);
+      }
+    }
+    if (g_mjProxPropio() && !envC("SF3O_MJ_SIN_BARRA")) {
+      const int P = (now - mj_prec_t_.load() < 0.5) ? mj_prec_.load() : 0; const double bw = 40.0, by = hh + 10.0;
+      L(-bw / 2, by, bw / 2, by); L(-bw / 2, by + 5, bw / 2, by + 5); L(-bw / 2, by, -bw / 2, by + 5); L(bw / 2, by, bw / 2, by + 5);
+      for (double yy = 1.0; yy < 5.0; yy += 1.0) L(-bw / 2 + 1, by + yy, -bw / 2 + 1 + (bw - 2.0) * double(P) / 100.0, by + yy);
+    }
+  }
+  double lock_first_ = 0;
+
   std::uint64_t scope_seq_up_ = 0;
   std::vector<std::uint16_t> scope_group_;
   void drawScopePic() {
@@ -10272,7 +15056,7 @@ class BootWindow {
       if (sp.seq == 0 || std::chrono::steady_clock::now() - sp.when > std::chrono::milliseconds(600) || sp.w <= 0 || sp.w > 256 || sp.h <= 0 || sp.h > 256) return;
       x = sp.x; y = sp.y; w = sp.w; h = sp.h;
       if (sp.seq != scope_seq_up_) {
-        scope_seq_up_ = sp.seq;
+        scope_seq_up_ = sp.seq; retratos_sucios_ = true;
         scope_group_.assign(256 * 256, 0);
         for (int yy = 0; yy < h; ++yy) std::memcpy(scope_group_.data() + std::size_t(yy) * 256, sp.pix.data() + std::size_t(yy) * std::size_t(w), std::size_t(w) * 2);
         std::vector<std::uint16_t> page(64 * 256);
@@ -10293,13 +15077,51 @@ class BootWindow {
     p.clut = 0;
     DrawPrim(&p);
   }
+  bool run_ok_ = false; double run_y_ = 0, run_x1_ = 0; int run_half_ = 0, run_cat_ = 1;
+ public:
+
+  struct RadarMj { bool ok = false; std::uint64_t field = 0; double m[9] = {}; int cx = 0, cy = 0; double me[3] = {}; };
+  std::mutex radar_mj_mtx_; RadarMj radar_mj_;
+  struct RadarVis { double t = -1, visto = -1e9; bool sale = false; }; std::map<std::uint32_t, RadarVis> radar_vis_;
+#ifdef SF3_MULTIJUGADOR
+  int mjMiEquipo() const { return on_equipo_.load(); }
+#else
+  int mjMiEquipo() const { return 0; }
+#endif
+  void radarMj(const std::int16_t m[9], std::uint32_t c, const std::int32_t me[3]) {
+    RadarMj R; R.ok = true; R.field = field_count_; for (int k = 0; k < 9; ++k) R.m[k] = m[k];
+    R.cx = std::int16_t(c & 0xffff); R.cy = std::int16_t(c >> 16); for (int k = 0; k < 3; ++k) R.me[k] = me[k];
+    std::lock_guard<std::mutex> g(radar_mj_mtx_); radar_mj_ = R; }
+ private:
+  std::array<float, 4> radar_caja_{8.0f, 190.0f, 60.0f, 232.0f}; double radar_caja_t_ = -1e9; std::uint64_t radar_caja_q_ = ~0ull;
+
+  void drawReloj(const PortReloj& R) {
+    if (!gameFontReady()) return;
+    if (nowSeconds() - radar_caja_t_ > 0.25) return;
+    GR_SetDepthState(0, 0); GR_EnableDepth(0); GR_SetBlendMode(BM_NONE);
+    const float sc = float(std::clamp(hud_scale_, 50, 200)) / 100.0f, e = 1.04f * sc, cifra = 7.15f * e, puntos = 3.9f * e;
+    float w = 0; for (const char* p = R.texto; *p; ++p) w += *p == ':' ? puntos : cifra;
+    float x = (radar_caja_[0] + radar_caja_[2]) * 0.5f - w * 0.5f; const float y = radar_caja_[1] - 2.5f * sc - 8.0f * e;
+    x = std::max(x, radar_caja_[0] - 2.0f);
+
+    const bool rojo = R.rojo(); const u_char cr = rojo ? 255 : 178, cg = rojo ? 104 : 200, cb = rojo ? 122 : 255;
+    for (int pasada = 0; pasada < 2; ++pasada) {
+      float cx = x; const float d = pasada ? 0.0f : 0.9f * sc;
+      for (const char* p = R.texto; *p; ++p) {
+        const char s[2] = {*p, 0}; const float an = *p == ':' ? puntos : cifra;
+        gameText(s, cx + (an - gameTextWidth(s, e)) * 0.5f + d, y + d, e, pasada ? cr : 0, pasada ? cg : 0, pasada ? cb : 0);
+        cx += an;
+      }
+    }
+  }
   void drawHud() {
     if (!hud_ok_) return;
+    e3_buffer_base_ = splitDual();
     GR_SetBlendMode(BM_NONE);
     GR_SetDepthState(0, 0);
     GR_EnableDepth(0);
     HudMap map;
-    if (std::getenv("SF3N_HUDTEST")) {
+    if (envC("SF3N_HUDTEST")) {
       POLY_F4 q{}; setPolyF4(&q); setRGB0(&q, 255, 0, 0);
       setXY4(&q, 20.f, 20.f, 120.f, 20.f, 20.f, 60.f, 120.f, 60.f); DrawPrim(&q);
       TILE t{}; setTile(&t); setRGB0(&t, 0, 255, 0); t.x0 = 140.f; t.y0 = 20.f; t.w = 60.f; t.h = 40.f; DrawPrim(&t);
@@ -10315,7 +15137,7 @@ class BootWindow {
     Packets hudPrompts;
     std::vector<HudFrac> hudFrac;
     {
-      static const bool noInterp = std::getenv("SF3N_HUD_SIN_INTERP") != nullptr;
+      static const bool noInterp = envC("SF3N_HUD_SIN_INTERP") != nullptr;
       const auto& H = hud_hist_;
       const double T = render_time_;
       int hi = -1;
@@ -10326,16 +15148,35 @@ class BootWindow {
         if (hudFrac.size() < hudPrompts.size()) hudFrac.resize(hudPrompts.size(), HudFrac{});
         for (std::size_t i = 0; i < st.sub.size(); ++i) for (int k = 0; k < 8; ++k) hudFrac[i].d[std::size_t(k)] += float(st.sub[i].d[std::size_t(k)] * wgt);
       };
-      hud_disp_wid_ = -1;
+      hud_disp_wid_ = -1; hud_disp_carr_ = CarrRam{}; hud_disp_carrs_.clear();
       if (noInterp || H.empty()) hudPrompts = pcPrompts(hud_);
-      else if (hi < 0) { hudPrompts = pcPrompts(H.front().pk); hud_disp_wid_ = H.front().wid; if (hudPrompts.size() == H.front().pk.size()) addSub(H.front(), 1.0); }
+      else if (hi < 0) { hudPrompts = pcPrompts(H.front().pk); hud_disp_wid_ = H.front().wid; hud_disp_carr_ = H.front().carr; hud_disp_carrs_ = H.front().carrs; if (hudPrompts.size() == H.front().pk.size()) addSub(H.front(), 1.0); }
       else if (std::size_t(hi) + 1 >= H.size() || T <= H[std::size_t(hi)].t_last || H[std::size_t(hi) + 1].t_first - H[std::size_t(hi)].t_last > 0.25) {
-        hudPrompts = pcPrompts(H[std::size_t(hi)].pk); hud_disp_wid_ = H[std::size_t(hi)].wid;
+        hudPrompts = pcPrompts(H[std::size_t(hi)].pk); hud_disp_wid_ = H[std::size_t(hi)].wid; hud_disp_carr_ = H[std::size_t(hi)].carr; hud_disp_carrs_ = H[std::size_t(hi)].carrs;
         if (hudPrompts.size() == H[std::size_t(hi)].pk.size()) addSub(H[std::size_t(hi)], 1.0);
       } else {
         const auto& a = H[std::size_t(hi)]; const auto& b = H[std::size_t(hi) + 1];
         const double t = std::clamp((T - a.t_last) / std::max(1e-6, b.t_first - a.t_last), 0.0, 1.0);
-        hud_disp_wid_ = t < 0.5 ? a.wid : b.wid;
+        hud_disp_wid_ = t < 0.5 ? a.wid : b.wid; hud_disp_carr_ = t < 0.5 ? a.carr : b.carr; hud_disp_carrs_ = t < 0.5 ? a.carrs : b.carrs;
+
+        static const bool carrInterp = envC("SF3N_CARRUSEL_INTERP") != nullptr;
+        auto hasBand = [](const Packets& P) {
+          int tp = 0;
+          for (const auto& pk : P) {
+            if (pk.empty()) continue;
+            const auto c = pk[0] >> 24;
+            if (c == 0xe1) { tp = int(pk[0] & 0x1ff); continue; }
+            if ((c & ~3u) != 0x64 || pk.size() < 4 || (pk[2] >> 16) != 0x78f0 || (tp & 0x1e) != 0x0c) continue;
+            const int y = int(std::int16_t(pk[1] >> 16));
+            if (y >= -110 && y <= -60 && (pk[3] & 0xffff) >= 8) return true;
+          }
+          return false;
+        };
+        if (!carrInterp && (hasBand(a.pk) || hasBand(b.pk))) {
+          const auto& s = t < 0.5 ? a : b;
+          hudPrompts = pcPrompts(s.pk); hud_disp_wid_ = s.wid; hud_disp_carr_ = s.carr; hud_disp_carrs_ = s.carrs;
+          if (hudPrompts.size() == s.pk.size()) addSub(s, 1.0);
+        } else {
         const auto pa = pcPrompts(a.pk), pb = pcPrompts(b.pk);
         hudPrompts = hudLerp(pa, pb, t, hudFrac);
         if (pa.size() == a.pk.size() && pb.size() == b.pk.size()) {
@@ -10352,9 +15193,10 @@ class BootWindow {
             }
           } else addSub(b, 1.0);
         }
+        }
       }
     }
-    if (static const bool rd = std::getenv("SF3N_RADARDRAW") != nullptr; rd)
+    if (static const bool rd = envC("SF3N_RADARDRAW") != nullptr; rd)
       for (std::size_t i = 0; i < hudPrompts.size(); ++i) {
         const auto& p = hudPrompts[i];
         if (p.size() == 6 && (p[0] >> 24) == 0x30 && (p[0] & 0xffffff) == 0xf37a5e) {
@@ -10364,10 +15206,83 @@ class BootWindow {
           std::fprintf(log, "\n");
         }
       }
+#ifdef SF3_MULTIJUGADOR
 
+    if (on_mj_.load() && !envC("SF3O_MJ_SIN_RADAR")) {
+      RadarMj R; { std::lock_guard<std::mutex> g(radar_mj_mtx_); R = radar_mj_; }
+      if (R.ok && field_count_ <= R.field + 10) {
+        auto& N = online::net(); const double now = nowSeconds(); const std::string mis = onlineMision();
+        const int yo = mjMiEquipo(); int n = 0;
+        std::lock_guard<std::recursive_mutex> lk(online::mtx());
+
+        static const bool radarTodos = envC("SF3O_MJ_RADAR_TODOS") != nullptr;
+        if (!radarTodos && los_dib_.build(cur().mission.get())) los_est_.clear();
+        std::vector<std::array<double, 3>> ojos;
+        if (!radarTodos) {
+          ojos.push_back({R.me[0], R.me[1], R.me[2]});
+          if (yo > 0) for (const auto& [id2, r2] : N.remotes()) {
+            if (now - r2.when > 1.0 || !r2.h.nparts || !(r2.h.present & 1u) || N.equipoOf(id2) != yo) continue;
+            if (std::strncmp(r2.h.mission, mis.c_str(), sizeof r2.h.mission) != 0 || mjMuerto(N, id2, r2, now)) continue;
+            ojos.push_back({double(r2.parts[9]), -double(r2.parts[10]), double(r2.parts[11])});
+          }
+        }
+        for (const auto& [id, r] : N.remotes()) {
+          if (now - r.when > 1.0 || !r.h.nparts || !(r.h.present & 1u)) continue;
+          if (std::strncmp(r.h.mission, mis.c_str(), sizeof r.h.mission) != 0) continue;
+          if (mjMuerto(N, id, r, now)) continue;
+          if (!radarTodos && !(yo > 0 && N.equipoOf(id) == yo) && !los_dib_.tris.empty()) {
+            auto& vs = radar_vis_[id];
+            if (now - vs.t > 0.08) { vs.t = now; int quien = -1;
+              const double bx = double(r.parts[9]), by = -double(r.parts[10]), bz = double(r.parts[11]);
+              for (std::size_t o = 0; o < ojos.size() && quien < 0; ++o) {
+                const double a[3] = {ojos[o][0], -(ojos[o][1] + 85.0), ojos[o][2]}, bc[3] = {bx, -(by + 85.0), bz}, bp[3] = {bx, -(by + 30.0), bz};
+                if (los_dib_.libre(a, bc) || los_dib_.libre(a, bp)) quien = int(o);
+              }
+              if (quien >= 0) vs.visto = now;
+              if (static const bool dr = envC("SF3O_MJ_DIAG_RADAR") != nullptr; dr && (quien >= 0) != vs.sale) std::fprintf(log, "MJ radar: rival %08x %s\n", id, quien == 0 ? "a la vista (yo)" : quien > 0 ? "a la vista (un companero)" : "fuera de la vista");
+              vs.sale = quien >= 0;
+            }
+            if (now - vs.visto > 0.3) continue;
+          }
+          const double v[3] = {double(r.parts[9]) - R.me[0], -double(r.parts[10]) - R.me[1], double(r.parts[11]) - R.me[2]};
+          double q[2]; for (int k = 0; k < 2; ++k) q[k] = (R.m[3 * k] * v[0] + R.m[3 * k + 1] * v[1] + R.m[3 * k + 2] * v[2]) / 4096.0;
+          if (static std::map<std::uint32_t, double> ulm; envC("SF3O_MJ_DIAG_RADAR") && now - ulm[id] > 3.0) { ulm[id] = now; std::fprintf(log, "MJ radar diag: %08x yo %.0f %.0f %.0f dif %.0f %.0f %.0f -> %.2f %.2f (m %.0f %.0f %.0f / %.0f %.0f %.0f)\n", id, R.me[0], R.me[1], R.me[2], v[0], v[1], v[2], q[0], q[1], R.m[0], R.m[1], R.m[2], R.m[3], R.m[4], R.m[5]); }
+          if (std::fabs(q[0]) > 24.0 || std::fabs(q[1]) > 20.0) continue;
+          const bool aliado = yo > 0 && N.equipoOf(id) == yo;
+          const int x = int(sf3_lround(q[0])), y = int(sf3_lround(q[1]));
+          auto vt = [&](int dx, int dy) { const int X = R.cx + std::clamp(x + dx, -24, 24), Y = R.cy + std::clamp(y + dy, -20, 20); return (std::uint32_t(Y & 0xffff) << 16) | std::uint32_t(X & 0xffff); };
+          hudPrompts.push_back({0x28000000u | (aliado ? 0x00ff7020u : 0x0010e010u), vt(-1, -1), vt(1, -1), vt(-1, 1), vt(1, 1)});
+          ++n;
+          if (static std::set<std::uint32_t> dl; dl.insert(id ^ (aliado ? 0x80000000u : 0u)).second) std::fprintf(log, "MJ radar: %08x %s en %d,%d (centro %d,%d)\n", id, aliado ? "companero (azul)" : "rival (verde)", x, y, R.cx, R.cy);
+        }
+        (void)n;
+      }
+    }
+#endif
+
+    carrPick(hudPrompts);
+    if (!envC("SF3N_CARRUSEL_VIEJO") && !icon_slots_.empty())
+      if (const CarrRam* cd = carrDrawn()) {
+        std::vector<int> ownX;
+        for (int k = 0; k < 7; ++k) { const int id = cd->at(k); if (id > 0 && icon_slots_.count(weaponIdName(id))) ownX.push_back(cd->x[std::size_t(k)]); }
+        int tp = 0, quitados = 0;
+        if (!ownX.empty())
+          for (auto& pk : hudPrompts) {
+            if (pk.empty()) continue;
+            const auto c = pk[0] >> 24;
+            if (c == 0xe1) { tp = int(pk[0] & 0x1ff); continue; }
+            if ((c & ~3u) != 0x64 || pk.size() < 4 || (pk[2] >> 16) != 0x78f0 || (tp & 0x1e) != 0x0c) continue;
+            const int x = int(std::int16_t(pk[1] & 0xffff)), y = int(std::int16_t(pk[1] >> 16)), w = int(pk[3] & 0xffff);
+            if (y < -110 || y > -60) continue;
+            for (const int sx : ownX) if (std::abs(x + w / 2 - sx) < 40) { pk.clear(); ++quitados; break; }
+          }
+        if (static const bool cl = envC("SF3N_CARRLOG") != nullptr; cl && quitados) std::fprintf(log, "CARR quitados %d trozos del juego en casillas propias\n", quitados);
+      }
     std::vector<std::uint8_t> hudGroup(hudPrompts.size(), 0);
 
     std::vector<std::uint8_t> inBand(hudPrompts.size(), 0);
+
+    auto bcx = [&](const HudMap& m, double x) { return m.cx(x) + ((modoMarionetas() && m.ox == 96.0) ? 96.0 : 0.0); };
     {
       HudMap gm;
       bool band = false;
@@ -10378,14 +15293,15 @@ class BootWindow {
         if (c == 0xe3) { e3Area(gm, pk[0]); continue; }
         if (c == 0xe5) { gm.ox = double(std::int32_t(pk[0] << 21) >> 21); gm.oy = double(std::int32_t((pk[0] >> 11) << 21) >> 21); continue; }
         if (c >= 0x40 && c < 0x50 && !(c & 8) && pk.size() >= 3) {
-          const double a = gm.cx(sx11(pk[1])), b = gm.cx(sx11(pk[2])), y = gm.cy(sy11(pk[1]));
+          const double a = bcx(gm, sx11(pk[1])), b = bcx(gm, sx11(pk[2])), y = gm.cy(sy11(pk[1]));
+          if (static const bool dfr = envC("SF3O_DIAG_FRANJA") != nullptr; dfr && y > -130 && y < -30 && std::fabs(a - b) > 100) { static double ut = 0; static int nn = 0; if (render_time_ - ut > 0.5) { ut = render_time_; nn = 0; } if (nn++ < 6) std::fprintf(log, "franja linea: %02x x %.0f..%.0f y %.0f (raw %d,%d ox %.0f ax %.0f)\n", unsigned(c), a, b, y, int(sx11(pk[1])), int(sx11(pk[2])), gm.ox, gm.ax); }
           if (std::min(a, b) <= -190 && std::max(a, b) >= 190 && y > -110 && y < -50) {
             if (!band) { bandY0 = bandY1 = y; band = true; }
             bandY0 = std::min(bandY0, y); bandY1 = std::max(bandY1, y);
           }
         }
       }
-      static const bool keepBand = std::getenv("SF3N_FRANJA_JUEGO") != nullptr;
+      static const bool keepBand = envC("SF3N_FRANJA_JUEGO") != nullptr;
 
       double bandSeam = -192, bandPeriod = 384;
       std::vector<std::pair<double, double>> bandIcons;
@@ -10404,7 +15320,7 @@ class BootWindow {
           if (c >= 0x64 && c < 0x68 && pk.size() >= 4) {
             const double y = g2.cy(sy11(pk[1]));
             if (y < bandY0 - 4 || y > bandY1 + 4) continue;
-            const double xa = g2.cx(sx11(pk[1]));
+            const double xa = bcx(g2, sx11(pk[1]));
             icons.push_back({xa, xa + double(pk[3] & 0x3ff)});
             pieces.push_back({xa, (std::uint64_t(pk[2]) << 32) | pk[3]});
           }
@@ -10419,7 +15335,7 @@ class BootWindow {
         icons.swap(merged);
 
         {
-          static const bool viejo = std::getenv("SF3N_CARRUSEL_VIEJO") != nullptr;
+          static const bool viejo = envC("SF3N_CARRUSEL_VIEJO") != nullptr;
           double mn = 1e9, mx = -1e9;
           for (const auto& pc : pieces) { mn = std::min(mn, pc.first); mx = std::max(mx, pc.first); }
           std::vector<double> cands;
@@ -10443,6 +15359,7 @@ class BootWindow {
           if (bandPeriod > 1e8) bandPeriod = 0;
         }
         bandIcons = icons;
+        if (static const bool dfr = envC("SF3O_DIAG_FRANJA") != nullptr; dfr) { static double ut = 0; if (render_time_ - ut > 0.5) { ut = render_time_; std::string t; for (const auto& [ia, ib] : icons) t += " " + std::to_string(int(ia)) + ".." + std::to_string(int(ib)); std::fprintf(log, "franja: y %.0f..%.0f vuelta %.0f iconos%s\n", bandY0, bandY1, bandPeriod, t.c_str()); } }
         for (int d = 0; d <= 60 && bandPeriod > 0; d += 2) {
           bool found = false;
           for (const double cand : {-192.0 - d, -192.0 + d}) {
@@ -10456,8 +15373,8 @@ class BootWindow {
       if (band && !keepBand) {
         gm = HudMap{};
         auto setX = [&](std::uint32_t& w, double target) {
-          const double raw = sx11(w) + (target - gm.cx(sx11(w)));
-          w = (w & 0xffff0000u) | (std::uint32_t(std::int32_t(std::lround(raw))) & 0x7ffu);
+          const double raw = sx11(w) + (target - bcx(gm, sx11(w)));
+          w = (w & 0xffff0000u) | (std::uint32_t(std::int32_t(sf3_lround(raw))) & 0x7ffu);
         };
         for (std::size_t i = 0; i < hudPrompts.size(); ++i) {
           auto& pk = hudPrompts[i];
@@ -10473,7 +15390,7 @@ class BootWindow {
           double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
           for (int k = 0; k < n; ++k) {
             const auto w = pk[std::size_t(slot[std::size_t(k)])];
-            x0 = std::min(x0, gm.cx(sx11(w))); x1 = std::max(x1, gm.cx(sx11(w))); y0 = std::min(y0, gm.cy(sy11(w))); y1 = std::max(y1, gm.cy(sy11(w)));
+            x0 = std::min(x0, bcx(gm, sx11(w))); x1 = std::max(x1, bcx(gm, sx11(w))); y0 = std::min(y0, gm.cy(sy11(w))); y1 = std::max(y1, gm.cy(sy11(w)));
           }
           if (y0 < bandY0 - 4 || y1 > bandY1 + 4) continue;
           const bool span = x0 <= -190 && x1 >= 190, icon = c >= 0x60 && (c & 4) && wh >= 0 && ((pk[std::size_t(wh)] >> 16) & 0x1ff) >= 10;
@@ -10483,14 +15400,14 @@ class BootWindow {
           if (x0 <= -190 && x1 >= 190 && !(c >= 0x60)) {
             for (int k = 0; k < n; ++k) {
               auto& w = pk[std::size_t(slot[std::size_t(k)])];
-              const double x = gm.cx(sx11(w));
+              const double x = bcx(gm, sx11(w));
               if (x <= -190) setX(w, -500); else if (x >= 190) setX(w, 500);
             }
             continue;
           }
           if (c >= 0x60 && (c & 4) && wh >= 0 && std::size_t(wh) < pk.size()) {
 
-            const double xa = gm.cx(sx11(pk[1]));
+            const double xa = bcx(gm, sx11(pk[1]));
             double start = xa;
             for (const auto& [a, b] : bandIcons) if (xa >= a - 0.5 && xa < b) { start = a; break; }
             if (bandPeriod <= 0) continue;
@@ -10505,11 +15422,11 @@ class BootWindow {
             auto q = hudPrompts[i];
             if (q.size() < 4) continue;
             HudMap g3; g3.ox = double(std::int32_t(e5 << 21) >> 21); g3.ax = double(e3 & 0x3ff);
-            const double xa = g3.cx(sx11(q[1])) + k * bandPeriod, w = double(q[3] & 0x3ff);
+            const double xa = bcx(g3, sx11(q[1])) + k * bandPeriod, w = double(q[3] & 0x3ff);
             if (xa + w < -vis || xa > vis) continue;
             const double raw = sx11(q[1]) + k * bandPeriod;
             if (raw < -1023 || raw > 1023) continue;
-            q[1] = (q[1] & 0xffff0000u) | (std::uint32_t(std::int32_t(std::lround(raw))) & 0x7ffu);
+            q[1] = (q[1] & 0xffff0000u) | (std::uint32_t(std::int32_t(sf3_lround(raw))) & 0x7ffu);
             const HudFrac f = i < hudFrac.size() ? hudFrac[i] : HudFrac{};
             hudPrompts.push_back({e3}); hudPrompts.push_back({e5}); hudPrompts.push_back({e1});
             hudPrompts.push_back(std::move(q));
@@ -10520,9 +15437,11 @@ class BootWindow {
         inBand.resize(hudPrompts.size(), 1);
       }
     }
+    const bool cifrasPropias = cifrasArmaPropia(hudPrompts);
     if (hud_scale_ != 100 || hud_edges_) {
       HudMap gm;
       double iconX0 = 1e9, iconX1 = -1e9, iconY = 1e9;
+      if (cifrasPropias) { iconX0 = 106.0; iconX1 = 170.0; iconY = 80.0; }
       for (std::size_t i = 0; i < hudPrompts.size(); ++i) {
         const auto& pk = hudPrompts[i];
         if (pk.empty()) continue;
@@ -10532,10 +15451,14 @@ class BootWindow {
         if (c >= 0x60 && c < 0x80 && (c & 4) && ((c >> 3) & 3) == 0 && pk.size() >= 4) {
           const double w = double(pk[3] & 0x3ff), h = double((pk[3] >> 16) & 0x1ff);
           const double x = gm.cx(sx11(pk[1])), y = gm.cy(sy11(pk[1]));
-          if (w >= 16 && h >= 12 && x > 20 && y > 40) { iconX0 = std::min(iconX0, x); iconX1 = std::max(iconX1, x + w); iconY = std::min(iconY, y); }
+
+          bool trozo = false; static const bool viejo = envC("SF3N_ICONO_GRUPO_VIEJO") != nullptr;
+          const bool deArma = !viejo && weaponBlockSprite(pk, trozo) && trozo;
+          if ((deArma || (w >= 16 && h >= 12)) && x > 20 && y > 40) { iconX0 = std::min(iconX0, x); iconX1 = std::max(iconX1, x + w); iconY = std::min(iconY, y); }
         }
       }
       gm = HudMap{};
+      std::vector<std::array<double, 4>> cajaPk(hudPrompts.size(), std::array<double, 4>{1e9, -1e9, 1e9, -1e9});
       struct HudLetter { double y, x0, x1; std::size_t i; };
       std::vector<HudLetter> rows;
       for (std::size_t i = 0; i < hudPrompts.size(); ++i) {
@@ -10555,10 +15478,11 @@ class BootWindow {
         }
         if (wh >= 0) { x1 += double(pk[std::size_t(wh)] & 0x3ff); y1 += double((pk[std::size_t(wh)] >> 16) & 0x1ff); }
         if (x0 < -1000 || y0 < -1000) continue;
+        cajaPk[i] = {x0, x1, y0, y1};
         if (x1 - x0 > 80 || y1 - y0 > 80) continue;
         if (inBand[i]) continue;
 
-        if (static const bool esq = std::getenv("SF3N_ESQUINAS_GRUPO") == nullptr; esq && c >= 0x20 && c <= 0x23) {
+        if (static const bool esq = envC("SF3N_ESQUINAS_GRUPO") == nullptr; esq && c >= 0x20 && c <= 0x23) {
           const auto col = pk[0] & 0xffffffu;
           if ((col & 0xff) == ((col >> 8) & 0xff) && (col & 0xff) == ((col >> 16) & 0xff)) continue;
         }
@@ -10567,9 +15491,10 @@ class BootWindow {
         else if (x0 >= -192 && x1 <= -98 && y0 >= 50 && y1 <= 116) hudGroup[i] = 2;
         else if (iconX1 > iconX0 && x0 >= iconX0 - 40 && x1 <= iconX1 + 16 && y0 >= iconY - 12 && y1 <= iconY + 40) hudGroup[i] = 3;
         if (y1 - y0 <= 10 && x1 - x0 <= 10) rows.push_back({y0, x0, x1, i});
+        if (static const bool dg = envC("SF3O_DIAG_HUDGRUPO") != nullptr; dg) { static double ut = 0; static int nn = 0; if (render_time_ - ut > 2.0) { ut = render_time_; nn = 0; } if (nn++ < 60 && x0 < -60 && y0 > 30) std::fprintf(log, "hudgrupo %zu c %02x col %06x x %.0f..%.0f y %.0f..%.0f grupo %d\n", i, unsigned(c), unsigned(pk[0] & 0xffffffu), x0, x1, y0, y1, int(hudGroup[i])); }
       }
 
-      static const bool filaEntera = std::getenv("SF3N_HUD_FILA") != nullptr;
+      static const bool filaEntera = envC("SF3N_HUD_FILA") != nullptr;
       std::sort(rows.begin(), rows.end(), [](const HudLetter& a, const HudLetter& b) { return a.x0 < b.x0; });
       std::vector<int> run(rows.size(), -1);
       int nruns = 0;
@@ -10587,6 +15512,23 @@ class BootWindow {
       std::vector<char> runOut(std::size_t(nruns), 0);
       for (std::size_t a = 0; a < rows.size(); ++a) if (!hudGroup[rows[a].i]) runOut[std::size_t(run[a])] = 1;
       for (std::size_t a = 0; a < rows.size(); ++a) if (runOut[std::size_t(run[a])]) hudGroup[rows[a].i] = 0;
+
+      if (static const bool dentro = envC("SF3O_RADAR_DENTRO") != nullptr; dentro && modoMarionetas()) {
+        double rx0 = 0, rx1 = 0, ry0 = 0, ry1 = 0, mejor = 0;
+        for (std::size_t i = 0; i < hudPrompts.size(); ++i) { if (hudGroup[i] != 2 || hudPrompts[i].empty()) continue; const auto c = hudPrompts[i][0] >> 24; const auto& b = cajaPk[i];
+          if ((c & 0xf8u) == 0x28u && (b[1] - b[0]) * (b[3] - b[2]) > mejor) { mejor = (b[1] - b[0]) * (b[3] - b[2]); rx0 = b[0]; rx1 = b[1]; ry0 = b[2]; ry1 = b[3]; } }
+        if (mejor > 400.0) { rx0 += 3.0; rx1 -= 3.0; ry0 += 3.0; ry1 -= 3.0; }
+        if (mejor > 400.0) for (std::size_t i = 0; i < hudPrompts.size(); ++i) {
+          if (hudGroup[i] != 2) continue; auto& pk = hudPrompts[i]; if (pk.empty()) continue; const auto& b = cajaPk[i];
+          if (b[1] - b[0] > 20.0 || b[3] - b[2] > 20.0) continue;
+          double dx = 0, dy = 0; if (b[0] < rx0) dx = rx0 - b[0]; else if (b[1] > rx1) dx = rx1 - b[1]; if (b[2] < ry0) dy = ry0 - b[2]; else if (b[3] > ry1) dy = ry1 - b[3];
+          if (static const bool dg = envC("SF3O_DIAG_HUDGRUPO") != nullptr; dg) { static int nr = 0; if ((dx != 0 || dy != 0) && nr++ < 40) { std::fprintf(log, "radar: caja %.0f..%.0f %.0f..%.0f marca %zu c %02x %.0f..%.0f %.0f..%.0f -> %+.0f %+.0f\n", rx0, rx1, ry0, ry1, i, unsigned(pk[0] >> 24), b[0], b[1], b[2], b[3], dx, dy); } }
+          if (dx == 0 && dy == 0) continue;
+          std::array<int, 4> slot{}, cs{}; int wh = -1; const int n = hudSlots(pk, slot, wh, cs);
+          const int ix = int(sf3_lround(dx)), iy = int(sf3_lround(dy));
+          for (int k = 0; k < n; ++k) { auto& w = pk[std::size_t(slot[std::size_t(k)])]; const int x = int(std::int16_t(w & 0xffff)) + ix, y = int(std::int16_t(w >> 16)) + iy; w = (std::uint32_t(std::uint16_t(y)) << 16) | std::uint16_t(x); }
+        }
+      }
     }
 
     if (inMission() && !ram_.empty() && weapon_cur_addr_) {
@@ -10606,19 +15548,171 @@ class BootWindow {
     }
     weaponBlockFill(hudPrompts, hudGroup, inBand);
 
-    const Packets overlayNow = fresh && std::getenv("SF3N_MIRA_JUEGO") == nullptr ? nativeReticle(overlay_) : overlay_;
+    const bool miraNat = fresh && envC("SF3N_MIRA_JUEGO") == nullptr && (!splitHudOne() || envC("SF3N_MIRA_NATIVA_DIVIDIDA") != nullptr) && (!splitDualDraw() || envC("SF3N_MIRA_NATIVA_DIVIDIDA") != nullptr);
+    Packets overlayNow = miraNat ? nativeReticle(overlay_) : overlay_;
+    mira_es_.assign(overlayNow.size(), 0);
+    if (splitHudOne()) {
+      const double cxh = (hud_half_ >= 0 ? hud_half_ == 1 : split_want_ == 1) ? 288.0 : 96.0; double ox = 0, oy = 0; std::vector<std::size_t> ls; double mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9;
+      for (std::size_t q = 0; q < overlayNow.size(); ++q) { const auto& pk = overlayNow[q]; if (pk.empty()) continue; const auto c = pk[0] >> 24;
+        if (c == 0xe5) { ox = double(std::int32_t(pk[0] << 21) >> 21); oy = double(std::int32_t((pk[0] >> 11) << 21) >> 21); continue; }
+        if (c < 0x40 || c >= 0x60 || (c & 0x08) || pk.size() < ((c & 0x10) ? 4u : 3u)) continue;
+        const std::uint32_t pa = pk[1], pb = pk[(c & 0x10) ? 3 : 2];
+        const double x0 = sx11(pa) + ox, x1 = sx11(pb) + ox, y0 = sy11(pa) + oy, y1 = sy11(pb) + oy;
+        if (std::fabs(x0 - cxh) > 40.0 || std::fabs(x1 - cxh) > 40.0) continue;
+        ls.push_back(q); mnx = std::min({mnx, x0, x1}); mxx = std::max({mxx, x0, x1}); mny = std::min({mny, y0, y1}); mxy = std::max({mxy, y0, y1}); }
+      if (!ls.empty() && mxx - mnx < 70.0 && mxy - mny < 70.0) for (auto q : ls) mira_es_[q] = 1;
+      if (!ls.empty() && mxx - mnx < 70.0 && mxy - mny < 70.0 && mira_escala_ > 1.01) {
+        const double ccx = (mnx + mxx) * 0.5, ccy = (mny + mxy) * 0.5; ox = oy = 0; std::size_t li = 0;
+        for (std::size_t q = 0; q < overlayNow.size() && li < ls.size(); ++q) { auto& pk = overlayNow[q]; if (pk.empty()) continue; const auto c = pk[0] >> 24;
+          if (c == 0xe5) { ox = double(std::int32_t(pk[0] << 21) >> 21); oy = double(std::int32_t((pk[0] >> 11) << 21) >> 21); continue; }
+          if (q != ls[li]) continue; ++li;
+          for (std::size_t e : {std::size_t(1), std::size_t((c & 0x10) ? 3 : 2)}) {
+            const double x = ccx + (sx11(pk[e]) + ox - ccx) * mira_escala_ - ox, y = ccy + (sy11(pk[e]) + oy - ccy) * mira_escala_ - oy;
+            pk[e] = (std::uint32_t(int(sf3_lround(y)) & 0x7ff) << 16) | std::uint32_t(int(sf3_lround(x)) & 0x7ff); } }
+      }
+    }
     const double wf = wideFactor();
     const double edge = hud_edges_ ? (wf - 1.0) * 192.0 : 0.0, sc = hud_scale_ / 100.0;
+
+    const bool splitHud = splitHudOne();
+    const int ownHalf = hud_half_ >= 0 ? hud_half_ : split_want_ == 0 ? 0 : 1;
+    int hudX0 = 0, hudX1 = 383;
+    int splitCat = -1;
+    run_ok_ = false;
+
+    std::vector<double> runCentro[2], runMover[2];
+    struct RunTx { double mn, mx, y; std::vector<std::size_t> qs; };
+    std::vector<RunTx> runsTx;
+    if (splitHud) for (int ps = 0; ps < 2; ++ps) {
+      const Packets& L0 = ps == 0 ? overlayNow : hudPrompts;
+      auto& rc = runCentro[ps]; rc.assign(L0.size(), -1e9); runMover[ps].assign(L0.size(), 0.0);
+      double ox = 0; std::vector<std::size_t> cur; double y0 = 0, x1 = -1e9, mn = 1e9, mx = -1e9;
+      auto cierra = [&] { for (auto q : cur) rc[q] = (mn + mx) * 0.5; if (ps == 1 && !cur.empty()) runsTx.push_back({mn, mx, y0, cur}); cur.clear(); mn = 1e9; mx = -1e9; x1 = -1e9; };
+      for (std::size_t q = 0; q < L0.size(); ++q) {
+        const auto& pk = L0[q]; if (pk.empty()) continue;
+        const auto c = pk[0] >> 24;
+        if (c == 0xe5) { ox = double(std::int32_t(pk[0] << 21) >> 21); continue; }
+        if (c < 0x64 || c >= 0x80 || pk.size() < 2) { if (c >= 0x20 && c < 0x80) cierra(); continue; }
+        const double x = double(std::int32_t(pk[1] << 21) >> 21) + ox, y = double(std::int32_t((pk[1] >> 16) << 21) >> 21);
+        double w = 8; if ((c & 0x18) == 0) { const std::size_t wi = (c & 0x04) ? 3 : 2; if (pk.size() > wi) w = double(pk[wi] & 0xffff); } else w = (c & 0x18) == 0x08 ? 1 : (c & 0x18) == 0x10 ? 8 : 16;
+        if (!cur.empty() && (std::fabs(y - y0) > 2.0 || x - x1 > 24.0 || x < x1 - 4.0)) cierra();
+        cur.push_back(q); y0 = y; x1 = x + w; mn = std::min(mn, x); mx = std::max(mx, x + w);
+      }
+      cierra();
+    }
+
+    if (static const bool solapeViejo = envC("SF3O_HUD_SOLAPE") != nullptr; splitHud && modoMarionetas() && !solapeViejo)
+      for (const auto& R : runsTx) for (const auto& S : runsTx) {
+        if (&R == &S || std::fabs(R.y - S.y) > 3.0 || S.mx - S.mn >= R.mx - R.mn || S.mn >= R.mx || S.mx <= R.mn || S.mx < R.mx - 40.0) continue;
+        const double d = R.mx - S.mn + 12.0; for (auto q : R.qs) runMover[1][q] = std::max(runMover[1][q], d);
+      }
+
+    double radX0 = 1e9, radX1 = -1e9, radY0 = 1e9, radY1 = -1e9; bool hayRadar = false;
+    if (static const bool radarViejo = envC("SF3O_RADAR_PIEZAS") != nullptr; splitHud && modoMarionetas() && !radarViejo) {
+      double ox = 0, oy = 0, mejor = 0;
+      for (const auto& pk : hudPrompts) {
+        if (pk.empty()) continue; const auto c = pk[0] >> 24;
+        if (c == 0xe5) { ox = double(std::int32_t(pk[0] << 21) >> 21); oy = double(std::int32_t((pk[0] >> 11) << 21) >> 21); continue; }
+        if ((c & 0xfdu) != 0x28u || pk.size() < 5) continue;
+        double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+        for (std::size_t v = 1; v <= 4; ++v) { const double x = sx11(pk[v]) + ox, y = std::fmod(std::fmod(sy11(pk[v]) + oy, 240.0) + 240.0, 240.0); x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
+        const double w = x1 - x0, h = y1 - y0, cx = (x0 + x1) * 0.5 - (ownHalf == 1 ? 192.0 : 0.0), cy = (y0 + y1) * 0.5;
+        if (w < 30 || h < 30 || w > 110 || h > 110 || cy < 140 || cx < 0 || cx > 100) continue;
+        if (w * h > mejor) { mejor = w * h; radX0 = x0; radX1 = x1; radY0 = y0; radY1 = y1; hayRadar = true; }
+      }
+    }
+#ifdef SF3_MULTIJUGADOR
+    const bool sinArma = espect_activo_.load();
+#else
+    constexpr bool sinArma = false;
+#endif
     for (int pass = fresh ? 0 : 1; pass < 2; ++pass)
     for (std::size_t pi = 0; pi < (pass == 0 ? overlayNow : hudPrompts).size(); ++pi) {
-      const auto& pk = (pass == 0 ? overlayNow : hudPrompts)[pi];
+      const auto& pkOrig = (pass == 0 ? overlayNow : hudPrompts)[pi];
+      static std::vector<std::uint32_t> pkTinte; bool tinte = false;
+      pkTinte.assign(pkOrig.begin(), pkOrig.end());
+      const auto& pk = pkTinte;
       if (pk.empty()) continue;
+      if (bool icono = false; sinArma && pass == 1 && weaponBlockSprite(pk, icono)) continue;
+      splitCat = -1;
+
+      static const bool p0vieja = envC("SF3N_PASADA0_SIN_MITAD") != nullptr;
+      if (splitHud && (pass == 1 || !p0vieja)) {
+        const auto c0 = pk[0] >> 24;
+        if (c0 == 0xe3) hudX0 = int(pk[0] & 0x3ff);
+        else if (c0 == 0xe4) hudX1 = int(pk[0] & 0x3ff);
+        int half = hudX1 - hudX0 < 300 ? (hudX0 < 160 ? 0 : 1) : -1;
+        map.hsx = 0;
+        if (c0 >= 0x20 && c0 < 0x80) {
+          double sum = 0, mn = 1e9, mx = -1e9, sumY = 0; int n = 0;
+          auto addXY = [&](std::uint32_t w) { const double x = double(std::int32_t(w << 21) >> 21); sum += x; mn = std::min(mn, x); mx = std::max(mx, x); sumY += double(std::int32_t((w >> 16) << 21) >> 21); ++n; };
+          if (c0 < 0x40) {
+            const bool quad = c0 & 0x08, tex = c0 & 0x04, gour = c0 & 0x10;
+            const int nv = quad ? 4 : 3; std::size_t i = 1;
+            for (int v = 0; v < nv && i < pk.size(); ++v) { if (gour && v > 0) ++i; if (i < pk.size()) addXY(pk[i]); ++i; if (tex) ++i; }
+          } else if (c0 < 0x60) { if (pk.size() > 1) addXY(pk[1]); if (pk.size() > 2) addXY(pk[(c0 & 0x10) && pk.size() > 3 ? 3 : 2]); }
+          else if (pk.size() > 1) { addXY(pk[1]); double w = 0; if ((c0 & 0x18) == 0) { const std::size_t wi = (c0 & 0x04) ? 3 : 2; if (pk.size() > wi) w = double(pk[wi] & 0xffff); } else w = (c0 & 0x18) == 0x08 ? 1 : (c0 & 0x18) == 0x10 ? 8 : 16; sum += w * 0.5; mx = std::max(mx, mn + w); }
+          if (n > 0) {
+            double X = sum / n + map.ox;
+            if (pi < runCentro[pass].size() && runCentro[pass][pi] > -1e8) X = runCentro[pass][pi];
+
+            const bool deFranja = pass == 1 && pi < inBand.size() && inBand[pi] && modoMarionetas();
+            if (deFranja) half = ownHalf;
+            if (half < 0) {
+              if (c0 >= 0x40 && c0 < 0x60 && mn + map.ox > 184.0 && mx + map.ox < 200.0) continue;
+              half = X < 192.0 ? 0 : 1;
+            }
+            if (half != ownHalf) continue;
+            const double L = X - (half == 1 ? 192.0 : 0.0);
+            const double Y = sumY / n + map.oy;
+
+            const bool letra = c0 >= 0x64 && c0 < 0x80;
+            const double fy = std::fmod(std::fmod(Y, 240.0) + 240.0, 240.0);
+            int cat = pass == 0 ? 1 : (fy < 52.0 || fy > 188.0) ? (L >= 112.0 ? 2 : L <= 80.0 ? 0 : 1) : 1;
+            if (deFranja) cat = 1;
+            if (hayRadar && pass == 1 && !deFranja) {
+              const auto col = pk[0] & 0xffffffu;
+              const bool lineaBlanca = c0 >= 0x40 && c0 < 0x60 && (col & 0xff) > 0xc0 && ((col >> 8) & 0xff) > 0xc0 && ((col >> 16) & 0xff) > 0xc0;
+              if (lineaBlanca) cat = 1;
+              else if (X >= radX0 - 22.0 && X <= radX1 + 22.0 && fy >= radY0 - 22.0 && fy <= radY1 + 22.0) cat = 0;
+            }
+            if (static const bool viejo = envC("SF3N_HUD_LADOS_VIEJO") != nullptr; viejo) cat = L >= 112.0 ? 2 : L <= 80.0 ? 0 : 1;
+            if (static const bool runViejo = envC("SF3N_HUD_LINEA_VIEJA") != nullptr; runViejo && letra && run_ok_ && std::fabs(Y - run_y_) < 2.0 && mn + map.ox - run_x1_ < 24.0 && mn + map.ox - run_x1_ > -4.0 && half == run_half_) cat = run_cat_;
+            if (static const bool dt = envC("SF3O_DIAG_HUDTEXTO") != nullptr; dt && letra && pass == 1) { static std::uint64_t uf = 0; static int nn = 0; if (field_count_ >= uf + 100) { uf = field_count_; nn = 0; }
+              if (nn++ < 80) std::fprintf(log, "hudtexto campo %llu c %02x X %.0f L %.0f Y %.0f fy %.0f cat %d mn %.0f mx %.0f ox %.0f\n", (unsigned long long)field_count_, unsigned(c0), X, L, Y, fy, cat, mn + map.ox, mx + map.ox, map.ox); }
+            run_ok_ = letra; run_y_ = Y; run_x1_ = mx + map.ox; run_half_ = half; run_cat_ = cat;
+            map.hsx = (cat == 2 ? 192.0 : cat == 0 ? 0.0 : 96.0) - (half == 1 ? 192.0 : 0.0);
+
+          if (static const bool vieja = envC("SF3N_MIRA_MITAD_VIEJA") != nullptr; cat == 1 && !vieja) map.hsx *= 384.0 / 368.0;
+            if (pass == 1 && pi < runMover[1].size()) map.hsx -= runMover[1][pi];
+            splitCat = cat;
+
+            if (cat != 1 && hud_parpadeo_.load() && std::fmod(nowSeconds(), 0.30) < 0.15) {
+              if (static const bool apaga = envC("SF3O_PARPADEO_APAGA") != nullptr; apaga) continue;
+              tinte = true;
+            }
+            if (static int dl = envC("SF3N_VISTALOG") ? 200 : 0; dl > 0) { --dl; std::fprintf(log, "VISTA hud %02x area %d..%d mitad %d X %.0f ox %.0f hsx %.0f\n", c0, hudX0, hudX1, half, X, map.ox, map.hsx); }
+          }
+        }
+      }
+      if (tinte && !pkTinte.empty()) {
+        const auto c0t = pkTinte[0] >> 24;
+        auto rojo = [&](std::uint32_t& w) { const std::uint32_t r = w & 0xff, g = (w >> 8) & 0xff, b = (w >> 16) & 0xff; const std::uint32_t l = std::max({r, g, b, 0x60u});
+          w = (w & 0xff000000u) | std::min(0xffu, l + 0x40u) | ((g / 5) << 8) | ((b / 5) << 16); };
+        if ((c0t >= 0x20 && c0t < 0x80)) { std::array<int, 4> sl{}, cs{}; int wh = -1; hudSlots(pkTinte, sl, wh, cs);
+          for (int k = 0; k < 4; ++k) if (cs[std::size_t(k)] >= 0 && std::size_t(cs[std::size_t(k)]) < pkTinte.size()) rojo(pkTinte[std::size_t(cs[std::size_t(k)])]);
+          if ((c0t & 0x01) && c0t >= 0x20) pkTinte[0] &= ~0x01000000u; }
+      }
       hud_frac_ = pass == 1 && pi < hudFrac.size() ? &hudFrac[pi] : nullptr;
       const int grp = pass == 1 && pi < hudGroup.size() ? hudGroup[pi] : 0;
       map.gsc = grp ? sc : 1.0;
       map.gax = grp == 3 ? 384.0 : 0.0;
       map.gay = grp >= 2 ? 240.0 : 0.0;
       map.gsx = grp == 0 ? 0.0 : grp == 3 ? edge : -edge;
+      if (splitHud && pass == 1) {
+        map.gsc = 1.0; map.gax = 0.0; map.gay = 0.0;
+        map.gsx = splitCat == 0 ? -(wf - 1.0) * 192.0 : splitCat == 2 ? (wf - 1.0) * 192.0 : 0.0;
+      }
       const auto w0 = pk[0];
       const auto cmd = w0 >> 24;
       if (cmd == 0xe1) {
@@ -10630,7 +15724,8 @@ class BootWindow {
       }
       if (cmd == 0xe3) {
         e3Area(map, w0);
-        sub_area_ = (w0 & 0x3ff) != 0;
+        sub_area_ = (w0 & 0x3ff) != 0 && !splitHud && !e3_buffer_base_;
+        if (splitHud) { map.ax = 0; map.ay = double((w0 >> 10) & 0x1ff); }
         continue;
       }
       if (cmd == 0xe5) {
@@ -10639,8 +15734,20 @@ class BootWindow {
         continue;
       }
       if (cmd == 0xfd) { hudCircle(pk, map); continue; }
-      if (cmd >= 0x20 && cmd < 0x40) { hudPolygon(pk, map); continue; }
+      if (cmd >= 0x20 && cmd < 0x40) {
+        if (pass == 1 && (cmd & 0xf8u) == 0x28u && pk.size() >= 5) {
+          float ax = 1e9f, bx = -1e9f, ay = 1e9f, by = -1e9f;
+          for (std::size_t k = 1; k < 5; ++k) { const float X = map.x(sx11(pk[k])), Y = map.y(sy11(pk[k])); ax = std::min(ax, X); bx = std::max(bx, X); ay = std::min(ay, Y); by = std::max(by, Y); }
+          if (bx - ax > 30.0f && bx - ax < 110.0f && by - ay > 30.0f && by - ay < 90.0f && ay > 120.0f && by < 240.0f && ax < 96.0f) {
+            if (nowSeconds() - radar_caja_t_ > 0.001 && radar_caja_q_ != render_frame_) { radar_caja_ = {ax, ay, bx, by}; radar_caja_q_ = render_frame_; }
+            else radar_caja_ = {std::min(radar_caja_[0], ax), std::min(radar_caja_[1], ay), std::max(radar_caja_[2], bx), std::max(radar_caja_[3], by)};
+            radar_caja_t_ = nowSeconds();
+          }
+        }
+        hudPolygon(pk, map); continue; }
       if (cmd >= 0x40 && cmd < 0x60 && !(cmd & 0x08)) {
+        if (pass == 0 && pi < mira_es_.size() && mira_es_[pi] && pk.size() >= ((cmd & 0x10) ? 4u : 3u)) {
+          for (std::size_t e : {std::size_t(1), std::size_t((cmd & 0x10) ? 3 : 2)}) { mira_acc_[0] += map.x(sx11(pk[e])); mira_acc_[1] += map.y(sy11(pk[e])); mira_acc_[2] += 1.0; } }
         if (pass == 0 && reticle_.on && !reticle_draw_) {
           auto q = pk;
           const bool gour = cmd & 0x10;
@@ -10666,22 +15773,50 @@ class BootWindow {
     {
       HudMap wm = map; wm.gsc = sc; wm.gax = 384.0; wm.gay = 240.0; wm.gsx = edge;
 
-      if (!std::getenv("SF3N_ICONO_E5_VIEJO")) { wm.ox = 192.0; wm.oy = 120.0; wm.ax = wm.ay = 0.0; wm.dw = 368.0; }
-      drawWeaponIcon(hudPrompts, wm);
+      if (!envC("SF3N_ICONO_E5_VIEJO")) { wm.ox = 192.0; wm.oy = 120.0; wm.ax = wm.ay = 0.0; wm.dw = 368.0; }
+      if (!sinArma) drawWeaponIcon(hudPrompts, wm);
       HudMap cm = map; cm.gsc = 1.0; cm.gax = 0.0; cm.gay = 0.0; cm.gsx = 0.0;
       drawCarouselIcons(hudPrompts, cm);
     }
     GR_SetBlendMode(BM_NONE);
     drawNativeReticle();
+    drawMiraSf1();
+    drawLockMark();
+    drawMjMarcas();
+    if (static const char* pr = envC("SF3N_PRUEBA_RELOJ"); pr) {
+      static PortReloj R; static const double t0 = nowSeconds(); double a = 0, s = 0; std::sscanf(pr, "%lf:%lf", &a, &s);
+      R.poner(s - (nowSeconds() - t0)); const auto g = radar_caja_; radar_caja_[1] -= 14.0f; drawReloj(R); radar_caja_ = g; }
   }
 
   int wblock_last_vis_ = -1, wblock_hold_id_ = -1;
   bool portIconWeapon(int id) const { const auto n = weaponIdName(id); return !n.empty() && icon_slots_.count(n) != 0; }
+
+  struct CarrRam { bool on = false; std::array<int, 19> id{}; std::array<int, 7> x{}; int y = 0; std::uint64_t seq = 0; int at(int k) const { return (k < -6 || k > 12) ? -1 : id[std::size_t(k + 6)]; } bool operator==(const CarrRam& o) const { return on == o.on && seq == o.seq && id == o.id && x == o.x && y == o.y; } };
+  std::vector<CarrRam> hud_disp_carrs_, carr_ring_;
+  CarrRam hud_disp_carr_;
   int hud_disp_wid_ = -1;
   int shownWeaponId() const {
-    static const bool ram = std::getenv("SF3N_ICONO_RAM") != nullptr;
+    static const bool ram = envC("SF3N_ICONO_RAM") != nullptr;
     if (!ram && hud_disp_wid_ >= 0) return hud_disp_wid_;
     return ramByte(weapon_cur_addr_);
+  }
+
+  bool cifrasArmaPropia(Packets& hud) {
+    static const bool off = envC("SF3N_CIFRAS_VIEJAS") != nullptr;
+    if (off || !inMission() || ram_.empty() || !weapon_cur_addr_) return false;
+    if (icon_mis_ != &mis()) { icon_mis_ = &mis(); loadWeaponIcons(); }
+    const int id = shownWeaponId();
+    if (!portIconWeapon(id)) return false;
+    const std::string nm = weaponIdName(id);
+    if (nm == "TASERH") return false;
+    auto fuera = [](const std::vector<std::uint32_t>& pk) {
+      if (pk.size() < 4 || ((pk[0] >> 24) & ~3u) != 0x64 || (pk[2] >> 16) != 0x78f0 || (pk[3] & 0xffff) > 8 || (pk[3] >> 16) > 8) return false;
+      const int x = int(std::int16_t(pk[1] & 0xffff)), y = int(std::int16_t(pk[1] >> 16)); return x >= 90 && x < 500 && y >= 85 && y <= 105; };
+    int x0 = 9999; for (const auto& pk : hud) if (fuera(pk)) x0 = std::min(x0, int(std::int16_t(pk[1] & 0xffff)));
+    if (x0 == 9999) return false;
+    const int dx = (nm == "SUPERG1" || nm == "COMBATSG" ? 90 : 120) - x0;
+    for (auto& pk : hud) if (fuera(pk)) pk[1] = (pk[1] & 0xffff0000u) | (std::uint32_t(int(std::int16_t(pk[1] & 0xffff)) + dx) & 0xffffu);
+    return true;
   }
   struct WeaponBlockMem { std::map<int, Packets> by_id; };
   std::map<std::string, WeaponBlockMem> wblock_mem_;
@@ -10701,7 +15836,7 @@ class BootWindow {
     return false;
   }
   void weaponBlockFill(Packets& hud, std::vector<std::uint8_t>& group, const std::vector<std::uint8_t>& inBand) {
-    static const bool on = [&] { const char* e = std::getenv("SF3N_HUD_ARMA_HUECOS"); if (e) return std::atoi(e) != 0; return xrayCfg("hud_arma_huecos", "SF3N_HUD_ARMA_HUECOS_INI", 1) != 0; }();
+    static const bool on = [&] { const char* e = envC("SF3N_HUD_ARMA_HUECOS"); if (e) return std::atoi(e) != 0; return xrayCfg("hud_arma_huecos", "SF3N_HUD_ARMA_HUECOS_INI", 1) != 0; }();
     if (!on || !inMission() || ram_.empty() || !weapon_cur_addr_ || !mission_) return;
     const int id = shownWeaponId();
     const double now = nowSeconds();
@@ -10724,8 +15859,8 @@ class BootWindow {
       if (weaponBlockSprite(pk, isIcon)) { blk.push_back({e1}); blk.push_back({e3}); blk.push_back({e5}); blk.push_back(pk); (isIcon ? icon : digits) = true; }
       else ++others;
     }
-    if (static const bool lg0 = std::getenv("SF3N_HUDARMALOG") != nullptr; lg0) { static double lt = 0; if (now - lt > 0.5) { lt = now; std::fprintf(log, "HUDARMA arma %d icono %d cifras %d otros %d carrusel %d (%.2f s)\n", id, int(icon), int(digits), others, int(band), now - wblock_since_); } }
-    if (static const bool lg1 = std::getenv("SF3N_HUDARMALOG2") != nullptr; lg1) {
+    if (static const bool lg0 = envC("SF3N_HUDARMALOG") != nullptr; lg0) { static double lt = 0; if (now - lt > 0.5) { lt = now; std::fprintf(log, "HUDARMA arma %d icono %d cifras %d otros %d carrusel %d (%.2f s)\n", id, int(icon), int(digits), others, int(band), now - wblock_since_); } }
+    if (static const bool lg1 = envC("SF3N_HUDARMALOG2") != nullptr; lg1) {
       std::fprintf(log, "HUDARMA2 cuadro %llu campo %llu arma %d (ram %d) mantiene %d ultimo %d t %.3f:", (unsigned long long)render_frame_, (unsigned long long)field_count_, id, int(ramByte(weapon_cur_addr_)), wblock_hold_id_, wblock_last_vis_, now - wblock_since_);
       for (const auto& pk : hud) { if (pk.size() < 3) continue; const auto c = pk[0] >> 24; if (c < 0x60 || c >= 0x80) continue; const int x = int(std::int16_t(pk[1] & 0xffff)), y = int(std::int16_t(pk[1] >> 16)); if (x < 60 || y < 60) continue;
         std::fprintf(log, " [%02x %d,%d clut %04x %ux%u]", c, x, y, unsigned(pk.size() >= 3 ? pk[2] >> 16 : 0), unsigned(pk.size() >= 4 ? pk[3] & 0xffff : 0), unsigned(pk.size() >= 4 ? pk[3] >> 16 : 0)); }
@@ -10733,7 +15868,7 @@ class BootWindow {
     }
     if (band) return;
     auto& mem = wblock_mem_[mission_->name].by_id;
-    static const bool lg = std::getenv("SF3N_HUDARMALOG") != nullptr;
+    static const bool lg = envC("SF3N_HUDARMALOG") != nullptr;
 
     if (icon && now - wblock_since_ >= 0.15) {
       if (lg && !mem.count(id)) std::fprintf(log, "HUDARMA aprende arma %d (%zu paquetes)\n", id, blk.size() / 4);
@@ -10807,7 +15942,7 @@ class BootWindow {
   }
 
   void drawCarouselIcons(const Packets& hud, const HudMap& cm) {
-    if (!inMission() || ram_.empty() || !weapon_cur_addr_ || std::getenv("SF3N_SIN_ICONOS")) return;
+    if (!inMission() || ram_.empty() || !weapon_cur_addr_ || envC("SF3N_SIN_ICONOS")) return;
     if (icon_slots_.empty()) return;
     struct Grp { double x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; };
     std::vector<Grp> groups;
@@ -10828,19 +15963,107 @@ class BootWindow {
     }
 
     groups.erase(std::remove_if(groups.begin(), groups.end(), [](const Grp& g) { return g.x1 - g.x0 < 16 || g.y1 - g.y0 < 6; }), groups.end());
-    if (static const bool cl = std::getenv("SF3N_CARRLOG") != nullptr; cl) {
+    if (static const bool cl = envC("SF3N_CARRLOG") != nullptr; cl) {
       std::fprintf(log, "CARR id %d grupos", ramByte(weapon_cur_addr_));
       for (const auto& g : groups) std::fprintf(log, " [%.0f..%.0f %.0f..%.0f]", g.x0, g.x1, g.y0, g.y1);
+      if (const CarrRam* cd = carrDrawn()) { std::fprintf(log, " RAM y %d", cd->y); for (int k = 0; k < 7; ++k) std::fprintf(log, " %d@%d", cd->at(k), cd->x[std::size_t(k)]); }
       std::fprintf(log, "\n");
+    }
+
+    if (!envC("SF3N_CARRUSEL_VIEJO") && !hud_disp_carrs_.empty()) {
+      if (groups.empty()) return;
+      auto isOwn = [&](int id) { return id > 0 && icon_slots_.count(weaponIdName(id)) > 0; };
+      const CarrRam* best = nullptr; int bestScore = -1000000; double bestErr = 1e9;
+      for (std::size_t si = hud_disp_carrs_.size(); si-- > 0;) {
+        const CarrRam& S = hud_disp_carrs_[si];
+        int hit = 0, miss = 0; double err = 0;
+        for (int k = 0; k < 7; ++k) {
+          const int id = S.at(k);
+          if (id <= 0 || isOwn(id)) continue;
+          const double x = S.x[std::size_t(k)];
+          if (x < -300 || x > 300) continue;
+          double bd = 1e9;
+          for (const auto& g : groups) { if (g.x1 - g.x0 > 90) continue; bd = std::min(bd, std::fabs((g.x0 + g.x1) * 0.5 - x)); }
+          if (bd <= 12) { ++hit; err += bd; } else ++miss;
+        }
+        const int score = hit * 2 - miss * 3;
+        const double me = hit ? err / hit : 1e9;
+        if (static const bool cl = envC("SF3N_CARRLOG") != nullptr; cl) { std::fprintf(log, "CARR cand %d x0 %d puntos %d ids", int(si), S.x[0], score); for (int k = 0; k < 7; ++k) std::fprintf(log, " %d", S.at(k)); std::fprintf(log, "\n"); }
+        if (score > bestScore || (score == bestScore && me < bestErr)) { bestScore = score; bestErr = me; best = &S; }
+      }
+
+      static const bool busca = envC("SF3N_CARRUSEL_BUSCA") != nullptr;
+      if (!busca) if (const CarrRam* d = carrDrawn()) best = d;
+      if (!best) return;
+      if (static const bool cl = envC("SF3N_CARRLOG") != nullptr; cl) {
+        HudMap g = cm; int tp = 0;
+        for (const auto& pk : hud) { if (pk.empty()) continue; const auto c = pk[0] >> 24;
+          if (c == 0xe1) { tp = int(pk[0] & 0x1ff); continue; }
+          if (c == 0xe3) { e3Area(g, pk[0]); continue; }
+          if (c == 0xe5) { g.ox = double(std::int32_t(pk[0] << 21) >> 21); g.oy = double(std::int32_t((pk[0] >> 11) << 21) >> 21); continue; }
+          if ((c & ~3u) != 0x64 || pk.size() < 4 || (pk[2] >> 16) != 0x78f0 || (tp & 0x1e) != 0x0c) continue;
+          const int y = int(std::int16_t(pk[1] >> 16)); if (y < -110 || y > -60) continue;
+          const double x = double(std::int16_t(pk[1] & 0xffff));
+          std::fprintf(log, "CARR mapa juego x %.0f -> %.1f (ox %.0f ax %.0f dw %.0f) nuestro -> %.1f (ox %.0f ax %.0f dw %.0f)\n", x, double(g.x(x)), g.ox, g.ax, g.dw, double(cm.x(x)), cm.ox, cm.ax, cm.dw);
+          break; }
+      }
+      if (static const bool cl = envC("SF3N_CARRLOG") != nullptr; cl) std::fprintf(log, "CARR estado %d de %d (puntos %d, error %.1f) x0 %d retraso %lld\n", int(best - hud_disp_carrs_.data()), int(hud_disp_carrs_.size()), bestScore, bestErr, best->x[0], (long long)(hud_disp_carrs_.back().seq - best->seq));
+      const double vis = 192.0 * wideFactor() * (368.0 / 384.0) + 60.0;
+      for (int k = -6; k <= 12; ++k) {
+        const int id = best->at(k);
+        if (!isOwn(id)) continue;
+        const double cx = double(best->x[0]) + 96.0 * k, cy = -82.0;
+        if (cx < -vis || cx > vis) continue;
+        const auto& S = icon_slots_.find(weaponIdName(id))->second;
+        if (static const bool cl2 = envC("SF3N_CARRLOG") != nullptr; cl2) std::fprintf(log, "CARR dibuja %d en %.0f cuadro %llu\n", id, cx, (unsigned long long)render_frame_);
+        if (static const int nf = envInt("SF3N_CARRFOTO", 0); nf > 0 && std::fabs(cx) < 200) {
+          static int hechas = 0; static std::uint64_t ult = 0;
+          if (hechas < nf && render_frame_ >= ult + 2) { ult = render_frame_; char nm[64]; std::snprintf(nm, sizeof nm, "carr_foto_%03d.ppm", hechas++); screenshot(nm); std::fprintf(log, "CARR foto %d: arma %d en %.0f cuadro %llu\n", hechas - 1, id, cx, (unsigned long long)render_frame_); }
+        }
+        const double kk = std::min({1.0, 84.0 / S.w, 24.0 / S.h});
+        const double w = S.w * kk, h = S.h * kk;
+        POLY_FT4 p{};
+        setPolyFT4(&p);
+        setRGB0(&p, 128, 128, 128);
+        const float x0 = cm.x(cx - w / 2), x1 = cm.x(cx + w / 2), y0 = cm.y(cy - h / 2), y1 = cm.y(cy + h / 2);
+        setXY4(&p, x0, y0, x1, y0, x0, y1, x1, y1);
+        setUV4(&p, u_char(S.u), u_char(S.v), u_char(S.u + S.w - 1), u_char(S.v), u_char(S.u), u_char(S.v + S.h - 1), u_char(S.u + S.w - 1), u_char(S.v + S.h - 1));
+        p.tpage = WeaponBank::aliasTpage(kIconAlias, std::uint16_t(2u << 7));
+        p.clut = 0;
+        DrawPrim(&p);
+      }
+      return;
     }
     if (groups.size() < 1) return;
 
-    const double gc = (groups[0].x0 + groups[0].x1) * 0.5;
-    const double scroll = gc - std::round(gc / 96.0) * 96.0;
+    std::size_t gi = 0;
+    if (!envC("SF3N_CARRUSEL_VIEJO")) {
+      double bd = 1e9;
+      for (std::size_t i = 0; i < groups.size(); ++i) {
+        const double c = (groups[i].x0 + groups[i].x1) * 0.5;
+        if (groups[i].x1 - groups[i].x0 <= 90 && std::fabs(c) < bd) { bd = std::fabs(c); gi = i; }
+      }
+    }
+    const double gc = (groups[gi].x0 + groups[gi].x1) * 0.5;
+    double scroll = gc - std::round(gc / 96.0) * 96.0;
+
+    if (!envC("SF3N_CARRUSEL_VIEJO")) {
+      std::vector<double> rs;
+      for (const auto& g : groups) {
+        if (g.x1 - g.x0 > 90) continue;
+        const double c = (g.x0 + g.x1) * 0.5;
+        double r = c - std::round(c / 96.0) * 96.0 - scroll;
+        while (r > 48) r -= 96; while (r < -48) r += 96;
+        rs.push_back(r);
+      }
+      if (rs.size() >= 3) { std::nth_element(rs.begin(), rs.begin() + rs.size() / 2, rs.end()); scroll += rs[rs.size() / 2]; }
+    }
 
     std::vector<int> owned;
+
+    static const bool soloConNombre = envC("SF3N_CARRUSEL_VIEJO") != nullptr;
     for (int id = 1; id <= 39; ++id) {
-      if (weaponIdName(id).empty()) continue;
+      if (soloConNombre && weaponIdName(id).empty()) continue;
       const std::uint32_t a = 0x8012D7D8u + 2u * std::uint32_t(id / 16);
       const int m = ramByte(a) | (ramByte(a + 1) << 8);
       if (m & (1 << (id % 16))) owned.push_back(id);
@@ -10849,17 +16072,67 @@ class BootWindow {
     const auto ci = std::find(owned.begin(), owned.end(), cur);
     if (ci == owned.end()) return;
     const int centerIdx = int(ci - owned.begin());
-    for (int k = -4; k <= 4; ++k) {
-      const int idx = centerIdx + k;
-      if (idx < 0 || idx >= int(owned.size())) continue;
-      const int id = owned[std::size_t(idx)];
+
+    static const bool carrOld = envC("SF3N_CARRUSEL_VIEJO") != nullptr;
+    const int nOwn = int(owned.size());
+    const bool wrap = nOwn >= 9;
+    auto ownedAt = [&](int idx) -> int {
+      if (wrap) idx = ((idx % nOwn) + nOwn) % nOwn;
+      return (idx < 0 || idx >= nOwn) ? -1 : owned[std::size_t(idx)];
+    };
+    int shift = 0;
+    if (!carrOld) {
+      int best = -1000;
+      for (int d : {0, -1, 1, -2, 2}) {
+        int score = 0;
+        for (int k = -4; k <= 4; ++k) {
+          const int id = ownedAt(centerIdx + k);
+          if (id < 0 || icon_slots_.count(weaponIdName(id))) continue;
+          const double cx = (k + d) * 96.0 + scroll;
+          if (cx < -300 || cx > 300) continue;
+          bool hit = false;
+          for (const auto& g : groups) if (std::fabs((g.x0 + g.x1) * 0.5 - cx) < 30) { hit = true; break; }
+          score += hit ? 2 : -1;
+        }
+        if (score > best) { best = score; shift = d; }
+      }
+
+      std::vector<std::array<double, 2>> cg;
+      for (const auto& g : groups) cg.push_back({(g.x0 + g.x1) * 0.5, g.x1 - g.x0});
+      const bool fresh = carr_last_frame_ + 3 < render_frame_ || carr_n_ != nOwn || carr_prev_.empty();
+      if (!fresh) {
+        double delta = 0; int bestN = 0;
+        for (const auto& a : carr_prev_) for (const auto& b : cg) {
+          if (std::fabs(a[1] - b[1]) > 3) continue;
+          const double dl = b[0] - a[0];
+          if (std::fabs(dl) > 130) continue;
+          int cnt = 0;
+          for (const auto& a2 : carr_prev_) for (const auto& b2 : cg) if (std::fabs(a2[1] - b2[1]) <= 3 && std::fabs(a2[0] + dl - b2[0]) <= 3) { ++cnt; break; }
+          if (cnt > bestN || (cnt == bestN && std::fabs(dl) < std::fabs(delta))) { bestN = cnt; delta = dl; }
+        }
+        if (bestN == 0) delta = 0;
+        int dc = centerIdx - carr_center_;
+        if (wrap) { dc = ((dc % nOwn) + nOwn) % nOwn; if (dc > nOwn / 2) dc -= nOwn; }
+        const double expect = carr_pos_ + dc * 96.0 + delta;
+        int bd = shift; double be = 1e9;
+        for (int d = -3; d <= 3; ++d) { const double e = std::fabs(scroll + d * 96.0 - expect); if (e < be) { be = e; bd = d; } }
+        if (static const bool cl3 = envC("SF3N_CARRLOG") != nullptr; cl3 && bd != shift) std::fprintf(log, "CARR seguimiento %d (busqueda %d, mov %.0f, cambio %d)\n", bd, shift, delta, dc);
+        shift = bd;
+      }
+      carr_pos_ = scroll + shift * 96.0; carr_center_ = centerIdx; carr_prev_ = cg; carr_last_frame_ = render_frame_; carr_n_ = nOwn;
+      if (static const bool cl = envC("SF3N_CARRLOG") != nullptr; cl) std::fprintf(log, "CARR corrimiento %d (puntos %d)\n", shift, best);
+    }
+    for (int k = -5; k <= 5; ++k) {
+      const int id = carrOld ? ((centerIdx + k < 0 || centerIdx + k >= nOwn) ? -1 : owned[std::size_t(centerIdx + k)]) : ownedAt(centerIdx + k);
+      if (id < 0) continue;
       const auto it = icon_slots_.find(weaponIdName(id));
       if (it == icon_slots_.end()) continue;
-      const double cx = k * 96.0 + scroll, cy = -82.0;
+      const double cx = (k + shift) * 96.0 + scroll, cy = -82.0;
       if (cx < -400 || cx > 400) continue;
       bool taken = false;
       for (const auto& g : groups) if (cx > g.x0 - 10 && cx < g.x1 + 10) { taken = true; break; }
       if (taken && !it->second.explicitCfg) continue;
+      if (static const bool cl2 = envC("SF3N_CARRLOG") != nullptr; cl2) std::fprintf(log, "CARR dibuja %d en %.0f cuadro %llu\n", id, cx, (unsigned long long)render_frame_);
       const auto& S = it->second;
       const double kk = std::min({1.0, 84.0 / S.w, 24.0 / S.h});
       const double w = S.w * kk, h = S.h * kk;
@@ -10875,7 +16148,7 @@ class BootWindow {
     }
   }
   void drawWeaponIcon(Packets& hud, const HudMap& wm) {
-    if (!inMission() || ram_.empty() || !weapon_cur_addr_ || std::getenv("SF3N_SIN_ICONOS")) return;
+    if (!inMission() || ram_.empty() || !weapon_cur_addr_ || envC("SF3N_SIN_ICONOS")) return;
     if (icon_mis_ != &mis()) { icon_mis_ = &mis(); loadWeaponIcons(); }
     const int id = wblock_hold_id_ >= 0 ? wblock_hold_id_ : shownWeaponId();
     const std::string nmId = weaponIdName(id);
@@ -10896,13 +16169,25 @@ class BootWindow {
       else if (x >= 90 && x <= 175 && y >= 85 && y <= 105 && ((c & 0x18) == 0x08 || (pk.size() >= 4 && (pk[3] & 0xffff) <= 8 && (pk[3] >> 16) <= 8))) gameAmmo = true;
     }
     (void)ox; (void)oy;
-    if (static const bool il0 = std::getenv("SF3N_ICONOLOG") != nullptr; il0 && gameIcon && !it->second.explicitCfg) std::fprintf(log, "ICONO cuadro %llu id %d: el juego ya pinta un icono, no se dibuja\n", (unsigned long long)render_frame_, id);
+
+    if (!envC("SF3N_CARRUSEL_VIEJO")) {
+      int tp = 0;
+      for (const auto& pk : hud) {
+        if (pk.empty()) continue;
+        const auto c = pk[0] >> 24;
+        if (c == 0xe1) { tp = int(pk[0] & 0x1ff); continue; }
+        if ((c & ~3u) != 0x64 || pk.size() < 4 || (pk[2] >> 16) != 0x78f0 || (tp & 0x1e) != 0x0c) continue;
+        const int y = int(std::int16_t(pk[1] >> 16));
+        if (y >= -110 && y <= -60 && (pk[3] & 0xffff) >= 16) return;
+      }
+    }
+    if (static const bool il0 = envC("SF3N_ICONOLOG") != nullptr; il0 && gameIcon && !it->second.explicitCfg) std::fprintf(log, "ICONO cuadro %llu id %d: el juego ya pinta un icono, no se dibuja\n", (unsigned long long)render_frame_, id);
     if (gameIcon && !it->second.explicitCfg) return;
-    if (static const bool il = std::getenv("SF3N_ICONOLOG") != nullptr; il) std::fprintf(log, "ICONO cuadro %llu id %d icono_juego %d municion_juego %d\n", (unsigned long long)render_frame_, id, int(gameIcon), int(gameAmmo));
+    if (static const bool il = envC("SF3N_ICONOLOG") != nullptr; il) std::fprintf(log, "ICONO cuadro %llu id %d icono_juego %d municion_juego %d\n", (unsigned long long)render_frame_, id, int(gameIcon), int(gameAmmo));
     const auto& S = it->second;
 
     const double gw = S.w, gh = std::min(32, S.h);
-    const double gx1 = 170.0, gy1 = 102.0, gx0 = gx1 - gw, gy0 = gy1 - gh;
+    const double gx1 = 170.0, gy1 = gh > 20 && nmId != "TASERH" ? 94.0 : 102.0, gx0 = gx1 - gw, gy0 = gy1 - gh;
     POLY_FT4 p{};
     setPolyFT4(&p);
     setRGB0(&p, 128, 128, 128);
@@ -10911,7 +16196,8 @@ class BootWindow {
     p.tpage = WeaponBank::aliasTpage(kIconAlias, std::uint16_t(2u << 7));
     p.clut = 0;
     DrawPrim(&p);
-    if (!gameAmmo) {
+
+    if (!gameAmmo && !(nmId == "TASERH" && !envC("SF3N_CARRUSEL_VIEJO"))) {
       const std::uint32_t a = 0x8012D7E0u + 4u * std::uint32_t(id);
       const int loaded = ramByte(a) | (ramByte(a + 1) << 8), reserve = ramByte(a + 2) | (ramByte(a + 3) << 8);
       const std::string txt = loaded > 0 ? std::to_string(loaded) + "/" + std::to_string(reserve) : std::to_string(reserve);
@@ -11004,7 +16290,7 @@ class BootWindow {
     for (int k = 0; k < n; ++k) { minX = std::min(minX, sx11(xy[k])); maxX = std::max(maxX, sx11(xy[k])); }
 
     if (!tex && semi && !ext) {
-      static const bool off = std::getenv("SF3N_MASCARA_FUNDIDO_4_3") != nullptr;
+      static const bool off = envC("SF3N_MASCARA_FUNDIDO_4_3") != nullptr;
       bool grey = !off;
       for (int k = 0; k < n && grey; ++k) { const auto c = col[k]; grey = (c & 0xff) == ((c >> 8) & 0xff) && (c & 0xff) == ((c >> 16) & 0xff); }
       if (grey) {
@@ -11020,25 +16306,34 @@ class BootWindow {
       for (int k = 0; k < n && dark; ++k) dark = semi ? ((col[k] & 0xff) <= 0x40 && ((col[k] >> 8) & 0xff) <= 0x40 && ((col[k] >> 16) & 0xff) <= 0x40) : blackish(col[k]);
       ext = dark;
     }
-    if (static int bl = std::getenv("SF3N_BARLOG") ? 3000 : 0; bl > 0 && !tex && maxX - minX >= 200 && long(field_count_) >= std::atol(std::getenv("SF3N_BARLOG"))) {
+    if (static int bl = envC("SF3N_BARLOG") ? 3000 : 0; bl > 0 && !tex && maxX - minX >= 200 && long(field_count_) >= std::atol(envC("SF3N_BARLOG"))) {
       --bl;
       std::fprintf(log, "BARRA poli cmd %02x ext %d col %06x campo %llu ox %.0f ax %.0f dw %.0f:", cmd, int(ext), col[0], (unsigned long long)field_count_, map.ox, map.ax, map.dw);
       for (int k = 0; k < n; ++k) std::fprintf(log, " (%.0f,%.0f)", sx11(xy[k]), sy11(xy[k]));
       std::fprintf(log, "\n");
     }
-    const bool wide = ext && maxX - minX >= 0.8 * (map.dw > 0 ? map.dw : 368.0);
+
+    bool fundidoMar = false;
+
+    bool negroOpaco = !semi; for (int k = 0; k < n && negroOpaco; ++k) negroOpaco = blackish(col[k]);
+    if (static const bool fm = envC("SF3O_FUNDIDO_MITAD") != nullptr; !tex && (semi || negroOpaco) && n == 4 && splitHudOne() && !fm) {
+      double y0f = 1e9, y1f = -1e9; for (int k = 0; k < n; ++k) { y0f = std::min(y0f, sy11(xy[k])); y1f = std::max(y1f, sy11(xy[k])); }
+      fundidoMar = y1f - y0f >= 200 && maxX - minX >= 150;
+      if (fundidoMar) ext = true;
+    }
+    const bool wide = (ext && maxX - minX >= 0.8 * (map.dw > 0 ? map.dw : 368.0)) || fundidoMar;
     auto ex = [&](int k) {
       const double gx = sx11(xy[k]) + hfx(k);
       if (wide) { if (gx <= minX + 1) return -2000.f; if (gx >= maxX - 1) return 2400.f; }
       return map.xe(gx, ext);
     };
 
-    static const bool radialOn = std::getenv("SF3N_ASPAS_RECTAS") == nullptr;
+    static const bool radialOn = envC("SF3N_ASPAS_RECTAS") == nullptr;
 
     bool rectAxis = false;
     if (quad) {
       std::set<long> xs, ys;
-      for (int k = 0; k < 4; ++k) { xs.insert(std::lround(sx11(xy[k]))); ys.insert(std::lround(sy11(xy[k]))); }
+      for (int k = 0; k < 4; ++k) { xs.insert(sf3_lround(sx11(xy[k]))); ys.insert(sf3_lround(sy11(xy[k]))); }
       rectAxis = xs.size() <= 2 && ys.size() <= 2;
     }
     const bool radial = radialOn && !rectAxis;
@@ -11068,7 +16363,7 @@ class BootWindow {
       if (raw) setShadeTex(&p, 1);
       DrawPrim(&p);
     };
-    if (!tex && !gour && !quad) { POLY_F3 p{}; setPolyF3(&p); fill(p); setxy(p); if (static const bool pl = std::getenv("SF3N_HUDTRILOG") != nullptr; pl) std::fprintf(log, "HUDTRI %02x col %06x ext %d (%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) ox %.0f ax %.0f\n", cmd, col[0], int(ext), double(p.x0), double(p.y0), double(p.x1), double(p.y1), double(p.x2), double(p.y2), map.ox, map.ax); finish(p); }
+    if (!tex && !gour && !quad) { POLY_F3 p{}; setPolyF3(&p); fill(p); setxy(p); if (static const bool pl = envC("SF3N_HUDTRILOG") != nullptr; pl) std::fprintf(log, "HUDTRI %02x col %06x ext %d (%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) ox %.0f ax %.0f\n", cmd, col[0], int(ext), double(p.x0), double(p.y0), double(p.x1), double(p.y1), double(p.x2), double(p.y2), map.ox, map.ax); finish(p); }
     else if (!tex && !gour) { POLY_F4 p{}; setPolyF4(&p); fill(p); setxy(p); finish(p); }
     else if (!tex && !quad) { POLY_G3 p{}; setPolyG3(&p); fill(p); setxy(p); finish(p); }
     else if (!tex) { POLY_G4 p{}; setPolyG4(&p); fill(p); setxy(p); finish(p); }
@@ -11123,6 +16418,7 @@ class BootWindow {
       POLY_FT4 p{}; setPolyFT4(&p);
       rgb(p, 0, pk[0]);
       const float x0 = map.x(sx11(xy) + hfx(0)), y0 = map.y(sy11(xy) + hfy(0)), x1 = x0 + map.w(w), y1 = y0 + map.h(h);
+      if (int(w) == 64 && int(h) == 56 && dibujaRetrato(int(sx11(xy)), int(sy11(xy)), x0, y0, x1, y1)) return;
       p.x0 = x0; p.y0 = y0; p.x1 = x1; p.y1 = y0; p.x2 = x0; p.y2 = y1; p.x3 = x1; p.y3 = y1;
       const int u0 = int(uv & 0xff), v0 = int((uv >> 8) & 0xff);
       const int u1 = std::min(255, u0 + int(w)), v1 = std::min(255, v0 + int(h));
@@ -11130,14 +16426,6 @@ class BootWindow {
       p.u2 = u_char(u0); p.v2 = u_char(v1); p.u3 = u_char(u1); p.v3 = u_char(v1);
       p.clut = u_short(uv >> 16);
       p.tpage = u_short(hud_tpage_);
-
-      if (int(w) == 64 && int(h) == 56 && sy11(xy) == -55.0) {
-        const int slot = sx11(xy) < 0 ? 1 : 2;
-        if (forced_on_[std::size_t(slot)]) {
-          p.u0 = 0; p.v0 = u_char(slot * 64); p.u1 = 64; p.v1 = p.v0; p.u2 = 0; p.v2 = u_char(slot * 64 + 56); p.u3 = 64; p.v3 = p.v2;
-          p.clut = 0; p.tpage = WeaponBank::aliasTpage(kPortraitAlias, std::uint16_t(2u << 7));
-        }
-      }
       if (semi) setSemiTrans(&p, 1);
       if (raw) setShadeTex(&p, 1);
       DrawPrim(&p);
@@ -11145,12 +16433,14 @@ class BootWindow {
       TILE p{}; setTile(&p);
       rgb(p, 0, pk[0]);
       const bool ext = blackish(pk[0]) && (!semi || w >= 0.8 * (map.dw > 0 ? map.dw : 368.0));
-      if (static int bl = std::getenv("SF3N_BARLOG") ? 3000 : 0; bl > 0 && ext && long(field_count_) >= std::atol(std::getenv("SF3N_BARLOG"))) { --bl; std::fprintf(log, "BARRA rect campo %llu ox %.0f ax %.0f: (%.0f,%.0f) %gx%g\n", (unsigned long long)field_count_, map.ox, map.ax, sx11(xy), sy11(xy), w, h); }
+      if (static int bl = envC("SF3N_BARLOG") ? 3000 : 0; bl > 0 && ext && long(field_count_) >= std::atol(envC("SF3N_BARLOG"))) { --bl; std::fprintf(log, "BARRA rect campo %llu ox %.0f ax %.0f: (%.0f,%.0f) %gx%g\n", (unsigned long long)field_count_, map.ox, map.ax, sx11(xy), sy11(xy), w, h); }
       const double fw = w + (hud_frac_ ? hud_frac_->sw : 0.f), fh = h + (hud_frac_ ? hud_frac_->sh : 0.f);
       float xa = map.xe(sx11(xy) + hfx(0), ext), xb = map.xe(sx11(xy) + hfx(0) + fw, ext);
 
       if (ext && w >= 0.8 * (map.dw > 0 ? map.dw : 368.0)) { xa = -2000.f; xb = 2400.f; }
       p.x0 = xa; p.y0 = map.y(sy11(xy) + hfy(0)); p.w = xb - xa; p.h = map.h(fh);
+
+      if (static const bool fm = envC("SF3O_FUNDIDO_MITAD") != nullptr; !fm && splitHudOne() && (semi || blackish(pk[0])) && w >= 150.0 && h >= 200.0) { p.x0 = -2000.f; p.w = 4400.f; }
       if (semi) setSemiTrans(&p, 1);
       DrawPrim(&p);
     }
@@ -11203,7 +16493,7 @@ class BootWindow {
       std::uint32_t r = b & 0xff000000u;
       for (int sh = 0; sh < 24; sh += 8) {
         const double ca = double((a >> sh) & 0xff), cb = double((b >> sh) & 0xff);
-        r |= std::uint32_t(std::clamp(std::lround(ca + (cb - ca) * t), 0L, 255L)) << sh;
+        r |= std::uint32_t(std::clamp(sf3_lround(ca + (cb - ca) * t), 0L, 255L)) << sh;
       }
       return r;
     };
@@ -11246,6 +16536,13 @@ class BootWindow {
     gw_ = std::clamp(g.disp_w, 16, 640);
     gh_ = std::clamp(g.disp_h, 16, 256);
     rgba_.resize(std::size_t(gw_) * gh_ * 4);
+    if (g.rgb24 && g.disp_x * 2 + gw_ * 3 <= 2048) {
+      for (int y = 0; y < gh_; ++y) {
+        const unsigned char* s = reinterpret_cast<const unsigned char*>(g.vram.data() + std::size_t((g.disp_y + y) & 511) * 1024 + std::size_t(g.disp_x));
+        unsigned char* px = &rgba_[std::size_t(y) * gw_ * 4];
+        for (int x = 0; x < gw_; ++x) { px[x * 4] = s[x * 3]; px[x * 4 + 1] = s[x * 3 + 1]; px[x * 4 + 2] = s[x * 3 + 2]; px[x * 4 + 3] = 255; }
+      }
+    } else
     for (int y = 0; y < gh_; ++y)
       for (int x = 0; x < gw_; ++x) {
         unsigned char* px = &rgba_[std::size_t((y * gw_ + x) * 4)];
@@ -11259,6 +16556,12 @@ class BootWindow {
         }
         px[3] = 255;
       }
+    slices_pend_ = true;
+  }
+  bool slices_pend_ = false;
+  void guestSlices() {
+    if (!slices_pend_) return;
+    slices_pend_ = false;
 
     const int slices = (gw_ + 127) / 128;
     if (int(slices_.size()) < slices) slices_.resize(std::size_t(slices));
@@ -11299,7 +16602,7 @@ class BootWindow {
         x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, std::min(gw_, x + w)); y1 = std::max(y1, std::min(dh, y + h));
       }
     }
-    if (static const bool vl = std::getenv("SF3N_VIDEOLOG") != nullptr; vl) std::fprintf(log, "VIDEO campo %llu poly %d rect %d,%d-%d,%d paquetes %zu gw %d gh %d\n", (unsigned long long)field_no_, int(poly), x0, y0, x1, y1, frame_.size(), gw_, gh_);
+    if (static const bool vl = envC("SF3N_VIDEOLOG") != nullptr; vl) std::fprintf(log, "VIDEO campo %llu poly %d rect %d,%d-%d,%d paquetes %zu gw %d gh %d\n", (unsigned long long)field_no_, int(poly), x0, y0, x1, y1, frame_.size(), gw_, gh_);
 
     const bool mdecBusy = field_count_ - last_mdec_field_ < 25;
     if (poly || !mdecBusy) { vr_valid_ = false; vr_miss_ = 0; return; }
@@ -11311,12 +16614,16 @@ class BootWindow {
   }
 
   void drawGuestImage(bool pip) {
+    const auto tcv0 = Clock::now();
     convertGuest();
-    if (slice_count_ == 0) return;
+    if (disp_.rgb24) { vt_conv_ += std::chrono::duration<double, std::milli>(Clock::now() - tcv0).count(); }
+    if (gw_ == 0 || rgba_.empty()) return;
     if (!pip) {
       updateVideoRect();
       if (vr_valid_ && drawVideo(videos_zoom_)) return;
     }
+    guestSlices();
+    if (slice_count_ == 0) return;
     if (!pip) setVideoMode(gw_, gh_, false);
     GR_SetBlendMode(BM_NONE);
     GR_SetDepthState(0, 0);
@@ -11346,7 +16653,67 @@ class BootWindow {
     DrawPrim(&restore);
   }
 
+  std::vector<float> vf_y_, vf_u_, vf_v_, vf_t_;
+  static inline unsigned char vfByte(float x) {
+    if (!(x > 0.f)) return 0;
+    int v = int(x); if (x - float(v) >= 0.5f) ++v;
+    return (unsigned char)(v > 255 ? 255 : v);
+  }
   void filterVideo(std::vector<unsigned char>& px, int w, int h) {
+    static const bool viejo = envC("SF3N_VIDEO_FILTRO_VIEJO") != nullptr;
+    static const bool comprobar = envC("SF3N_VIDEO_FILTRO_COMPROBAR") != nullptr;
+    if (viejo) { filterVideoOld(px, w, h); return; }
+    if (comprobar) {
+      std::vector<unsigned char> ref = px; filterVideoOld(ref, w, h); filterVideoFast(px, w, h);
+      static int n = 0, malos = 0; std::size_t dif = 0; for (std::size_t i = 0; i < px.size(); ++i) dif += px[i] != ref[i];
+      ++n; if (dif) ++malos;
+      if (n % 100 == 0) std::fprintf(log, "port filtro video (comprobar): %d cuadros, %d con diferencias (ultimo: %zu bytes)\n", n, malos, dif);
+      return;
+    }
+    filterVideoFast(px, w, h);
+  }
+  void filterVideoFast(std::vector<unsigned char>& px, int w, int h) {
+    if (w < 2 || h < 2) return;
+    const std::size_t n = std::size_t(w) * h;
+    vf_y_.resize(n); vf_u_.resize(n); vf_v_.resize(n); vf_t_.resize(n);
+    float* const Y = vf_y_.data(); float* const U = vf_u_.data(); float* const V = vf_v_.data(); float* const T = vf_t_.data();
+    unsigned char* const P = px.data();
+    for (std::size_t i = 0; i < n; ++i) {
+      const float r = P[i * 4], g = P[i * 4 + 1], b = P[i * 4 + 2];
+      const float y = 0.299f * r + 0.587f * g + 0.114f * b;
+      Y[i] = y; U[i] = (b - y) * 0.5643f; V[i] = (r - y) * 0.7133f;
+    }
+    auto deblock = [](float* p1, float* p0, float* q0, float* q1) {
+      const float d = *q0 - *p0;
+      if (std::fabs(d) >= 22.f || std::fabs(*p1 - *p0) >= 7.f || std::fabs(*q1 - *q0) >= 7.f) return;
+      *p0 += d * 0.375f; *q0 -= d * 0.375f; *p1 += d * 0.125f; *q1 -= d * 0.125f;
+    };
+    for (int y = 0; y < h; ++y) { float* r = Y + std::size_t(y) * w; for (int x = 8; x + 1 < w; x += 8) deblock(&r[x - 2], &r[x - 1], &r[x], &r[x + 1]); }
+    for (int y = 8; y + 1 < h; y += 8) {
+      float* a = Y + std::size_t(y - 2) * w; float* b = a + w; float* c = b + w; float* d = c + w;
+      for (int x = 0; x < w; ++x) deblock(&a[x], &b[x], &c[x], &d[x]);
+    }
+    auto blur = [&](float* C) {
+      for (int y = 0; y < h; ++y) {
+        const float* r = C + std::size_t(y) * w; float* o = T + std::size_t(y) * w;
+        o[0] = (r[0] + 2 * r[0] + r[1]) * 0.25f;
+        for (int x = 1; x + 1 < w; ++x) o[x] = (r[x - 1] + 2 * r[x] + r[x + 1]) * 0.25f;
+        o[w - 1] = (r[w - 2] + 2 * r[w - 1] + r[w - 1]) * 0.25f;
+      }
+      for (int y = 0; y < h; ++y) {
+        const float* up = T + std::size_t(y > 0 ? y - 1 : 0) * w; const float* mid = T + std::size_t(y) * w; const float* dn = T + std::size_t(y + 1 < h ? y + 1 : h - 1) * w;
+        float* o = C + std::size_t(y) * w;
+        for (int x = 0; x < w; ++x) o[x] = (up[x] + 2 * mid[x] + dn[x]) * 0.25f;
+      }
+    };
+    blur(U); blur(V);
+    for (std::size_t i = 0; i < n; ++i) {
+      const float r = Y[i] + V[i] / 0.7133f, b = Y[i] + U[i] / 0.5643f;
+      const float g = (Y[i] - 0.299f * r - 0.114f * b) / 0.587f;
+      P[i * 4] = vfByte(r); P[i * 4 + 1] = vfByte(g); P[i * 4 + 2] = vfByte(b);
+    }
+  }
+  void filterVideoOld(std::vector<unsigned char>& px, int w, int h) {
     const std::size_t n = std::size_t(w) * h;
     std::vector<float> Y(n), U(n), V(n), T(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -11378,13 +16745,16 @@ class BootWindow {
     for (std::size_t i = 0; i < n; ++i) {
       const float r = Y[i] + V[i] / 0.7133f, b = Y[i] + U[i] / 0.5643f;
       const float g = (Y[i] - 0.299f * r - 0.114f * b) / 0.587f;
-      px[i * 4] = (unsigned char)std::clamp(int(std::lround(r)), 0, 255);
-      px[i * 4 + 1] = (unsigned char)std::clamp(int(std::lround(g)), 0, 255);
-      px[i * 4 + 2] = (unsigned char)std::clamp(int(std::lround(b)), 0, 255);
+      px[i * 4] = (unsigned char)std::clamp(int(sf3_lround(r)), 0, 255);
+      px[i * 4 + 1] = (unsigned char)std::clamp(int(sf3_lround(g)), 0, 255);
+      px[i * 4 + 2] = (unsigned char)std::clamp(int(sf3_lround(b)), 0, 255);
     }
   }
 
+  double vt_conv_ = 0, vt_filt_ = 0, vt_up_ = 0; int vt_n_ = 0, vt_draws_ = 0;
+  double vt_last_ = 0, vt_gap_ = 0, vt_gap2_ = 0, vt_gap_max_ = 0, vt_gap_min_ = 1e9; int vt_gap_n_ = 0;
   bool drawVideo(bool zoom) {
+    ++vt_draws_;
     const int rx0 = std::clamp(vr_x0_, 0, gw_), rx1 = std::clamp(vr_x1_, 0, gw_);
     const int ry0 = std::clamp(vr_y0_, 0, gh_), ry1 = std::clamp(vr_y1_, 0, gh_);
     const int rw = rx1 - rx0, rh = ry1 - ry0;
@@ -11394,12 +16764,27 @@ class BootWindow {
       video_px_.resize(std::size_t(rw) * rh * 4);
       for (int y = 0; y < rh; ++y) std::memcpy(video_px_.data() + std::size_t(y) * rw * 4, rgba_.data() + (std::size_t(y + ry0) * gw_ + rx0) * 4, std::size_t(rw) * 4);
       static const bool noFilter = envInt("SF3N_VIDEO_FILTRO", 1) == 0;
+      const auto tf0 = Clock::now();
       if (!noFilter && g_cfg_bilinearFiltering) filterVideo(video_px_, rw, rh);
+      const auto tf1 = Clock::now();
+      vt_filt_ += std::chrono::duration<double, std::milli>(tf1 - tf0).count();
+      if (++vt_n_ % 200 == 0) {
+        std::fprintf(log, "port video dibujo: %d cuadros nuevos, convertir VRAM %.2f ms por dibujo (%d dibujos), por cuadro nuevo: filtro %.2f ms, subir %.2f ms (%dx%d)\n", vt_n_, vt_conv_ / std::max(1, vt_draws_), vt_draws_, vt_filt_ / 200.0, vt_up_ / 200.0, rw, rh);
+        vt_conv_ = vt_filt_ = vt_up_ = 0; vt_draws_ = 0;
+      }
       if (video_tex_ == 0 || video_w_ != rw || video_h_ != rh) {
         if (video_tex_) GR_DestroyTexture(video_tex_);
         video_tex_ = GR_CreateRGBATexture(rw, rh, video_px_.data());
       } else {
         GR_UpdateRGBATexture(video_tex_, rw, rh, video_px_.data());
+      }
+      vt_up_ += std::chrono::duration<double, std::milli>(Clock::now() - tf1).count();
+      {
+        const double ahora = nowSeconds(), d = (ahora - vt_last_) * 1000.0; vt_last_ = ahora;
+        if (d < 1000.0) { vt_gap_n_ += 1; vt_gap_ += d; vt_gap2_ += d * d; vt_gap_max_ = std::max(vt_gap_max_, d); vt_gap_min_ = std::min(vt_gap_min_, d); }
+        if (vt_gap_n_ >= 100) { const double m = vt_gap_ / vt_gap_n_;
+          std::fprintf(log, "port video ritmo: cuadro nuevo cada %.1f ms (desviacion %.1f, de %.1f a %.1f)\n", m, std::sqrt(std::max(0.0, vt_gap2_ / vt_gap_n_ - m * m)), vt_gap_min_, vt_gap_max_);
+          vt_gap_n_ = 0; vt_gap_ = vt_gap2_ = vt_gap_max_ = 0; vt_gap_min_ = 1e9; }
       }
       video_w_ = rw; video_h_ = rh;
     }
@@ -11408,6 +16793,7 @@ class BootWindow {
     GR_SetDepthState(0, 0);
     GR_EnableDepth(0);
     float x0, y0, x1, y1;
+    double f0 = 0, g0 = 0, f1 = 1, g1 = 1;
     if (zoom) {
 
       double A = 4.0 / 3.0;
@@ -11415,14 +16801,25 @@ class BootWindow {
       const double Av = (double(rw) / gw_) * (4.0 / 3.0) / (double(rh) / gh_);
       double Wt, Ht;
       if (Av >= A) { Wt = A; Ht = A / Av; } else { Ht = 1.0; Wt = Av; }
+      f0 = 0.5 - 0.5 * Wt / A; f1 = 1.0 - f0; g0 = 0.5 - 0.5 * Ht; g1 = 1.0 - g0;
       const double uw = Wt * gw_ * 0.75, uh = Ht * gh_;
       x0 = float(gw_ * 0.5 - uw * 0.5); y0 = float(gh_ * 0.5 - uh * 0.5); x1 = float(x0 + uw); y1 = float(y0 + uh);
     } else {
       x0 = float(rx0); y0 = float(ry0); x1 = float(rx1); y1 = float(ry1);
+      double A = 4.0 / 3.0;
+      if (g_cfg_aspectMode == PSYX_ASPECT_ADAPTIVE && g_windowWidth > 0 && g_windowHeight > 0) A = double(g_windowWidth) / double(g_windowHeight);
+      const double sx = std::min(1.0, (4.0 / 3.0) / A), sy = std::min(1.0, A / (4.0 / 3.0));
+      f0 = 0.5 + (double(rx0) / gw_ - 0.5) * sx; f1 = 0.5 + (double(rx1) / gw_ - 0.5) * sx;
+      g0 = 0.5 + (double(ry0) / gh_ - 0.5) * sy; g1 = 0.5 + (double(ry1) / gh_ - 0.5) * sy;
     }
     {
       POLY_F4 q{}; setPolyF4(&q); setRGB0(&q, 0, 0, 0);
       setXY4(&q, -4000.f, -400.f, 4000.f, -400.f, -4000.f, 800.f, 4000.f, 800.f); DrawPrim(&q);
+    }
+
+    if (static const bool viejo = envC("SF3N_VIDEO_CUADRO_VIEJO") != nullptr; !viejo && g_cfg_bilinearFiltering) {
+      DrawSync(0);
+      if (GR_DrawImageHQ(video_tex_, rw, rh, float(f0), float(g0), float(f1), float(g1))) return true;
     }
     DR_TPAGE page{};
     SetDrawTPage(&page, 1, 0, GetTPage(2, 0, 0, 0));
@@ -11476,6 +16873,7 @@ class BootWindow {
   std::atomic<bool> name_entry_{false};
   std::string typed_;
   std::deque<std::pair<std::uint16_t, int>> pad_seq_;
+  std::deque<std::pair<std::uint16_t, int>> pad2_seq_;
   mutable bool card_hold_ = false;
   bool menu_frozen_native_ = false;
   std::atomic<bool> start_block_{false};
@@ -11493,6 +16891,107 @@ class BootWindow {
   std::uint32_t ramWord(std::uint32_t a) const { const auto o = a & 0x1ffffcu; std::uint32_t v = 0; if (o + 4 <= ram_.size()) std::memcpy(&v, &ram_[o], 4); return v; }
   std::uint8_t ramByte(std::uint32_t a) const { const auto o = a & 0x1fffffu; return o < ram_.size() ? std::to_integer<std::uint8_t>(ram_[o]) : 0; }
   int ramHalf(std::uint32_t a) const { return int(std::int16_t(ramByte(a) | (ramByte(a + 1) << 8))); }
+
+  std::uint64_t carr_seq_seen_ = 0, carr_seq_field_ = 0;
+
+  const CarrRam* carr_pick_ = nullptr;
+  const CarrRam* carrDrawn() const { return carr_pick_; }
+  void carrPick(const Packets& hud) {
+    carr_pick_ = nullptr;
+    if (hud_disp_carrs_.empty() || !hud_disp_carrs_.back().on) return;
+    const auto& b = hud_disp_carrs_.back();
+    if (b.seq == 0) { carr_pick_ = &b; return; }
+    std::vector<double> cs;
+    {
+      int tp = 0; double gx0 = 1e9, gx1 = -1e9, gy = 0;
+      auto flush = [&] { if (gx1 > gx0 && gx1 - gx0 >= 20 && gx1 - gx0 <= 90) cs.push_back((gx0 + gx1) * 0.5); gx0 = 1e9; gx1 = -1e9; };
+      for (const auto& pk : hud) {
+        if (pk.empty()) continue;
+        const auto c = pk[0] >> 24;
+        if (c == 0xe1) { tp = int(pk[0] & 0x1ff); continue; }
+        if ((c & ~3u) != 0x64 || pk.size() < 4 || (pk[2] >> 16) != 0x78f0 || (tp & 0x1e) != 0x0c) continue;
+        const double x = double(std::int16_t(pk[1] & 0xffff)), y = double(std::int16_t(pk[1] >> 16)), w = double(pk[3] & 0xffff);
+        if (y < -110 || y > -60) continue;
+        if (gx1 > gx0 && std::fabs(gx1 - x) < 1.5 && std::fabs(gy - y) < 8) gx1 = std::max(gx1, x + w);
+        else { flush(); gx0 = x; gx1 = x + w; gy = y; }
+      }
+      flush();
+    }
+    const CarrRam* best = nullptr; double bestErr = 1e9;
+    for (const int lag : {1, 2, 0, 3}) {
+      const CarrRam* s = nullptr;
+      for (const auto& c : hud_disp_carrs_) if (c.seq + std::uint64_t(lag) == b.seq) { s = &c; break; }
+      if (!s) continue;
+      if (!best) best = s;
+      if (cs.empty()) break;
+      double err = 0; int n = 0;
+      for (int k = 0; k < 7; ++k) {
+        const int id = s->at(k);
+        if (id <= 0 || icon_slots_.count(weaponIdName(id))) continue;
+        const double x = s->x[std::size_t(k)];
+        if (x < -300 || x > 300) continue;
+        double d = 1e9; for (const double c : cs) d = std::min(d, std::fabs(c - x));
+        if (d < 60) { err += d; ++n; }
+      }
+      if (n == 0) continue;
+      err /= n;
+      if (err + 0.5 < bestErr) { bestErr = err; best = s; }
+    }
+    carr_pick_ = best ? best : &b;
+
+    if (!cs.empty()) {
+      std::vector<double> rs;
+      for (int k = 0; k < 7; ++k) {
+        const int id = carr_pick_->at(k);
+        if (id <= 0 || icon_slots_.count(weaponIdName(id))) continue;
+        const double x = carr_pick_->x[std::size_t(k)];
+        if (x < -300 || x > 300) continue;
+        double d = 1e9; for (const double c : cs) if (std::fabs(c - x) < std::fabs(d)) d = c - x;
+        if (std::fabs(d) < 48) rs.push_back(d);
+      }
+      if (rs.size() >= 3) {
+        std::nth_element(rs.begin(), rs.begin() + rs.size() / 2, rs.end());
+        const int m = int(sf3_lround(rs[rs.size() / 2]));
+        if (std::abs(m) > 3) {
+          carr_adj_ = *carr_pick_;
+          for (auto& x : carr_adj_.x) x += m;
+          carr_pick_ = &carr_adj_;
+          if (static const bool cl = envC("SF3N_CARRLOG") != nullptr; cl) std::fprintf(log, "CARR ajuste %d (sin estado anterior)\n", m);
+        }
+      }
+    }
+  }
+  CarrRam carr_adj_;
+  CarrRam readCarrRam() {
+    CarrRam c;
+    if (ram_.size() < 0x200000) return c;
+    const std::uint32_t data = 0x8012d79cu, hud = ramWord(data + 0xf0);
+    if ((hud & 0xffe00000u) != 0x80000000u) return c;
+    const auto& e = carrEntry();
+    if (e.seq != carr_seq_seen_) { carr_seq_seen_ = e.seq; carr_seq_field_ = field_count_; }
+    static const bool sinEnganche = envC("SF3N_CARRUSEL_RAM") != nullptr;
+    const bool ent = !sinEnganche && e.ok && e.seq != 0 && field_count_ <= carr_seq_field_ + 10;
+    const int cur = ent ? e.cur : int(ramByte(data + 0xe4));
+    if (cur <= 0 || cur >= 64) return c;
+    auto owned = [&](int id) -> unsigned { return ent ? ((e.mask[(id >> 5) & 1] >> (id & 31)) & 1u) : ((ramWord(data + 0x3c + 4u * std::uint32_t(id >> 5)) >> (id & 31)) & 1u); };
+    auto prev = [&](int w) { const int st = w; int a = ramByte(0x80132a58u + std::uint32_t(w)); for (int g = 0; g < 80 && a != cur; ++g) { if (owned(a) || a == st) break; a = ramByte(0x80132a58u + std::uint32_t(a)); } return a; };
+    auto next = [&](int w) { const int st = w; int a = ramByte(0x80132a28u + std::uint32_t(w)); for (int g = 0; g < 80 && a != cur; ++g) { if (owned(a) || a == st) break; a = ramByte(0x80132a28u + std::uint32_t(a)); } return a; };
+
+    int w = prev(prev(prev(cur)));
+    const std::uint32_t slots = hud + 0xa2cu + 0xfcu;
+    for (int k = 0; k < 7; ++k) {
+      c.id[std::size_t(k + 6)] = w;
+      c.x[std::size_t(k)] = ent ? e.x[k] : ramHalf(slots + 12u * std::uint32_t(k));
+      if (k < 6) w = next(w);
+    }
+
+    for (int k = 7; k <= 12; ++k) { w = next(w); c.id[std::size_t(k + 6)] = w; }
+    w = c.id[6];
+    for (int k = -1; k >= -6; --k) { w = prev(w); c.id[std::size_t(k + 6)] = w; }
+    c.y = ent ? e.y : ramHalf(slots + 2); c.seq = ent ? e.seq : 0;
+    c.on = true;
+    return c;
+  }
 
   std::vector<std::string> weaponNames() const {
     std::vector<std::string> names;
@@ -11562,9 +17061,11 @@ class BootWindow {
   void setWeaponPickHooked() { weapon_pick_hooked_ = true; }
  private:
   std::atomic<bool> modern_lr_block_{false};
-  const bool no_lr_block_ = std::getenv("SF3N_RUEDA_LATERAL") != nullptr;
+  const bool no_lr_block_ = envC("SF3N_RUEDA_LATERAL") != nullptr;
   std::atomic<std::uint16_t> wheel_step_bit_{0};
   int wheel_steps_ = 0, wheel_menu_wait_ = 0, wheel_menu_from_ = -1;
+  double carr_pos_ = 0; int carr_center_ = 0, carr_n_ = 0; std::uint64_t carr_last_frame_ = 0; std::vector<std::array<double, 2>> carr_prev_;
+  std::uint16_t hand_prev_ = 0; int hand_hold_ = 0, hand_from_ = -1; std::atomic<bool> hand_active_{false};
   std::atomic<std::uint16_t> zoom_bit_{0};
   static constexpr std::pair<const char*, std::uint16_t> kWheelBtns[8] = {{"X (CRUZ)", 0x4000}, {"CUADRADO", 0x8000}, {"L1", 0x0400}, {"R1", 0x0800}, {"L2", 0x0100}, {"CÍRCULO", 0x2000}, {"R2", 0x0200}, {"TRIÁNGULO", 0x1000}};
   static int wheelBtnFromIni(const std::string& v, int d) {
@@ -11575,10 +17076,15 @@ class BootWindow {
   static const char* wheelBtnIni(int i) { static const char* ids[8] = {"cruz", "cuadrado", "l1", "r1", "l2", "circulo", "r2", "triangulo"}; return ids[std::clamp(i, 0, 7)]; }
 
   void wheelTick() {
-    if (static const char* fw = std::getenv("SF3N_FAKEWHEEL"); fw) {
+    if (static const char* fw = envC("SF3N_FAKEWHEEL"); fw) {
       std::string str(fw); std::size_t p = 0;
       while (p < str.size()) { auto q = str.find(',', p); if (q == std::string::npos) q = str.size(); double t = 0; int d = 0;
         if (std::sscanf(str.substr(p, q - p).c_str(), "%lf:%d", &t, &d) == 2 && field_count_ == std::uint64_t(t * 50 + 0.5)) mouse_wheel_ += d; p = q + 1; }
+    }
+    if (static const bool fwl = envC("SF3N_FAKEWHEEL") != nullptr; fwl && !ram_.empty()) {
+      static int lastW = -1; static std::uint16_t lastB = 0; const int wcur = ramByte(weapon_cur_addr_); const std::uint16_t rb = std::uint16_t(rawButtonsBase() & 0x0301u);
+      if (wcur != lastW || rb != lastB) std::fprintf(log, "ARMAS campo %llu arma %d botones %04x\n", (unsigned long long)field_count_, wcur, unsigned(rb));
+      lastW = wcur; lastB = rb;
     }
     if (zoom_fields_ > 0 && --zoom_fields_ == 0) zoom_bit_ = 0;
 
@@ -11588,7 +17094,7 @@ class BootWindow {
       else if (wheel_tap_phase_ == 2 && direct_target_.load() >= 0 && direct_target_.load() != ramByte(weapon_cur_addr_) && ramByte(weapon_cur_addr_) == wheel_tap_from_ && wheel_tap_wait_ >= 12 && direct_tries_ < 6) {
 
         ++direct_tries_; wheel_tap_phase_ = 1; wheel_tap_wait_ = 0;
-        if (std::getenv("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: otro toque (%d) campo %llu\n", direct_tries_, (unsigned long long)field_count_);
+        if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: otro toque (%d) campo %llu\n", direct_tries_, (unsigned long long)field_count_);
       }
       else if (wheel_tap_phase_ == 2 && ((ramByte(weapon_cur_addr_) != wheel_tap_from_ && wheel_tap_wait_ >= 6) || wheel_tap_wait_ >= 50)) {
         direct_tries_ = 0;
@@ -11597,7 +17103,7 @@ class BootWindow {
         const int dt = direct_target_.load(), cur = ramByte(weapon_cur_addr_);
         if (dt >= 0 && dt != cur && wheel_tap_wait_ < 50) { wheel_tap_phase_ = 1; wheel_tap_wait_ = 0; wheel_tap_from_ = cur; }
         else direct_target_ = -1;
-        if (std::getenv("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: fin del toque campo %llu arma %d objetivo %d\n", (unsigned long long)field_count_, cur, direct_target_.load());
+        if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: fin del toque campo %llu arma %d objetivo %d\n", (unsigned long long)field_count_, cur, direct_target_.load());
       }
     } else if (wheel_taps_ > 0 && in_play_.load() && !menu_open_) {
       --wheel_taps_;
@@ -11606,12 +17112,12 @@ class BootWindow {
     if (!in_play_.load()) wheel_taps_ = 0;
 
     if (const int wp = wheel_menu_phase_.load(); wp > 0) {
-      if (static const bool wl = std::getenv("SF3N_FAKEWHEEL") != nullptr; wl && wheel_menu_wait_ == 0) std::fprintf(log, "RUEDA campo %llu fase %d pasos %d arma %d\n", (unsigned long long)field_count_, wp, wheel_steps_, ramByte(weapon_cur_addr_));
+      if (static const bool wl = envC("SF3N_FAKEWHEEL") != nullptr; wl && wheel_menu_wait_ == 0) std::fprintf(log, "RUEDA campo %llu fase %d pasos %d arma %d\n", (unsigned long long)field_count_, wp, wheel_steps_, ramByte(weapon_cur_addr_));
       ++wheel_menu_wait_;
 
       if (wp == 3 && wheel_steps_ == 0 && wheel_menu_wait_ >= 6 && !no_lr_block_) {
         const std::uint16_t base = rawButtonsBase();
-        if (modernNow(base) && (base & 0x00a0u)) { wheel_menu_phase_ = 4; wheel_menu_wait_ = 0; if (std::getenv("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA lateral: menu cerrado campo %llu\n", (unsigned long long)field_count_); }
+        if (modernNow(base) && (base & 0x00a0u)) { wheel_menu_phase_ = 4; wheel_menu_wait_ = 0; if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA lateral: menu cerrado campo %llu\n", (unsigned long long)field_count_); }
       }
       if (!in_play_.load() || menu_open_) { wheel_menu_phase_ = 0; wheel_steps_ = 0; }
       else if (wp == 1 && wheel_menu_wait_ >= 16) { wheel_menu_phase_ = 3; wheel_menu_wait_ = 6; }
@@ -11631,10 +17137,33 @@ class BootWindow {
 
     {
       bool fakeSel = false;
-      if (static const char* fs = std::getenv("SF3N_FAKESELECT"); fs) { double t0 = 0, t1 = 0; if (std::sscanf(fs, "%lf:%lf", &t0, &t1) == 2) fakeSel = field_count_ >= std::uint64_t(t0 * 50) && field_count_ < std::uint64_t(t1 * 50); }
+      if (static const char* fs = envC("SF3N_FAKESELECT"); fs) { double t0 = 0, t1 = 0; if (std::sscanf(fs, "%lf:%lf", &t0, &t1) == 2) fakeSel = field_count_ >= std::uint64_t(t0 * 50) && field_count_ < std::uint64_t(t1 * 50); }
       const bool selHeld = ((rawButtonsBase() & 0x0001) || fakeSel) && wheel_menu_phase_.load() == 0;
-      if (!selHeld) { menu_steps_ = 0; menu_step_on_ = 0; menu_step_gap_ = 0; }
-      else {
+
+      static const bool handOld = envC("SF3N_MENU_ARMAS_VIEJO") != nullptr;
+      if (!selHeld || !in_play_.load() || menu_open_) {
+        menu_steps_ = 0; menu_step_on_ = 0; menu_step_gap_ = 0; hand_prev_ = 0; hand_hold_ = 0; hand_active_ = false;
+      } else if (!handOld) {
+        hand_active_ = true;
+        const std::uint16_t raw = rawButtonsBase();
+        std::uint16_t st = std::uint16_t(raw & 0x0300u);
+        if (modernNow(raw)) { if (raw & 0x0080u) st |= 0x0100u; if (raw & 0x0020u) st |= 0x0200u; }
+        const std::uint16_t nw = std::uint16_t(st & ~hand_prev_);
+        if (nw & 0x0200u) menu_steps_ = std::min(menu_steps_ + 1, 40);
+        if (nw & 0x0100u) menu_steps_ = std::max(menu_steps_ - 1, -40);
+        if (st && st == hand_prev_) { if (++hand_hold_ >= 24 && (hand_hold_ - 24) % 8 == 0 && std::abs(menu_steps_) < 2) menu_steps_ += (st & 0x0200u) ? 1 : -1; }
+        else hand_hold_ = 0;
+        hand_prev_ = st;
+        const int cur = ramByte(weapon_cur_addr_);
+        if (menu_step_on_.load() > 0) { if (menu_step_on_.load() >= 4) { menu_step_on_ = 0; menu_step_gap_ = 1; } else menu_step_on_ = menu_step_on_.load() + 1; }
+        else if (menu_step_gap_ > 0) { ++menu_step_gap_; if ((cur != hand_from_ && menu_step_gap_ >= 4) || menu_step_gap_ >= 14) menu_step_gap_ = 0; }
+        else if (menu_steps_ != 0) {
+          menu_step_bit_ = menu_steps_ > 0 ? 0x0200 : 0x0100;
+          menu_steps_ += menu_steps_ > 0 ? -1 : 1;
+          menu_step_on_ = 1; hand_from_ = cur;
+          if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "MENU ARMAS paso %s campo %llu (quedan %d) arma %d\n", menu_step_bit_.load() == 0x0200 ? "R2" : "L2", (unsigned long long)field_count_, menu_steps_, cur);
+        }
+      } else {
         if (menu_step_on_.load() > 0) { menu_step_on_ = menu_step_on_.load() - 1; if (menu_step_on_.load() == 0) menu_step_gap_ = 4; }
         else if (menu_step_gap_ > 0) --menu_step_gap_;
         else if (menu_steps_ != 0) {
@@ -11649,13 +17178,13 @@ class BootWindow {
         return;
       }
     }
-    if (menu_open_ || !in_play_.load()) { if (std::getenv("SF3N_FAKEWHEEL") && mouse_wheel_.load()) std::fprintf(log, "rueda: fuera de partida\n"); return; }
+    if (menu_open_ || !in_play_.load()) { if (envC("SF3N_FAKEWHEEL") && mouse_wheel_.load()) std::fprintf(log, "rueda: fuera de partida\n"); return; }
     int w = mouse_wheel_.exchange(0);
     if (!w) return;
     if (wheel_invert_) w = -w;
 
     const bool aiming = (rawButtonsBase() & 0x0400) || (aim_mode_ && nowSeconds() - last_aim_take_ < 0.3 && !(rawButtons() & 0x0300));
-    if (std::getenv("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA w %d campo %llu apuntando %d (aim_mode %d) objetivo_menu %d\n", w, (unsigned long long)field_count_, int(aiming), int(aim_mode_), int(weapon_target_));
+    if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA w %d campo %llu apuntando %d (aim_mode %d) objetivo_menu %d\n", w, (unsigned long long)field_count_, int(aiming), int(aim_mode_), int(weapon_target_));
     if (aiming) {
       if (!wheel_zoom_) return;
       zoom_bit_ = kWheelBtns[w > 0 ? wheel_in_btn_ : wheel_out_btn_].second;
@@ -11666,9 +17195,9 @@ class BootWindow {
     readWeapons();
     const int n = int(menu_weapons_.size());
 
-    static const bool oldTaps = std::getenv("SF3N_RUEDA_SELECT") != nullptr;
+    static const bool oldTaps = envC("SF3N_RUEDA_SELECT") != nullptr;
 
-    static const bool menuWheel = std::getenv("SF3N_RUEDA_MENU") != nullptr;
+    static const bool menuWheel = envC("SF3N_RUEDA_MENU") != nullptr;
     if (n >= 2 && !oldTaps && !menuWheel && weapon_pick_hooked_) {
       const int cur = ramByte(weapon_cur_addr_);
       const int base = direct_target_.load() >= 0 ? direct_target_.load() : cur;
@@ -11681,21 +17210,21 @@ class BootWindow {
         direct_target_ = tgt;
         if (wheel_tap_phase_ == 0) { wheel_tap_phase_ = 1; wheel_tap_wait_ = 0; wheel_tap_from_ = cur; }
       }
-      if (std::getenv("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: paso %d campo %llu arma %d -> objetivo %d\n", w, (unsigned long long)field_count_, cur, direct_target_.load());
+      if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: paso %d campo %llu arma %d -> objetivo %d\n", w, (unsigned long long)field_count_, cur, direct_target_.load());
       return;
     }
     if (n >= 2 && oldTaps) { wheel_taps_ = std::min(n - 1, wheel_taps_ + (w < 0 ? -w : (n - 1) * w)); return; }
     if (n >= 2) {
 
       wheel_steps_ = std::clamp(wheel_steps_ - w, -(n - 1), n - 1);
-      if (std::getenv("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA paso %d campo %llu -> pasos %d\n", w, (unsigned long long)field_count_, wheel_steps_);
+      if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA paso %d campo %llu -> pasos %d\n", w, (unsigned long long)field_count_, wheel_steps_);
       if (wheel_menu_phase_.load() == 0 || wheel_menu_phase_.load() == 4) {
         if (wheel_menu_phase_.load() == 0) wheel_menu_from_ = ramByte(weapon_cur_addr_);
         wheel_menu_phase_ = 1; wheel_menu_wait_ = 0;
       }
       return;
     }
-    if (std::getenv("SF3N_FAKEWHEEL")) { std::fprintf(log, "rueda %d: %d armas:", w, n); for (auto& x : menu_weapons_) std::fprintf(log, " %d%s", x.index, x.current ? "*" : ""); std::fprintf(log, "\n"); }
+    if (envC("SF3N_FAKEWHEEL")) { std::fprintf(log, "rueda %d: %d armas:", w, n); for (auto& x : menu_weapons_) std::fprintf(log, " %d%s", x.index, x.current ? "*" : ""); std::fprintf(log, "\n"); }
     if (n < 2) return;
     int pos = 0;
     for (int i = 0; i < n; ++i) if (menu_weapons_[std::size_t(i)].current) pos = i;
@@ -11714,8 +17243,7 @@ class BootWindow {
   double aim_blend_t_ = 0, scope_ry_ = 0, scope_rp_ = 0;
   bool aim_locked_ = false;
   std::int64_t taken_yaw_ = 0, taken_pitch_ = 0;
-  int aim_rest_frames_ = 0; bool aim_off_ok_ = false; double aim_off_y_ = 0, aim_off_p_ = 0;
-  double aim_sy_ = std::getenv("SF3N_AIM_SY") ? std::atof(std::getenv("SF3N_AIM_SY")) : 1.0, aim_sp_ = std::getenv("SF3N_AIM_SP") ? std::atof(std::getenv("SF3N_AIM_SP")) : 1.0;
+  double aim_sy_ = envC("SF3N_AIM_SY") ? std::atof(envC("SF3N_AIM_SY")) : 1.0, aim_sp_ = envC("SF3N_AIM_SP") ? std::atof(envC("SF3N_AIM_SP")) : 1.0;
   Clock::duration field_period_ = std::chrono::microseconds(20000);
   double actor_near_cull_ = envInt("SF3N_ACTOR_NEAR", 60);
   bool mouse_direct_turn_ = true;
@@ -11748,8 +17276,6 @@ class BootWindow {
   std::atomic<std::uint16_t> title_pulse_bits_{0};
   std::atomic<int> title_go_{-1};
   std::atomic<int> title_pulse_n_{0};
-  std::uint64_t title_pulse_wait_ = 0;
-  double lvl_t_ = 0;
   int confirm_back_page_ = 30;
  public:
   std::string restart_lang_;
@@ -11779,6 +17305,9 @@ class BootWindow {
   };
   std::vector<EffectMap> eff_maps_;
 
+  struct EmuBank { Snapshot pending; Ctl pending_ctl{}; bool have_camera = false; std::vector<RawEffectPoint> eff_raw; std::vector<EffectMap> eff_maps; std::shared_ptr<const Snapshot> emu_cur; std::uint32_t world_h = 0; };
+  EmuBank emu_alt_;
+
   struct LightReg { std::array<double, 3> p{}; double votes = 0; std::uint64_t last = 0; };
   std::vector<LightReg> light_reg_;
 
@@ -11787,9 +17316,10 @@ class BootWindow {
   std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> dbg_ra_hist_;
 
   struct GlowFrame { Camera cam; std::vector<EffectPrim> prims; };
-  std::vector<GlowFrame> pub_glow_hist_, glow_hist_;
+  std::vector<GlowFrame> pub_glow_hist_, glow_hist_, pub_glow_hist2_, glow_hist2_;
   std::vector<EffectPrim> glows_now_;
-  std::vector<EffectPrim> pub_effects_, effects_;
+  std::vector<EffectPrim> pub_effects_, effects_, pub_effects2_, effects2_;
+  bool fx_p2_ = false;
 
   struct VCopy { int sx = 0, sy = 0, dx = 0, dy = 0, w = 0, h = 0; };
   struct TriTex { bool semi = false; std::uint16_t clut{}, tpage{}; std::array<std::pair<std::uint32_t, std::uint16_t>, 3> uv{}; std::array<std::uint32_t, 3> col{};
@@ -11829,15 +17359,15 @@ class BootWindow {
     std::uint64_t h = a; h = h * 0x9E3779B97F4A7C15ull ^ b; h = h * 0x9E3779B97F4A7C15ull ^ c;
     return h;
   }
-  std::vector<std::shared_ptr<const TriTexMap>> pub_tritex_, tritex_;
+  std::vector<std::shared_ptr<const TriTexMap>> pub_tritex_, tritex_, pub_tritex2_, tritex2_;
   std::uint64_t tt_hit_ = 0, tt_diff_ = 0, tt_miss_ = 0, tt_uvdiff_ = 0;
   std::map<std::uint32_t, std::uint32_t> remap_;
   struct TexMemo { bool valid = false; std::uint16_t tpage{}, clut{}; std::array<std::uint16_t, 3> uv{}; };
   struct ActorMemo { std::vector<TexMemo> tris; std::vector<std::uint32_t> wound; std::uint64_t last_frame = 0; bool has_copy = false; VCopy copy{}; };
   std::unordered_map<std::uint64_t, ActorMemo> tex_memo_;
   std::uint64_t render_frame_ = 0;
-  const bool tl0_ = std::getenv("SF3N_TRITEXLOG") != nullptr;
-  const bool wound_diag_ = std::getenv("SF3N_WOUNDDIAG") != nullptr;
+  const bool tl0_ = envC("SF3N_TRITEXLOG") != nullptr;
+  const bool wound_diag_ = envC("SF3N_WOUNDDIAG") != nullptr;
   std::unordered_set<std::uint64_t> diag_tris_;
   int diag_logs_ = 0;
  public:
@@ -11852,13 +17382,22 @@ class BootWindow {
 
   std::shared_ptr<const Snapshot> emu_cur_;
   Clock::time_point sched_ = Clock::now(), field_start_ = Clock::now();
+  double port_fin_ms_ = 0, port_fin_max_ = 0, port_sum_[3] = {0, 0, 0}; int port_n_ = 0, port_largos_lines_ = 0;
+  double port_ps1_ms_ = 0; int port_ps1_n_ = 0;
+  PortClock::time_point port_obj_t0_{};
+  std::vector<const TriTex*> port_real_;
+  int port_why_ = 0; int prev_path_dbg_ = -1;
   Clock::duration emu_busy_{};
+  Clock::duration emu_max_{}; int emu_over_ = 0, snaps_n_ = 0, snap_gap_max_ = 0; Clock::time_point ritmo_t0_ = Clock::now(); double field_cpu_max_ = 0;
+  int starve_n_ = 0; double starve_max_ = 0, interp_delay_ = 0.060;
+  std::atomic<long long> draw_gap_max_us_{0}; int emu_spike_lines_ = 0;
+  int core_samples_ = 0, core_e_ = 0;
   std::uint64_t emu_resyncs_ = 0;
   std::atomic<std::uint64_t> frames_drawn_{0};
 
   struct GuestDisp { int x = 0, y = 0, w = 320, h = 240; bool rgb24 = false; };
   std::mutex mtx_;
-  std::vector<std::shared_ptr<const Snapshot>> pub_hist_;
+  std::vector<std::shared_ptr<const Snapshot>> pub_hist_, pub_hist2_;
   std::vector<std::uint16_t> pub_vram_;
   std::vector<std::uint16_t> pub_frame_vram_, frame_vram_;
  public:
@@ -11867,7 +17406,7 @@ class BootWindow {
   bool frame_vram_dirty_ = false;
   GuestDisp pub_disp_;
   std::vector<std::vector<std::uint32_t>> pub_hud_;
-  struct HudState { double t_first = 0, t_last = 0; std::vector<std::vector<std::uint32_t>> pk; std::vector<HudFrac> sub; int wid = -1; };
+  struct HudState { double t_first = 0, t_last = 0; std::vector<std::vector<std::uint32_t>> pk; std::vector<HudFrac> sub; int wid = -1; CarrRam carr; std::vector<CarrRam> carrs; };
 
   struct RadarRec { std::uint32_t w[4]; float f[8]; std::uint64_t field; };
   std::vector<RadarRec> radar_recs_;
@@ -11884,7 +17423,7 @@ class BootWindow {
   }
   std::vector<HudFrac> radarSub(const std::vector<std::vector<std::uint32_t>>& pk) const {
     std::vector<HudFrac> sub;
-    static const bool off = std::getenv("SF3N_RADAR_ENTERO") != nullptr;
+    static const bool off = envC("SF3N_RADAR_ENTERO") != nullptr;
     if (off) return sub;
     for (std::size_t i = 0; i < pk.size(); ++i) {
         const auto& p = pk[i];
@@ -11921,7 +17460,7 @@ class BootWindow {
           }
           if (all && err < bestErr) { bestErr = err; std::copy(f, f + 8, bestF); }
         }
-        if (static const bool rl = std::getenv("SF3N_RADARLOG") != nullptr; rl && tri) {
+        if (static const bool rl = envC("SF3N_RADARLOG") != nullptr; rl && tri) {
           std::fprintf(log, "RADAR tri campo %llu err %.2f v:", (unsigned long long)field_count_, bestErr);
           for (int k = 0; k < 3; ++k) std::fprintf(log, " %d,%d", int(std::int16_t(p[std::size_t(2 * k + 1)] & 0xffff)), int(std::int16_t(p[std::size_t(2 * k + 1)] >> 16)));
           for (const auto& A : radar_arrows_) std::fprintf(log, " | f%llu cola %d,%d (%.2f,%.2f)", (unsigned long long)A.field, A.cx + A.ip[1][0], A.cy + A.ip[1][1], A.cx + A.p[1][0], A.cy + A.p[1][1]);
@@ -11932,7 +17471,7 @@ class BootWindow {
         for (int k = 0; k < 8; ++k) sub[i].d[std::size_t(k)] = bestF[k];
     }
 
-    static const bool conos = std::getenv("SF3N_RADAR_CONO") != nullptr;
+    static const bool conos = envC("SF3N_RADAR_CONO") != nullptr;
     for (std::size_t i = 0; conos && i < pk.size() && !radar_cones_.empty(); ++i) {
       const auto& p = pk[i];
       if (p.size() != 8 || ((p[0] >> 24) & 0xfe) != 0x3a) continue;
@@ -11967,7 +17506,7 @@ class BootWindow {
         if (olderMatch && it->field == newestB) continue;
         if (sub.empty()) sub.assign(pk.size(), HudFrac{});
         for (int k = 0; k < 8; ++k) sub[i].d[std::size_t(k)] = it->f[k];
-        if (static const bool rl = std::getenv("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR casa paquete %zu campo %llu (registro del campo %llu) dy %.2f\n", i, (unsigned long long)field_count_, (unsigned long long)it->field, it->f[1]);
+        if (static const bool rl = envC("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR casa paquete %zu campo %llu (registro del campo %llu) dy %.2f\n", i, (unsigned long long)field_count_, (unsigned long long)it->field, it->f[1]);
         break;
       }
     }
@@ -12000,7 +17539,7 @@ class BootWindow {
     radar_cones_.push_back(K);
     while (!radar_cones_.empty() && radar_cones_.front().field + 10 < field_count_) radar_cones_.erase(radar_cones_.begin());
     if (radar_cones_.size() > 48) radar_cones_.erase(radar_cones_.begin());
-    if (static const bool rl = std::getenv("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR cono campo %llu int %d,%d exacto %.2f,%.2f -> %.2f,%.2f %.2f,%.2f %.2f,%.2f\n", (unsigned long long)field_count_, ix, iy, x, y, K.p[0][0], K.p[0][1], K.p[1][0], K.p[1][1], K.p[2][0], K.p[2][1]);
+    if (static const bool rl = envC("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR cono campo %llu int %d,%d exacto %.2f,%.2f -> %.2f,%.2f %.2f,%.2f %.2f,%.2f\n", (unsigned long long)field_count_, ix, iy, x, y, K.p[0][0], K.p[0][1], K.p[1][0], K.p[1][1], K.p[2][0], K.p[2][1]);
   }
   void radarArrow(std::uint32_t c, std::int32_t x, std::int32_t z) {
     RadarArrow A; A.cx = std::int16_t(c & 0xffff); A.cy = std::int16_t(c >> 16); A.field = field_count_;
@@ -12027,7 +17566,7 @@ class BootWindow {
     edge(std::cos(a - d), -std::sin(a - d), A.p[3]);
     A.ok = true;
     keep();
-    if (static const bool rl = std::getenv("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR flecha campo %llu x %d z %d -> %.2f,%.2f cola %.2f,%.2f lados %.2f,%.2f %.2f,%.2f\n", (unsigned long long)field_count_, x, z, A.p[0][0], A.p[0][1], A.p[1][0], A.p[1][1], A.p[2][0], A.p[2][1], A.p[3][0], A.p[3][1]);
+    if (static const bool rl = envC("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR flecha campo %llu x %d z %d -> %.2f,%.2f cola %.2f,%.2f lados %.2f,%.2f %.2f,%.2f\n", (unsigned long long)field_count_, x, z, A.p[0][0], A.p[0][1], A.p[1][0], A.p[1][1], A.p[2][0], A.p[2][1], A.p[3][0], A.p[3][1]);
   }
   void radarBlip(std::uint32_t c, std::int32_t ix, std::int32_t iy, double ex, double ey) {
     if (std::fabs(ex - ix) > 2.0 || std::fabs(ey - iy) > 2.0) return;
@@ -12045,7 +17584,7 @@ class BootWindow {
     radar_recs_.push_back(r);
     while (!radar_recs_.empty() && radar_recs_.front().field + 10 < field_count_) radar_recs_.erase(radar_recs_.begin());
     if (radar_recs_.size() > 160) radar_recs_.erase(radar_recs_.begin());
-    if (static const bool rl = std::getenv("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR campo %llu centro %08x int %d,%d exacto %.2f,%.2f\n", (unsigned long long)field_count_, c, ix, iy, ex, ey);
+    if (static const bool rl = envC("SF3N_RADARLOG") != nullptr; rl) std::fprintf(log, "RADAR campo %llu centro %08x int %d,%d exacto %.2f,%.2f\n", (unsigned long long)field_count_, c, ix, iy, ex, ey);
   }
  private:
   std::vector<HudState> pub_hud_hist_, hud_hist_;
@@ -12057,11 +17596,19 @@ class BootWindow {
   std::uint64_t pub_vram_seq_ = 0;
   std::uint64_t pub_tex_hash_ = 0, emu_tex_hash_ = 0, tex_hash_ = 0;
   bool pub_disp_black_ = false, disp_black_ = false;
+  int black_fields_ = 0;
+  bool pub_ps1_stale_ = false, ps1_stale_ = false;
   std::string pub_title_;
 
   std::vector<std::shared_ptr<const Snapshot>> rhist_;
   std::shared_ptr<const Snapshot> rcur_, rprev_;
   double alpha_ = 1.0;
+  std::vector<std::shared_ptr<const Snapshot>> rhist2_;
+  std::shared_ptr<const Snapshot> rcur2_, rprev2_;
+  double alpha2_ = 1.0;
+  void swapViewHist() { std::swap(rhist_, rhist2_); std::swap(rcur_, rcur2_); std::swap(rprev_, rprev2_); std::swap(alpha_, alpha2_); effects_.swap(effects2_); glow_hist_.swap(glow_hist2_); tritex_.swap(tritex2_); }
+
+  bool splitDualDraw() const { return split_want_ == -2 && two_player_ && rcur_ && rcur_->mission && rcur_->mission->name.find("FOG2") != std::string::npos && rcur2_ && rcur2_->camera.valid && std::fabs(rcur2_->time - rcur_->time) < 0.2; }
   std::vector<std::uint16_t> vram_;
   GuestDisp disp_;
   std::vector<std::vector<std::uint32_t>> hud_;
@@ -12071,7 +17618,9 @@ class BootWindow {
   static inline const Snapshot empty_snapshot_{};
   const Snapshot& cur() const { return rcur_ ? *rcur_ : empty_snapshot_; }
   const Snapshot& prv() const { return rprev_ ? *rprev_ : empty_snapshot_; }
-  const Mission& mis() const { return *cur().mission; }
+
+  static inline const Mission empty_mission_{};
+  const Mission& mis() const { const Snapshot& c = cur(); return c.mission ? *c.mission : empty_mission_; }
   Ctl pending_ctl_{};
   Ctl last_part_ctl_{};
   int phase_ = 0;
@@ -12101,7 +17650,7 @@ class BootWindow {
   bool room_pass_ = false;
   std::atomic<int> fps_cap_{envInt("SF3N_FPS", 0)};
   std::map<std::pair<std::uint16_t, std::uint16_t>, std::vector<std::uint32_t>> live_cache_; const Mission* live_cache_mission_ = nullptr;
-  static inline const double kFlashR = std::getenv("SF3N_FOGONAZO_ALCANCE") ? std::atof(std::getenv("SF3N_FOGONAZO_ALCANCE")) : 800.0;
+  static inline const double kFlashR = envC("SF3N_FOGONAZO_ALCANCE") ? std::atof(envC("SF3N_FOGONAZO_ALCANCE")) : 800.0;
   std::vector<double> flash_hist_; double flash_burst_ = 1.0;
   double taser_amt_ = 0, taser_t_ = 0, taser_seen_ = -1e9; std::array<double, 3> taser_c_{};
   double flash_amp_ = -1.0;
@@ -12112,6 +17661,8 @@ class BootWindow {
   struct ShadowState { std::array<double, 3> dir{0, 1, 0}; bool init = false; std::uint64_t last_frame = 0; double fall_y = 0; std::uint64_t fall_field = 0; bool falling = false; };
   std::unordered_map<std::uint64_t, ShadowState> shadow_state_;
   int shadows_mode_ = envInt("SF3N_SOMBRAS", 1);
+
+  bool sombrasActivas() const { static const bool conMj = envC("SF3O_MJ_CON_SOMBRAS") != nullptr; return shadows_mode_ && (conMj || !on_mj_.load()); }
   std::vector<POLY_GT3> tris_;
   std::vector<POLY_GT4> quads_;
   std::vector<double> depth_;

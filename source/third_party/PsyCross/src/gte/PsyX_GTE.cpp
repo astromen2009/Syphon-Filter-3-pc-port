@@ -1,3 +1,4 @@
+#include "PsyX/sf3_redondeo.h"
 #include "PsyX_GTE.h"
 #include "PsyX/PsyX_globals.h"
 #include "PsyX/PsyX_public.h"
@@ -9,6 +10,8 @@
 #include <map>
 #include <math.h>
 #include <unordered_map>
+#include <vector>
+#include <cstdint>
 
 GTERegisters gteRegs;
 
@@ -369,8 +372,53 @@ struct VectorValueRecord
 
 std::unordered_map<const MATRIX*, RotationRecord>	 g_exactRotations;
 std::unordered_map<const MATRIX*, TranslationRecord> g_exactTranslations;
-std::unordered_map<const void*, VectorRecord>		 g_exactVectorsByAddress;
-std::map<VectorKey, VectorValueRecord>				 g_exactVectorsByValue;
+// SF3 v267: tablas de vertices exactos sin reservar memoria por vertice (antes
+// unordered_map + std::map: un malloc por vertice y por cuadro). Direccion
+// abierta con generacion: borrar es O(1). Mismo comportamiento que los mapas.
+template <class K, class V, class H>
+struct GenTable
+{
+	struct Slot { K key{}; V val{}; unsigned gen = 0; };
+	std::vector<Slot> slots;
+	unsigned gen = 1, mask = 0, used = 0;
+	void clear() { if(++gen == 0) { for(auto& s : slots) s.gen = 0; gen = 1; } used = 0; }
+	void grow()
+	{
+		std::vector<Slot> old;
+		old.swap(slots);
+		const unsigned oldGen = gen;
+		slots.assign(old.empty() ? 4096u : old.size() * 2, Slot{});
+		mask = unsigned(slots.size() - 1); used = 0; gen = 1;
+		for(auto& o : old)
+			if(o.gen == oldGen) { Slot& d = probe(o.key); d.key = o.key; d.val = o.val; d.gen = gen; ++used; }
+	}
+	Slot& probe(const K& k)
+	{
+		unsigned i = unsigned(H{}(k)) & mask;
+		while(slots[i].gen == gen && !(slots[i].key == k)) i = (i + 1) & mask;
+		return slots[i];
+	}
+	// devuelve la casilla y si ya existia
+	std::pair<Slot*, bool> insert(const K& k)
+	{
+		if(slots.empty() || (used + 1) * 2 > slots.size()) grow();
+		Slot& s = probe(k);
+		if(s.gen == gen) return {&s, true};
+		s.key = k; s.val = V{}; s.gen = gen; ++used;
+		return {&s, false};
+	}
+	const V* find(const K& k) const
+	{
+		if(slots.empty()) return nullptr;
+		unsigned i = unsigned(H{}(k)) & mask;
+		while(slots[i].gen == gen) { if(slots[i].key == k) return &slots[i].val; i = (i + 1) & mask; }
+		return nullptr;
+	}
+};
+struct PtrHash { size_t operator()(const void* p) const { uint64_t x = uint64_t(uintptr_t(p)); x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ull; return size_t(x ^ (x >> 32)); } };
+struct VecKeyHash { size_t operator()(const VectorKey& k) const { uint64_t x = uint64_t(uint16_t(k[0])) | (uint64_t(uint16_t(k[1])) << 16) | (uint64_t(uint16_t(k[2])) << 32); x *= 0x9e3779b97f4a7c15ull; return size_t(x ^ (x >> 29)); } };
+GenTable<const void*, VectorRecord, PtrHash>			g_exactVectorsByAddress;
+GenTable<VectorKey, VectorValueRecord, VecKeyHash>	g_exactVectorsByValue;
 
 RotationRecord				g_currentExactRotation;
 TranslationRecord			g_currentExactTranslation;
@@ -437,12 +485,13 @@ bool ExactVectorEqual(const ExactVector& first, const ExactVector& second)
 void RegisterExactVector(const void* address, const VectorKey& key,
 						 const ExactVector& exact)
 {
-	g_exactVectorsByAddress[address] = VectorRecord{key, exact};
-	const auto result =
-		g_exactVectorsByValue.emplace(key, VectorValueRecord{exact, false});
-	if(!result.second && !result.first->second.ambiguous &&
-	   !ExactVectorEqual(result.first->second.exact, exact))
-		result.first->second.ambiguous = true;
+	g_exactVectorsByAddress.insert(address).first->val = VectorRecord{key, exact};
+	const auto result = g_exactVectorsByValue.insert(key);
+	if(!result.second)
+		result.first->val = VectorValueRecord{exact, false};
+	else if(!result.first->val.ambiguous &&
+	   !ExactVectorEqual(result.first->val.exact, exact))
+		result.first->val.ambiguous = true;
 }
 } // namespace
 
@@ -588,9 +637,9 @@ extern "C" void PGXP_MatrixNextGeneration(void)
 extern "C" void PGXP_VectorRegister(const SVECTOR* vector,
 									const double   exact[3])
 {
-	if(!vector || !exact || std::lround(exact[0]) != vector->vx ||
-	   std::lround(exact[1]) != vector->vy ||
-	   std::lround(exact[2]) != vector->vz)
+	if(!vector || !exact || sf3_lround(exact[0]) != vector->vx ||
+	   sf3_lround(exact[1]) != vector->vy ||
+	   sf3_lround(exact[2]) != vector->vz)
 		return;
 	RegisterExactVector(vector, VectorKeyFromMemory(vector),
 						ExactVector{{exact[0], exact[1], exact[2]}});
@@ -677,18 +726,17 @@ extern "C" void PGXP_VectorLoad(const void* vector, int slot)
 	const auto gteKey	 = VectorKeyFromGte(slot);
 	if(memoryKey != gteKey)
 		return;
-	const auto address = g_exactVectorsByAddress.find(vector);
-	if(address != g_exactVectorsByAddress.end() &&
-	   address->second.key == memoryKey)
+	const auto* address = g_exactVectorsByAddress.find(vector);
+	if(address && address->key == memoryKey)
 	{
-		g_currentExactVectors[slot]		= address->second;
+		g_currentExactVectors[slot]		= *address;
 		g_currentExactVectorValid[slot] = true;
 		return;
 	}
-	const auto value = g_exactVectorsByValue.find(memoryKey);
-	if(value != g_exactVectorsByValue.end() && !value->second.ambiguous)
+	const auto* value = g_exactVectorsByValue.find(memoryKey);
+	if(value && !value->ambiguous)
 	{
-		g_currentExactVectors[slot]		= VectorRecord{memoryKey, value->second.exact};
+		g_currentExactVectors[slot]		= VectorRecord{memoryKey, value->exact};
 		g_currentExactVectorValid[slot] = true;
 	}
 }
@@ -870,6 +918,7 @@ int PGXP_GetCacheData(PGXPVData* out, uint lookup, ushort indexhint)
 
 #endif // USE_PGXP
 
+static int g_batchExact = -1;	// la proyeccion exacta ya se comprobo para los 3 vertices (PGXP_RotTransPers3Exact)
 int GTE_RotTransPers(int idx, int lm)
 {
 	int h_over_sz3;
@@ -904,7 +953,7 @@ int GTE_RotTransPers(int idx, int lm)
 	double		 viewX	  = static_cast<double>(rtpsMac1) * q12Scale;
 	double		 viewY	  = static_cast<double>(rtpsMac2) * q12Scale;
 	double		 viewZ	  = static_cast<double>(rtpsMac3) * q12Scale;
-	const bool	 exactProjection =
+	const bool	 exactProjection = g_batchExact >= 0 ? g_batchExact != 0 :
 		g_currentExactRotationValid && g_currentExactTranslationValid &&
 		g_currentExactRotation.key == MatrixKeyFromGte() &&
 		g_currentExactTranslation.key == TranslationKeyFromGte();
@@ -915,7 +964,7 @@ int GTE_RotTransPers(int idx, int lm)
 		double sourceZ = VZ(idx);
 		if(static_cast<unsigned int>(idx) < g_currentExactVectorValid.size() &&
 		   g_currentExactVectorValid[idx] &&
-		   g_currentExactVectors[idx].key == VectorKeyFromGte(idx))
+		   (g_batchExact >= 0 || g_currentExactVectors[idx].key == VectorKeyFromGte(idx)))
 		{
 			sourceX = g_currentExactVectors[idx].exact[0];
 			sourceY = g_currentExactVectors[idx].exact[1];
@@ -1630,4 +1679,34 @@ int GTE_operator(int op)
 	}
 
 	return 0;
+}
+
+// proyecta un triangulo del dibujo nativo con sus posiciones exactas. Igual que PGXP_VectorRegister de los tres vertices +
+// RotTransPers3, sin pasar por las tablas (dos inserciones y una busqueda por vertice).
+extern "C" { void MTC2(unsigned int value, int reg); unsigned int MFC2(int reg); int doCOP2(int op); }
+extern "C" int PGXP_RotTransPers3Exact(const double exact[3][3], long* sxy0, long* sxy1, long* sxy2)
+{
+#if USE_PGXP
+	for(int i = 0; i < 3; ++i)
+	{
+		const long	rx = sf3_lround(exact[i][0]), ry = sf3_lround(exact[i][1]), rz = sf3_lround(exact[i][2]);
+		const short x = short(rx), y = short(ry), z = short(rz);
+		MTC2(uint(ushort(x)) | (uint(ushort(y)) << 16), i * 2);
+		MTC2(uint(ushort(z)), i * 2 + 1);
+		VectorRecord& v = g_currentExactVectors[i];
+		v.key	= VectorKey{{x, y, z}};
+		v.exact = ExactVector{{exact[i][0], exact[i][1], exact[i][2]}};
+		g_currentExactVectorValid[i] = x == rx && y == ry && z == rz;
+	}
+	g_batchExact = g_currentExactRotationValid && g_currentExactTranslationValid && g_currentExactRotation.key == MatrixKeyFromGte() &&
+				   g_currentExactTranslation.key == TranslationKeyFromGte() ? 1 : 0;
+	doCOP2(0x0280030);
+	g_batchExact = -1;
+	*(uint*)sxy0 = *(uint*)&g_FP_SXYZ0.x;
+	*(uint*)sxy1 = *(uint*)&g_FP_SXYZ1.x;
+	*(uint*)sxy2 = *(uint*)&g_FP_SXYZ2.x;
+	return int(MFC2(19) >> 2);
+#else
+	return 0;
+#endif
 }

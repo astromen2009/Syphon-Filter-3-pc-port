@@ -1,4 +1,3 @@
-// Syphon Filter 3 PC: lanzador de Windows (configuracion).
 #pragma once
 #include "pc_textos.hpp"
 
@@ -6,6 +5,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <algorithm>
 #include <functional>
 #include <string>
@@ -48,9 +48,41 @@ inline std::wstring W(const std::string& s) {
   return w;
 }
 
+inline std::string U8(const std::wstring& s) {
+  if (s.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr);
+  std::string o(std::size_t(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), o.data(), n, nullptr, nullptr);
+  return o;
+}
+
+using DiscoMira = std::function<int(const std::wstring&)>;
+inline std::wstring pideDisco(HWND dueno, int l, const std::wstring& actual, const DiscoMira& mira) {
+  static const wchar_t* tit[3] = {L"Buscar el disco de Syphon Filter 3 (USA)", L"Find the Syphon Filter 3 disc (USA)", L"Поиск диска Syphon Filter 3 (США)"};
+  static const wchar_t* fil[3] = {L"Imagen de disco (*.cue; *.bin; *.img; *.iso)\0*.cue;*.bin;*.img;*.iso\0Todos los archivos\0*.*\0", L"Disc image (*.cue; *.bin; *.img; *.iso)\0*.cue;*.bin;*.img;*.iso\0All files\0*.*\0",
+                                  L"Образ диска (*.cue; *.bin; *.img; *.iso)\0*.cue;*.bin;*.img;*.iso\0Все файлы\0*.*\0"};
+  static const wchar_t* err[3][3] = {
+      {L"Ese archivo no se puede leer como disco.\n\nSi es un .cue, su .bin tiene que estar en la misma carpeta.", L"That file cannot be read as a disc.\n\nIf it is a .cue, its .bin must be in the same folder.", L"Этот файл не читается как диск.\n\nЕсли это .cue, его .bin должен быть в той же папке."},
+      {L"Ese no es el disco USA de Syphon Filter 3 (SCUS_946.40), que es el que usa el juego.", L"That is not the USA disc of Syphon Filter 3 (SCUS_946.40), the one the game uses.", L"Это не диск Syphon Filter 3 для США (SCUS_946.40), который нужен игре."},
+      {L"Es el disco correcto, pero esa .iso es una copia reducida: le faltan el audio y los vídeos.\n\nHace falta una copia completa (.cue y .bin).", L"It is the right disc, but that .iso is a reduced copy: the audio and videos are missing.\n\nA full copy is needed (.cue and .bin).", L"Диск верный, но это урезанная копия .iso: в ней нет звука и видео.\n\nНужна полная копия (.cue и .bin)."}};
+  std::wstring carpeta = actual.substr(0, actual.find_last_of(L"/\\") == std::wstring::npos ? 0 : actual.find_last_of(L"/\\"));
+  for (;;) {
+    wchar_t b[2048] = {};
+    OPENFILENAMEW o{}; o.lStructSize = sizeof o; o.hwndOwner = dueno; o.lpstrFilter = fil[l]; o.lpstrFile = b; o.nMaxFile = 2047; o.lpstrTitle = tit[l];
+    o.lpstrInitialDir = carpeta.empty() ? nullptr : carpeta.c_str();
+    o.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&o)) return {};
+    const int r = mira ? mira(b) : 0;
+    if (r == 0) return b;
+    MessageBoxW(dueno, err[std::clamp(r, 1, 3) - 1][l], L"Syphon Filter 3", MB_OK | MB_ICONWARNING);
+    carpeta = std::wstring(b).substr(0, std::wstring(b).find_last_of(L"/\\"));
+  }
+}
+
 struct State {
   IniGet get;
   IniSet set;
+  DiscoMira mira; std::wstring disco;
   bool en = false;
   HINSTANCE inst = nullptr;
   HWND main = nullptr, cfg = nullptr;
@@ -73,6 +105,8 @@ struct State {
       {L"Anisotrópico", L"Анизотропная"},
       {L"Aplicar", L"Применить"},
       {L"Bilineal", L"Билинейная"},
+      {L"Pantalla partida (2 jugadores)", L"Экран для 2 игроков"}, {L"Lado a lado", L"Рядом"}, {L"Arriba y abajo", L"Сверху и снизу"}, {L"Imagen original de la PS1", L"Как на PS1"},
+      {L"Buscar...", L"Обзор..."}, {L"Disco del juego (ISO)", L"Диск игры (ISO)"}, {L"Disco correcto", L"Диск найден"}, {L"No encontrado", L"Не найден"},
       {L"Cancelar", L"Отмена"},
       {L"Clásico", L"Классика"},
       {L"Como en PS1", L"Как на PS1"},
@@ -94,6 +128,9 @@ struct State {
       {L"Jugador 1", L"Игрок 1"},
       {L"Jugador 2", L"Игрок 2"},
       {L"Jugador:", L"Игрок:"},
+      {L"Filtro CRT", L"Фильтр ЭЛТ"},
+      {L"Líneas (monitor)", L"Строки (монитор)"},
+      {L"Televisor (curvado)", L"Телевизор (выпуклый)"},
       {L"Límite de FPS", L"Ограничение FPS"},
       {L"Mando", L"Геймпад"},
       {L"Menú principal de alta calidad", L"Главное меню в высоком качестве"},
@@ -266,12 +303,14 @@ struct Cfg {
   std::vector<std::pair<int, int>> modes;
 
   HWND hqMenu = nullptr;
+  HWND disco = nullptr, discoNota = nullptr; std::wstring discoNuevo;
   HWND onName = nullptr, onPort = nullptr, onPeers = nullptr;
-  HWND mov, lang, voice, res, full, aa, filt, aspect, vids, vsync, fps, shadows, hud, hudEdges, turbo;
+  HWND split2p = nullptr;
+  HWND mov, lang, voice, res, full, aa, filt, crt, aspect, vids, vsync, fps, shadows, hud, hudEdges, turbo;
   HWND vol[3], mono, rumble, sens, sensVal, inv, wArm, wZoom, wInv, wMenu, volVal[3];
 };
 inline Cfg& cf() { static Cfg c; return c; }
-enum { kIdTabs = 100, kIdOk = 1, kIdCancel = 2, kIdApply = 3, kIdControls = 10 };
+enum { kIdTabs = 100, kIdOk = 1, kIdCancel = 2, kIdApply = 3, kIdControls = 10, kIdDisco = 11 };
 inline void openControls();
 
 inline int S2(double v) { return int(v * st().sc); }
@@ -303,6 +342,19 @@ inline HWND addCheck(HWND dlg, int tab, const wchar_t* text, bool on) {
   SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
   return c;
 }
+#ifdef SF3_MULTIJUGADOR
+
+inline HWND addEdit(HWND dlg, int tab, const wchar_t* label, const std::string& val) {
+  HWND c = addRow(dlg, tab, label, L"EDIT", WS_BORDER | ES_AUTOHSCROLL, S2(220));
+  SetWindowTextW(c, W(val).c_str());
+  return c;
+}
+inline std::string editText(HWND c) {
+  wchar_t b[256] = {}; GetWindowTextW(c, b, 255);
+  char o[512] = {}; WideCharToMultiByte(CP_UTF8, 0, b, -1, o, sizeof o - 1, nullptr, nullptr);
+  return o;
+}
+#endif
 inline HWND addSlider(HWND dlg, int tab, const wchar_t* label, int lo, int hi, int val, HWND* valLabel) {
   Cfg& C = cf();
   const int y = C.y[tab];
@@ -327,6 +379,11 @@ inline void showTab(int t) {
     if (c.label) ShowWindow(c.label, c.tab == t ? SW_SHOW : SW_HIDE);
     ShowWindow(c.ctl, c.tab == t ? SW_SHOW : SW_HIDE);
   }
+}
+inline void verDisco(const std::wstring& d) {
+  Cfg& C = cf(); State& S = st();
+  SetWindowTextW(C.disco, d.c_str()); SendMessageW(C.disco, EM_SETSEL, d.size(), d.size()); SendMessageW(C.disco, EM_SCROLLCARET, 0, 0);
+  SetWindowTextW(C.discoNota, d.empty() ? S.tr(L"No encontrado", L"Not found") : S.tr(L"Disco correcto", L"Disc OK"));
 }
 inline int cbSel(HWND c) { return int(SendMessageW(c, CB_GETCURSEL, 0, 0)); }
 inline bool ckOn(HWND c) { return SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED; }
@@ -354,14 +411,36 @@ inline void buildConfig(HWND dlg) {
 
   const std::string mv = g("movimiento", "clasico");
   C.mov = addCombo(dlg, 0, S.tr(L"Tipo de movimiento", L"Movement type"), {S.tr(L"Clásico", L"Classic"), S.tr(L"Moderno", L"Modern")}, mv == "libre" || mv == "moderno" ? 1 : 0);
-  C.lang = addCombo(dlg, 0, S.tr(L"Idioma de los textos", L"Text language"), {L"Español", L"English", L"Русский"}, g("idioma", "es") == "en" ? 1 : g("idioma", "es") == "ru" ? 2 : 0);
+  C.lang = addCombo(dlg, 0, S.tr(L"Idioma de los textos", L"Text language"), {L"Español", L"English", L"Русский"}, g("idioma", "en") == "es" ? 0 : g("idioma", "en") == "ru" ? 2 : 1);
   {
     std::string v = g("idioma_voces", "");
-    if (v != "en" && v != "es" && v != "ru") v = g("idioma", "es") == "en" ? "en" : "es";
+    if (v != "en" && v != "es" && v != "ru") v = g("idioma", "en") == "es" ? "es" : g("idioma", "en") == "ru" ? "ru" : "en";
     C.voice = addCombo(dlg, 0, S.tr(L"Idioma de las voces", L"Voice language"), {L"Español", L"English", L"Русский"}, v == "ru" ? 2 : v == "en" ? 1 : 0);
   }
 
   C.hqMenu = addCheck(dlg, 0, S.tr(L"Menú principal de alta calidad", L"High quality main menu"), g("menu_alta_calidad", "1") != "0");
+#ifndef SF3_MULTIJUGADOR
+  {
+    const std::string pp = g("pantalla_partida", "1");
+    C.split2p = addCombo(dlg, 0, S.tr(L"Pantalla partida (2 jugadores)", L"Split screen (2 players)"),
+                         {S.tr(L"Lado a lado", L"Side by side"), S.tr(L"Arriba y abajo", L"Top and bottom"), S.tr(L"Imagen original de la PS1", L"Original PS1 image")}, pp == "2" ? 1 : pp == "0" ? 2 : 0);
+  }
+#endif
+#ifdef SF3_MULTIJUGADOR
+
+  C.onName = addEdit(dlg, 0, S.tr(L"Tu nombre (multijugador)", L"Your name (multiplayer)"), g("online_nombre", "Jugador"));
+  C.onPort = addEdit(dlg, 0, S.tr(L"Tu puerto", L"Your port"), g("online_puerto", "27960"));
+  C.onPeers = addEdit(dlg, 0, S.tr(L"Conectar con (IP:puerto)", L"Connect to (IP:port)"), g("online_conectar", ""));
+#endif
+  {
+    C.discoNuevo.clear();
+    C.disco = addRow(dlg, 0, S.tr(L"Disco del juego (ISO)", L"Game disc (ISO)"), L"EDIT", WS_BORDER | ES_AUTOHSCROLL | ES_READONLY, S2(220));
+    HWND b = CreateWindowExW(0, L"BUTTON", S.tr(L"Buscar...", L"Browse..."), WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, S2(28 + 170), C.y[0], S2(96), S2(26), dlg, HMENU(INT_PTR(kIdDisco)), S.inst, nullptr);
+    SendMessageW(b, WM_SETFONT, WPARAM(C.font), TRUE); C.ctls.push_back({0, nullptr, b});
+    C.discoNota = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT, S2(28 + 170 + 106), C.y[0] + S2(5), S2(130), S2(20), dlg, nullptr, S.inst, nullptr);
+    SendMessageW(C.discoNota, WM_SETFONT, WPARAM(C.font), TRUE); C.ctls.push_back({0, nullptr, C.discoNota});
+    C.y[0] += S2(36); verDisco(S.disco);
+  }
 
   {
     DEVMODEW dm{}; dm.dmSize = sizeof dm;
@@ -385,6 +464,7 @@ inline void buildConfig(HWND dlg) {
     const int lvl = g("filtrado", "1") != "1" ? 0 : g("trilineal", "1") != "1" ? 1 : g("anisotropico", "1") != "1" ? 2 : 3;
     C.filt = addCombo(dlg, 1, S.tr(L"Filtrado de texturas", L"Texture filtering"), {S.tr(L"Pixelado", L"Pixelated"), S.tr(L"Bilineal", L"Bilinear"), S.tr(L"Trilineal", L"Trilinear"), S.tr(L"Anisotrópico", L"Anisotropic")}, lvl);
   }
+  C.crt = addCombo(dlg, 1, S.tr(L"Filtro CRT", L"CRT filter"), {S.tr(L"No", L"Off"), S.tr(L"Líneas (monitor)", L"Scanlines (monitor)"), S.tr(L"Televisor (curvado)", L"Television (curved)")}, std::clamp(toInt(g("filtro_crt", "0"), 0), 0, 2));
   C.aspect = addCombo(dlg, 1, S.tr(L"Formato", L"Aspect ratio"), {S.tr(L"Panorámico", L"Widescreen"), S.tr(L"Original 4:3", L"Original 4:3")}, g("solo_4_3", "0") == "1" ? 1 : 0);
   C.vids = addCombo(dlg, 1, S.tr(L"Vídeos", L"Videos"), {S.tr(L"Ampliados", L"Enlarged"), S.tr(L"Como en PS1", L"As on PS1")}, g("videos_ampliados", "1") == "1" ? 0 : 1);
   {
@@ -444,7 +524,12 @@ inline void applyConfig() {
   const bool en = tl == 1;
   s("idioma", tl == 2 ? "ru" : en ? "en" : "es");
   { const int v = cbSel(C.voice); s("idioma_voces", v == 2 ? "ru" : v == 1 ? "en" : "es"); }
+  if (!C.discoNuevo.empty()) { S.disco = C.discoNuevo; C.discoNuevo.clear(); s("disco", U8(S.disco)); }
   if (C.hqMenu) s("menu_alta_calidad", ckOn(C.hqMenu) ? "1" : "0");
+  if (C.split2p) { const int v = cbSel(C.split2p); s("pantalla_partida", v == 1 ? "2" : v == 2 ? "0" : "1"); }
+#ifdef SF3_MULTIJUGADOR
+  if (C.onName) { s("online_nombre", editText(C.onName).c_str()); s("online_puerto", editText(C.onPort).c_str()); s("online_conectar", editText(C.onPeers).c_str()); }
+#endif
   if (const int r = cbSel(C.res); r >= 0 && r < int(C.modes.size())) {
     const auto m = C.modes[std::size_t(r)];
     s("resolucion_ancho", std::to_string(m.first)); s("resolucion_alto", std::to_string(m.second));
@@ -455,6 +540,7 @@ inline void applyConfig() {
   s("smaa", aa == -1 ? "1" : "0"); s("msaa", std::to_string(std::max(0, aa)));
   const int lvl = cbSel(C.filt);
   s("filtrado", lvl >= 1 ? "1" : "0"); s("trilineal", lvl >= 2 ? "1" : "0"); s("anisotropico", lvl >= 3 ? "1" : "0");
+  s("filtro_crt", std::to_string(std::clamp(cbSel(C.crt), 0, 2)));
   s("solo_4_3", cbSel(C.aspect) == 1 ? "1" : "0");
   s("videos_ampliados", cbSel(C.vids) == 0 ? "1" : "0");
   s("fps_max", std::to_string(kFpsOpts[std::clamp(cbSel(C.fps), 0, 8)]));
@@ -499,6 +585,10 @@ inline LRESULT CALLBACK cfgProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         case kIdCancel: DestroyWindow(h); return 0;
         case kIdApply: applyConfig(); return 0;
         case kIdControls: openControls(); return 0;
+        case kIdDisco: {
+          Cfg& C = cf(); const std::wstring ya = C.discoNuevo.empty() ? st().disco : C.discoNuevo;
+          if (const std::wstring d = pideDisco(h, st().lang, ya, st().mira); !d.empty()) { C.discoNuevo = d; verDisco(d); }
+          return 0; }
       }
       break;
     case WM_CLOSE: DestroyWindow(h); return 0;
@@ -758,7 +848,6 @@ inline void refreshControls(HWND h) {
   C.modern = cbSel(cf().mov) == 1;
   if (C.p2Label) { ShowWindow(C.p2Label, C.player ? SW_SHOW : SW_HIDE); ShowWindow(C.p2Combo, C.player ? SW_SHOW : SW_HIDE); }
   for (int a = 0; a < ctl::kCount; ++a) SetWindowTextW(C.act[a], bindText(a).c_str());
-  const bool en = st().en;
   SetWindowTextW(C.status, C.capture >= 0 ? (st().tr(L"Esc: cancelar   -   Supr: dejar sin asignar", L"Esc: cancel   -   Delete: clear this action"))
                                           : (st().tr(L"Haz clic en una acción para cambiar su tecla o botón.", L"Click an action to change its key or button.")));
   layoutControls(h);
@@ -992,12 +1081,13 @@ inline LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(h, m, wp, lp);
 }
 
-inline bool run(const std::string& bmpPath, IniGet get, IniSet set) {
+inline bool run(const std::string& bmpPath, IniGet get, IniSet set, DiscoMira mira = {}, std::wstring disco = {}) {
   State& S = st();
+  S.mira = std::move(mira); S.disco = std::move(disco);
   S.dataDir = bmpPath.substr(0, bmpPath.find_last_of("/\\") + 1);
   S.get = std::move(get); S.set = std::move(set);
-  S.en = S.get("idioma", "es") == "en";
-  S.lang = S.en ? 1 : S.get("idioma", "es") == "ru" ? 2 : 0;
+  S.en = S.get("idioma", "en") != "es" && S.get("idioma", "en") != "ru";
+  S.lang = S.en ? 1 : S.get("idioma", "en") == "ru" ? 2 : 0;
   S.inst = GetModuleHandleW(nullptr);
   S.result = 0; S.done = false; S.sel = 0;
   SetProcessDPIAware();

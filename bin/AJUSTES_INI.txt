@@ -1,7 +1,8 @@
-﻿AJUSTES DE sf3_nativo.ini  (versión 201)
+AJUSTES DE sf3_nativo.ini  (versión 0.9.2)
 ==========================================
 
-El archivo sf3_nativo.ini está junto a sf3_nativo.exe. Se lee al arrancar el
+El archivo sf3_nativo.ini está junto a sf3_nativo.exe. El Multijugador usa
+sf3_multijugador.ini, con los mismos ajustes (la primera vez copia los tuyos). Se lee al arrancar el
 juego: después de cambiar algo, cierra el juego y vuelve a abrirlo.
 Formato: una línea por ajuste, nombre=valor. "1" = activado, "0" = apagado.
 Casi todo se puede cambiar también desde los menús del juego (OPCIONES en el
@@ -13,8 +14,8 @@ Si borras una línea, el juego usa su valor por defecto (entre corchetes).
 -----------------
 disco             Ruta del .cue del disco USA (SCUS_946.40). Si falta, el juego
                   lo busca en SYPHON3 y sus subcarpetas.
-idioma            es = textos, voces y audio de los vídeos en castellano;
-                  en = todo original en inglés.  [es]
+idioma            Idioma de los textos: en, es o ru.
+idioma_voces      Idioma de las voces: en, es o ru.
 lanzador          1 = muestra la ventana del lanzador al abrir el juego.  [0]
 
 
@@ -36,15 +37,14 @@ filtrado          1 = texturas filtradas (suaves); 0 = píxeles como la PS1.  [1
 trilineal         1 = filtrado trilineal (texturas lejanas sin parpadeo).  [1]
 anisotropico      1 = filtrado anisotrópico (suelos lejanos más nítidos).  [1]
 sombras           1 = sombras de los personajes hechas por el PC.  [1]
+filtro_crt        0 = no; 1 = líneas de monitor; 2 = televisor curvado.  [0]
+pantalla_partida  2 jugadores: 1 = lado a lado; 2 = arriba y abajo; 0 = la
+                  imagen de la PS1.  [1]
 videos_ampliados  1 = los vídeos llenan la ventana; 0 = a su tamaño original.  [1]
 nieve             0 = sin nieve, 1 = la del juego, 2 a 6 = nieve propia en 3D
                   (más número = más copos).  [3]
 humo_disparo      Humo que sale del cañón al disparar: 0 = nada, 1 = discreto,
                   2 = más, 3 = mucho.  [1]
-lanzallamas_llamas  Lanzallamas: 0 = como el juego (un disparo por pulsación,
-                  sin fuego), 1 = como en SF2: llama piloto, disparo seguido
-                  mientras mantienes el botón, llamas que estallan al chocar
-                  y enemigos ardiendo, 2 = más fuego.  [1]
 vaho              1 = vaho de la respiración en las misiones frías (solo en
                   esas: SNOWCAMP, RIDGE y la arena nevada).  [1]
 luz_mezcla        Mezcla la luz de las superficies vecinas (más alto = más
@@ -129,13 +129,42 @@ Al apuntar con el AU300 (L1 / clic derecho) aparece una caja que deja ver a
 través de las paredes. Estos ajustes controlan cómo se ve esa caja.
 
 -- Lo general --
+nucleos_rendimiento
+                  1 = en procesadores con núcleos de rendimiento y de
+                  eficiencia (portátiles Intel recientes), la emulación del
+                  juego va solo en los de rendimiento; evita ralentizaciones.
+                  0 = Windows decide.  [1]
+imagen_ps1_partida
+                  0 = durante la partida no se calcula la imagen original de
+                  la PS1 (solo cuando hace falta: menús, vídeos, cargas, 2
+                  jugadores o si el juego la lee); ahorra procesador.
+                  1 = se calcula siempre. Ponlo si ves
+                  parpadeos o imágenes viejas al cambiar de pantalla.  [0]
+msaa_automatico
+                  1 = el msaa del ini es el máximo: si la tarjeta gráfica no
+                  llega a 60 cuadros/s (batería, tiroteos grandes) baja un
+                  escalón (8 -> 4 -> 2) y cuando vuelve a sobrar tiempo sube
+                  otra vez. 0 = msaa fijo siempre.  [0]
+teselas_gpu
+                  2 = al empezar, el juego prueba unos segundos a que la
+                  tarjeta gráfica filtre ella misma las texturas del escenario
+                  (cada trozo de textura se guarda ya en color con sus
+                  versiones reducidas) frente al filtro hecho a mano, y se
+                  queda con lo más rápido; el registro dice cuál eligió.
+                  1 = siempre. 0 = nunca. Se ve igual.  [2]
+prepasada_salas
+                  2 = al empezar, el juego prueba unos segundos a dibujar el
+                  escenario con y sin una pasada previa de profundidad (cada
+                  píxel se colorea una sola vez) y se queda con la más rápida
+                  en tu tarjeta gráfica; el registro dice cuál eligió.
+                  1 = siempre con ella. 0 = nunca. Misma imagen.  [2]
+
 rayosx_vista      propia = el PC dibuja dentro de la caja el escenario real con
                   la misma cámara que la vista normal (nítido, sin retraso al
                   mover la mira, encaja perfecto con lo de fuera), quitando lo
-                  que está cerca del ojo, como hace el original. (v168)
+                  que está cerca del ojo, como hace el original.
                   juego = los polígonos que dibuja el propio juego para la mira
-                  (modo de la v160-v167: más bajo de resolución y con algo de
-                  retraso al girar rápido).
+                  (más bajo de resolución y con algo de retraso al girar rápido).
                   ps1 = la imagen original de la PS1, ampliada.  [propia]
 rayosx_corte      Distancia desde el ojo hasta la que se quita lo de delante
                   (las paredes que atraviesa la mira). Medido: con 450-900 se
@@ -177,9 +206,6 @@ rayosx_modelos    1 = personajes con el modelo 3D (lo de arriba); 0 = con los
 rayosx_resaltar   (con rayosx_modelos=0) cuánto se tiñen de verde, 0 a 100. [35]
 rayosx_silueta    (con rayosx_modelos=0) silueta verde de base (0 = sin
                   silueta; más alto = más clara).  [60]
-
-Tu combinación actual:
-   rayosx_vista=propia, rayosx_base=0, rayosx_color=30, rayosx_oscuro=0
 
 
 8. OTROS

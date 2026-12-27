@@ -1,9 +1,23 @@
-// Syphon Filter 3 PC: arranque, emulacion del R3000 y enlace con el juego original.
+#ifdef _WIN32
+#include "PsyX/sf3_redondeo.h"
+#include <chrono>
+#include <share.h>
+#endif
+#include <deque>
+#include <random>
+
 #ifndef SF3_INI
+#ifdef SF3_MULTIJUGADOR
+#define SF3_INI "sf3_multijugador.ini"
+#define SF3_PARTIDAS "partidas_multijugador"
+#define SF3_REGISTRO "sf3_multijugador_registro.txt"
+#else
 #define SF3_INI "sf3_nativo.ini"
 #define SF3_PARTIDAS "partidas"
 #define SF3_REGISTRO "sf3_nativo_registro.txt"
 #endif
+#endif
+static bool g_port_estado_sin_pintar = false;
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +25,7 @@
 namespace sf::psx { extern std::vector<std::byte> g_spu_ext; extern std::array<std::uint32_t, 256> g_spu_redirect; }
 #include <optional>
 #include <cstdint>
-namespace sf::psx { extern void (*g_read_watch)(std::uint32_t, std::uint32_t, std::uint32_t); extern std::uint32_t g_read_watch_lo, g_read_watch_hi; extern std::uint64_t g_spu_log_field; extern void (*g_cd_sector_patch)(std::uint32_t, unsigned char*); extern std::uint32_t g_dbg_pc, g_dbg_ra, g_dbg_regs[8], g_dbg_calls[1024], g_dbg_args[1024], g_dbg_ncall; }
+namespace sf::psx { extern std::uint32_t (*g_ll_palabra)(std::uint32_t, std::uint32_t); extern void (*g_ll_gpu)(std::uint32_t, bool); extern void (*g_write_watch)(std::uint32_t, int); extern std::uint32_t g_write_watch_val; extern void (*g_read_watch)(std::uint32_t, std::uint32_t, std::uint32_t); extern std::uint32_t g_read_watch_lo, g_read_watch_hi; extern std::uint64_t g_spu_log_field; extern void (*g_cd_sector_patch)(std::uint32_t, unsigned char*); extern std::uint32_t g_dbg_pc, g_dbg_ra, g_dbg_regs[8], g_dbg_calls[1024], g_dbg_args[1024], g_dbg_ncall; }
 #include <ctime>
 #include <atomic>
 #include <functional>
@@ -37,12 +51,18 @@ namespace sf::psx { extern void (*g_read_watch)(std::uint32_t, std::uint32_t, st
 #include "voces_es.hpp"
 #include "textos_es.hpp"
 #include "videos_es.hpp"
+#include "video_vlc.hpp"
 #define SF3B_SDL 1
 #include "native_window.hpp"
+#include "mapas_sf2.hpp"
+#include "salidas_arenas.hpp"
+#include "salidas_mj.hpp"
 #include <filesystem>
 #include <memory>
 static SoftMdec* g_mdec = nullptr;
 static int g_trace = 0;
+static int g_trazaLlamadas = 0;
+static std::uint32_t g_trazaVuelta = 0;
 
 #include <algorithm>
 #include <cstdio>
@@ -52,6 +72,7 @@ static int g_trace = 0;
 #include <map>
 #include <tuple>
 #include <type_traits>
+#include "decomp_port.hpp"
 #include <set>
 #include <string>
 #include <vector>
@@ -59,6 +80,16 @@ static int g_trace = 0;
 using namespace sf::psx;
 
 namespace sf::psx { extern std::uint32_t sf3_watch_dyn; }
+void sf3_modo_contexto(std::uint32_t quien);
+struct sf3_ctx; extern void (*sf3_rc_diag)(std::uint32_t id, const sf3_ctx* c);
+extern std::uint8_t* sf3_rc_vig_lo; extern std::uint8_t* sf3_rc_vig_hi; extern void (*sf3_rc_vig_fn)(std::uint8_t* p, std::uint32_t v, void* desde); void sf3_rc_vig(std::uint8_t* p, std::uint32_t v);
+
+static bool g_congelado = false;
+static std::atomic<std::uint64_t> g_diagVueltas{0}; static const char* volatile g_diagPaso = "";
+static std::uint64_t g_nodIgual = 0, g_nodLargo = 0, g_nodOrden = 0, g_nodSin = 0; static std::uint32_t g_llActual = 0; static bool g_gpuDescartar = false; static bool g_empujado = false; static std::uint32_t g_modo22224 = 0; static std::map<std::uint32_t, std::vector<std::uint32_t>> g_soyNodos; static std::function<bool(std::uint32_t, std::uint32_t&)> g_leeRam; static std::uint32_t g_llMin = 0xffffffffu, g_llMax = 0, g_llN = 0; static std::vector<std::uint32_t> g_hudFoto; static std::uint32_t g_hudDir = 0; static std::function<bool()> g_abortarPasada; static std::uint64_t g_gp0Tirados = 0; static std::vector<std::uint32_t> g_soyLista; static std::map<std::uint32_t, std::vector<std::uint32_t>> g_soyListas; static std::uint32_t g_soyListaDir = 0; static bool g_soyListaLista = false, g_soySust = false; static std::uint64_t g_soySustN = 0; static void (*g_gp0Fn)(std::uint32_t) = nullptr; static std::vector<std::byte> g_dibGuard; static std::vector<std::pair<std::uint32_t, std::uint32_t>> g_dibZonas; static std::uint64_t g_soyW0 = 0, g_soyF0 = 0;
+static std::vector<std::uint32_t>* g_vdif = nullptr;
+static std::vector<std::uint8_t> g_j2Guardado;
+static int g_vistasAntes = -1;
 namespace {
 
 FILE* g_log = stderr;
@@ -117,16 +148,87 @@ static const GameProfile kProfileUsa{
 static const GameProfile* g_prof = &kProfileUsa;
 static std::map<int, std::uint32_t> g_weapon_tone_addr;
 static std::vector<std::string> g_cues;
+
+static int discoMira(const std::filesystem::path& p) {
+    try {
+        const auto pista = sf::disc::CueSheet::load(p).dataTrack();
+        auto img = sf::disc::Iso9660Image::open(p); const auto cnf = img.readFile("SYSTEM.CNF");
+        if (std::string(reinterpret_cast<const char*>(cnf.data()), cnf.size()).find("SCUS_946.40") == std::string::npos) return 2;
+        return pista.sectorSize() == 2048u ? 3 : 0;
+    } catch (...) { return 1; }
+}
+static std::filesystem::path deUtf8(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
+static std::string rutaDisco(const std::filesystem::path& p) {
+    std::error_code ec;
+    try { const std::string s = p.string(); if (std::filesystem::exists(std::filesystem::path(s), ec)) return s; } catch (...) {}
+#ifdef _WIN32
+    wchar_t b[1024] = {}; const DWORD n = GetShortPathNameW(p.c_str(), b, 1024); if (n > 0 && n < 1024) try { return std::filesystem::path(b).string(); } catch (...) {}
+#endif
+    return {};
+}
 std::string g_idioma;
 std::string g_voces;
 static VideosEs g_voces_ru;
 static double g_voces_ru_vol[3] = {0.76, 0.61, 0.73};
 static std::uint32_t g_xa_rng[3][2] = {};
 static TextosEs g_textos;
+static std::string g_pakRu;
+static std::vector<std::byte> g_exePropio;
+
+static bool g_estadoCargado = false;
+static void fuenteVs(std::vector<std::uint16_t>& vram, int X, int Y) {
+  constexpr std::size_t A = 1478008 + 0x198, B = 1480600 + 0x198, T = 1483192 + 0x198;
+  if (g_exePropio.size() < T + 42 * 123 || vram.size() < 1024u * 512u || X < 0 || X + 53 > 1024 || Y + 123 > 512) return;
+  auto w = [&](std::size_t o) { return std::uint16_t(std::to_integer<unsigned>(g_exePropio[o]) | (std::to_integer<unsigned>(g_exePropio[o + 1]) << 8)); };
+  auto cel = [&](int x, int y) -> std::uint16_t& { return vram[std::size_t(Y + y) * 1024u + std::size_t(X + x)]; };
+
+  int igual = 0; for (int y = 32; y < 64; ++y) for (int x = 0; x < 16; ++x) igual += cel(x, y) == w(A + std::size_t(y * 32 + x * 2));
+  if (igual < 362) { if (static bool u = false; !u) { u = true; if (g_log) std::fprintf(g_log, "multijugador: vs clasico: la fuente no esta en %d,%d\n", X, Y); } return; }
+  int n = 0; auto pon = [&](int x, int y, std::uint16_t v) { auto& c = cel(x, y); if (c != v) { c = v; ++n; } };
+  for (int y = 0; y < 64; ++y) for (int x = 0; x < 16; ++x) { pon(x, y, w(A + std::size_t(y * 32 + x * 2))); pon(16 + x, y, w(B + std::size_t(y * 32 + x * 2))); }
+  for (int y = 0; y < 123; ++y) for (int x = 0; x < 21; ++x) pon(32 + x, y, w(T + std::size_t(y * 42 + x * 2)));
+  if (n && g_log) std::fprintf(g_log, "multijugador: vs clasico: fuente de este PC puesta en %d,%d (%d)\n", X, Y, n);
+}
+
+static std::vector<std::byte> g_exeUsa;
+static void fuenteDevuelve(sf::psx::R3000Runtime& cpu) {
+  if (g_exePropio.size() < 0x800 || g_exeUsa.size() != g_exePropio.size()) return;
+  auto w32 = [&](std::size_t o) { std::uint32_t v = 0; for (int k = 3; k >= 0; --k) v = (v << 8) | std::to_integer<std::uint32_t>(g_exePropio[o + std::size_t(k)]); return v; };
+  const std::uint32_t base = w32(0x18), tam = w32(0x1c); const char* bp = SDL_GetBasePath();
+
+  std::vector<std::vector<std::byte>> V{g_exeUsa};
+  for (const char* pk : {"textos_ru.pak", "textos_ru_vitco.pak", "textos_es.pak"}) if (auto e = g_exeUsa; rufont::patchExe(std::string(bp ? bp : "") + pk, e) > 0 && e.size() == g_exeUsa.size()) V.push_back(std::move(e));
+  std::vector<std::pair<std::size_t, std::size_t>> Z;
+  for (std::size_t i = 0x800; i < g_exeUsa.size() && i - 0x800 < tam; ++i) {
+    bool dif = false; for (std::size_t k = 1; k < V.size() && !dif; ++k) dif = V[k][i] != g_exeUsa[i];
+    if (!dif) continue;
+    if (!Z.empty() && i - Z.back().second < 400) Z.back().second = i + 1; else Z.emplace_back(i, i + 1);
+  }
+  int n = 0, otras = 0; std::vector<std::byte> R;
+  for (const auto& [a, b] : Z) {
+    R.assign(b - a, std::byte{0}); for (std::size_t i = a; i < b; ++i) { std::uint8_t v = 0; (void)cpu.read8(base + std::uint32_t(i - 0x800), v); R[i - a] = std::byte(v); }
+    auto es = [&](const std::vector<std::byte>& e) { return std::equal(R.begin(), R.end(), e.begin() + std::ptrdiff_t(a)); };
+    if (es(g_exePropio)) continue;
+    if (std::none_of(V.begin(), V.end(), es)) { ++otras; continue; }
+    for (std::size_t i = a; i < b; ++i) if (R[i - a] != g_exePropio[i]) { (void)cpu.write8(base + std::uint32_t(i - 0x800), std::to_integer<std::uint8_t>(g_exePropio[i])); ++n; }
+  }
+  if ((n || otras) && g_log) std::fprintf(g_log, "textos: imagenes con letras de este PC devueltas (%d bytes; %d de %d zonas son ya de otra cosa)\n", n, otras, int(Z.size()));
+}
 
 static bool g_movie_skippable = false, g_movie_logo = false;
 static VideosEs g_videos;
 static std::uint64_t g_idle_skips = 0;
+static std::uint64_t g_fast_steps = 0;
+static std::uint64_t g_batch_steps = 0;
+
+static double campoCpuMs() {
+#ifndef _WIN32
+    static double prev = 0; timespec ts{}; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    const double c = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6, d = c - prev; prev = c; return d;
+#else
+    return 0;
+#endif
+}
 static std::uint64_t g_idle_epoch = 0;
 
 static bool g_list_redraw = false;
@@ -138,10 +240,920 @@ static std::uint32_t g_fx_overlay_rtps = 0;
 static std::array<std::uint32_t, 4> g_fx_overlay_rtps_all{};
 
 static std::vector<std::uint64_t> g_hook_bits(1u << 13);
+static std::uint64_t g_hook_gen = 1; static std::uint64_t g_rcVerBloque = ~0ull;
+
+static bool g_envVistas = envC("SF3N_VISTAS_EXTRA") != nullptr;
+static const char* g_envSoy = envC("SF3N_SOY_EXTRA") ? envC("SF3N_SOY_EXTRA") : envC("SF3N_VISTAS_EXTRA") ? "0" : nullptr;
+static bool g_modoNPuesto = false, g_modoNRc = false;
+static bool g_repSalida = false; static std::uint64_t g_repInicio = 0;
+
+static std::deque<std::pair<std::uint16_t, int>> g_p2seq;
+static bool g_p2conn = false;
+struct NetPlay { bool hostReady = false, on = false, host = false; int st = 0; std::uint32_t frame = 0; double t0 = 0; std::map<std::uint32_t, std::uint64_t> sums;
+                 std::vector<std::uint32_t> seats; int mySeat = 0; bool vs = false; };
+
+static std::map<std::uint32_t, std::vector<std::uint64_t>> g_pageSums;
+static void volcarSeparacion(std::uint32_t frame, int seat) {
+    static int n = 0; if (n >= 6) return;
+    auto it = g_pageSums.find(frame); if (it == g_pageSums.end()) return;
+    ++n; char nm[96]; std::snprintf(nm, sizeof nm, "separacion_campo%u_asiento%d.txt", frame, seat);
+    if (FILE* f = std::fopen(nm, "w")) { for (std::size_t i = 0; i < it->second.size(); ++i) std::fprintf(f, "%08zx %016llx\n", i * 4096u, (unsigned long long)it->second[i]); std::fclose(f); }
+}
+
+struct PadExtra { std::uint16_t buttons = 0; std::uint8_t sticks[4] = {0x80, 0x80, 0x80, 0x80}; };
+static PadExtra g_padExtra[6]; static int g_nPadExtra = 0;
+static NetPlay g_np;
+
+template <class Cpu> static const std::set<std::uint32_t>& salasDelMapa(Cpu& cpu, bool rehacer) {
+    static std::set<std::uint32_t> salas;
+    if (!rehacer && !salas.empty()) return salas;
+    salas.clear();
+    const auto r = cpu.ram(); const std::size_t N = std::min<std::size_t>(r.size(), 0x200000u);
+    auto w = [&](std::uint32_t a) -> std::uint32_t { const std::size_t o = a & 0x1fffffu; if (o + 4 > N) return 0u; std::uint32_t v; std::memcpy(&v, r.data() + o, 4); return v; };
+    auto h = [&](std::uint32_t a) -> std::int32_t { return std::int16_t(std::uint16_t(w(a & ~3u) >> ((a & 2u) * 8u))); };
+    auto esEmd = [&](std::uint32_t a) { if (a < 0x80000000u || a >= 0x801fff00u || (a & 3u)) return false; const std::int32_t np = h(a + 4u), nv = h(a + 6u); const std::uint32_t vo = w(a + 0x24u);
+        return np > 0 && np < 4000 && nv > 0 && nv < 1000 && vo >= 0x2cu && vo < 0x40000u && h(a + 8u) <= h(a + 0xcu) && h(a + 0xau) <= h(a + 0xeu); };
+    for (std::uint32_t a = 0x80010000u; a < 0x801ffe00u; a += 4u) {
+        if (!esEmd(w(a + 4u)) || esEmd(w(a)) || esEmd(w(a - 4u))) continue;
+        std::uint32_t k = 1; while (k < 64 && esEmd(w(a + 4u * k))) ++k;
+        if (w(a + 4u * k) == 0xffffffffu) salas.insert(a);
+    }
+    return salas;
+}
+
+constexpr std::uint32_t kNodosBase = 0x80798000u, kNodosPorExtra = 112u, kNodoTam = 0x30u;
+template <class Cpu> static int contactosC(Cpu& cpu, std::uint32_t obj, std::int32_t px, std::int32_t py, std::int32_t pz, const std::set<std::uint32_t>& salas, std::uint32_t extra) {
+    auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+    auto r16 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a & ~3u, v); return std::int32_t(std::int16_t(std::uint16_t(v >> ((a & 2u) * 8u)))); };
+    auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80200000u; };
+    const std::int32_t cx = px, cy = -py, cz = pz, R = std::int32_t(r32(0x801219c0u)), ylim = r16(0x801219bcu);
+    int n = 0;
+    std::set<std::uint32_t> trozos;
+    for (const std::uint32_t sala : salas) for (std::uint32_t q = 1; q < 64; ++q) { const std::uint32_t t = r32(sala + 4u * q); if (!okp(t)) break; trozos.insert(t); }
+    for (const std::uint32_t emd : trozos) {
+        const std::int32_t x0 = r16(emd + 8u), z0 = r16(emd + 0xau), x1 = r16(emd + 0xcu), z1 = r16(emd + 0xeu);
+        if (cx < x0 - 0x130 || cx > x1 + 0x130 || cz < z0 - 0x130 || cz > z1 + 0x130) continue;
+        const std::int32_t np = r16(emd + 4u); const std::uint32_t s2 = emd + r32(emd + 0x24u);
+        for (std::int32_t k = 0; k < np && k < 4000; ++k) {
+            const std::uint32_t s1 = emd + 0x2cu + 0x10u * std::uint32_t(k);
+            const std::uint32_t w0 = r32(s1), w1 = r32(s1 + 4u), w2 = r32(s1 + 8u), w3 = r32(s1 + 0xcu);
+            if (!w3) continue;
+            const bool cuad = std::int32_t(w0) < 0; const int nv = cuad ? 4 : 3;
+            const std::uint32_t off[4] = {(w1 >> 22) & 0x3fcu, (w2 >> 14) & 0x3fcu, (w2 >> 22) & 0x3fcu, (w2 << 2) & 0x3fcu};
+            bool todos = true;
+            for (int v = 0; v < 3; ++v) { const std::uint32_t va = s2 + off[v]; if (std::abs(r16(va) - cx) > 0x130 || std::abs(r16(va + 4u) - cz) > 0x130 || std::abs(r16(va + 2u) - cy) > ylim) { todos = false; break; } }
+            int marca = -1;
+            if (!todos) {
+
+                static const bool grandes = envC("SF3N_CONTACTOS_SIN_GRANDES") == nullptr;
+                if (!grandes) continue;
+                auto dentro = [&](int a, int b, int c, double& hy) {
+                    const double ax = r16(s2 + off[a]), az = r16(s2 + off[a] + 4u), bx = r16(s2 + off[b]), bz = r16(s2 + off[b] + 4u), qx = r16(s2 + off[c]), qz = r16(s2 + off[c] + 4u);
+                    const double d = (bz - qz) * (ax - qx) + (qx - bx) * (az - qz); if (std::fabs(d) < 1e-6) return false;
+                    const double l1 = ((bz - qz) * (cx - qx) + (qx - bx) * (cz - qz)) / d, l2 = ((qz - az) * (cx - qx) + (ax - qx) * (cz - qz)) / d, l3 = 1.0 - l1 - l2;
+                    if (l1 < 0 || l2 < 0 || l3 < 0) return false;
+                    hy = l1 * r16(s2 + off[a] + 2u) + l2 * r16(s2 + off[b] + 2u) + l3 * r16(s2 + off[c] + 2u); return true; };
+                double hy = 0; const bool en = dentro(0, 1, 2, hy) || (cuad && dentro(1, 3, 2, hy));
+                if (!en || std::fabs(hy - cy) > double(R)) continue;
+                marca = 0;
+            }
+            for (int v = 0; v < nv && marca != 0 && todos; ++v) { const std::uint32_t va = s2 + off[v]; if (std::abs(r16(va) - cx) > R || std::abs(r16(va + 4u) - cz) > R) continue; if (std::abs(r16(va + 2u) - cy) <= R) { marca = 0; break; } marca = 1; }
+            if (marca < 0) continue;
+            if (std::uint32_t(n) >= kNodosPorExtra) return n;
+            const std::uint32_t nd = kNodosBase + (extra * kNodosPorExtra + std::uint32_t(n)) * kNodoTam;
+            (void)cpu.write32(nd, 0u);
+            (void)cpu.write32(nd + 4u, r32(obj + 0x28u)); (void)cpu.write32(obj + 0x28u, nd);
+            (void)cpu.write32(nd + 8u, 0u);
+            (void)cpu.write32(nd + 0xcu, cuad ? s1 + 4u : s1 + 0xfu);
+            (void)cpu.write32(nd + 0x10u, nd + 0x14u);
+            const std::uint16_t nx = std::uint16_t(std::int32_t(w3 << 24) >> 18), ny = std::uint16_t(std::int32_t((w3 & 0xff00u) << 16) >> 18), nz = std::uint16_t((std::int32_t(w3 << 8) >> 18) & 0xffc0);
+            (void)cpu.write32(nd + 0x14u, std::uint32_t(nx) | (std::uint32_t(ny) << 16));
+            (void)cpu.write32(nd + 0x18u, std::uint32_t(nz) | (std::uint32_t(std::uint16_t(marca)) << 16));
+            (void)cpu.write32(nd + 0x1cu, std::uint32_t(nv));
+            (void)cpu.write32(nd + 0x20u, s2 + off[0]); (void)cpu.write32(nd + 0x24u, s2 + off[1]);
+            if (cuad) { (void)cpu.write32(nd + 0x28u, s2 + off[3]); (void)cpu.write32(nd + 0x2cu, s2 + off[2]); }
+            else (void)cpu.write32(nd + 0x28u, s2 + off[2]);
+            ++n;
+        }
+    }
+    return n;
+}
+static bool g_marHooks = false;
+static std::vector<int> g_marMatar;
+
+static int g_tmDanoCuerpo = -150, g_tmDanoCab = 0x7fff, g_tmCodCuerpo = 16, g_tmCodCab = 0x59; static std::uint64_t g_tmCampo = 0; static bool g_tmHay = false; static std::vector<std::array<std::int32_t, 3>> g_salidas;
+ static int g_marUltDano[7] = {};
+static int g_marEnviado[7] = {}; static std::uint64_t g_marDisparo = 0; static std::uint64_t g_marDc04Campo[7] = {};
+static int g_marCodigo[7] = {16, 16, 16, 16, 16, 16, 16};
+static int g_marUltCod[7] = {17, 17, 17, 17, 17, 17, 17}; static std::uint64_t g_marUltGolpe[7] = {};
+
+static std::uint32_t g_marCabezaPer = 0; static std::uint64_t g_marCabezaCampo = 0, g_marAvisoCampo = 0;
+
+static std::uint32_t g_marAvisoAncla = 0, g_marAvisoAnclaUlt = 0; static std::uint64_t g_marParpadeoCampo = 0;
+static std::uint64_t g_marAvisoInj = 0;
+static bool g_pruebaTiroHecho = false;
+static int g_mjSalaAntes[2] = {0, 0};
+
+static std::uint32_t g_explSt = 0, g_explPer = 0; static std::int16_t g_explHp0 = 0, g_explArm0 = 0; static bool g_explBoost = false, g_explClaseMod = false; static std::uint8_t g_explClase = 0; static std::uint64_t g_explTblCampo = 0;
+constexpr std::int32_t kExplSube = 0x4000;
+template <class CPU> static void mjExplLimita(CPU& cpu, std::uint64_t fields) {
+    if (g_explBoost || g_explClaseMod) return;
+    std::uint32_t p1 = 0, st = 0; std::uint16_t arm = 0, hp = 0;
+    (void)cpu.read32(0x8012d79cu, p1); if (p1 < 0x80000000u || p1 >= 0x80200000u) return;
+    (void)cpu.read32(p1 + 0x18u, st); if (st < 0x80000000u || st >= 0x80200000u) return;
+    (void)cpu.read16(st + 6u, arm); (void)cpu.read16(st + 8u, hp);
+    if (std::int16_t(arm) <= 0 || std::int16_t(hp) <= 0) return;
+    std::uint8_t cl = 0; (void)cpu.read8(p1 + 0x26u, cl);
+    if (cl != 2) { g_explClase = cl; g_explPer = p1; g_explClaseMod = true; (void)cpu.write8(p1 + 0x26u, 2); }
+    g_explSt = st; g_explArm0 = std::int16_t(arm); g_explHp0 = std::int16_t(hp);
+    (void)cpu.write16(st + 8u, std::uint16_t(std::int32_t(std::int16_t(hp)) + kExplSube)); g_explBoost = true; g_explTblCampo = fields;
+}
+template <class CPU> static void mjExplRestaura(CPU& cpu) {
+    if (g_explBoost) { std::uint16_t hn = 0; (void)cpu.read16(g_explSt + 8u, hn);
+        const bool alcanzado = std::int32_t(std::int16_t(hn)) < std::int32_t(g_explHp0) + kExplSube;
+        (void)cpu.write16(g_explSt + 8u, std::uint16_t(g_explHp0)); if (alcanzado) (void)cpu.write16(g_explSt + 6u, 0);
+        g_explBoost = false; }
+    if (g_explClaseMod) { (void)cpu.write8(g_explPer + 0x26u, g_explClase); g_explClaseMod = false; }
+}
+
+struct MjGas { std::int32_t p[3]; std::uint64_t hasta; std::uint32_t tirador; bool hecho; };
+static MjGas g_mjGas[4]; static int g_mjGasN = 0;
+constexpr double kGasRadio = 520.0; constexpr std::uint64_t kGasCampos = 200;
+static void mjGasAnade(const std::int32_t* pos, std::uint64_t fields, std::uint32_t tirador) { g_mjGas[g_mjGasN++ & 3] = MjGas{{pos[0], pos[1], pos[2]}, fields + kGasCampos, tirador, false}; }
+static bool g_boomHookHecho = false; static bool g_boomRecibida = false; static std::uint64_t g_boomSupresaHasta = 0; static std::uint64_t g_mjExplCampo = ~0ull;
+static std::uint64_t g_mjEscIni = 0;
+static bool g_mjOn = false, g_mjPartida = false, g_mjRevivir = false; static bool g_mjCosaRepite = false;
+static std::uint64_t g_mjReapDiag[2] = {0, 0}; static std::uint64_t g_mjEstHasta = 0; static bool g_mjPruebaDanoCosa = false;
+static bool g_mjYoMuerto = false; static std::uint64_t g_mjQuietoHasta = 0;   static std::uint64_t g_mjVivoDesde = 0;
+static std::array<std::int32_t, 3> g_mjP0{0, 0, 0}, g_mjDst{0, 0, 0}; static std::uint64_t g_mjDstCampo = 0; static std::vector<std::array<std::int32_t, 3>> g_mjMalas; static int g_mjSalaFalta = -1;
+
+struct MjPunto { std::int32_t p[3]; int rumbo; };
+static int g_mjArena2 = -1;
+static std::string g_mj2SemArena; static std::vector<std::array<std::int32_t, 3>> g_mj2Semillas;
+static std::map<int, std::vector<std::array<std::int32_t, 4>>> g_mj2Solidos;
+
+static std::map<int, std::vector<std::array<std::int32_t, 3>>> g_mj2SemBin;
+static std::map<int, std::vector<int>> g_mj2Indice;
+static int mj2QuitarCajasEn(std::vector<std::byte>& fog, int k, std::size_t b0, std::size_t bn);
+static int mj2QuitarZonas(std::vector<std::byte>& fog, const std::vector<int>& nidx);
+static int mj2QuitarCajas(std::vector<std::byte>& fog, int k) {
+  auto w32 = [&](std::size_t o) { std::uint32_t v = 0; std::memcpy(&v, fog.data() + o, 4); return v; };
+  auto una = [&](std::size_t b0, std::size_t bn) { return mj2QuitarCajasEn(fog, k, b0, bn); };
+
+  int total = -1;
+  for (std::size_t pos = 0; pos + 0x30 <= fog.size(); pos += 4) {
+    if (w32(pos) != 0x00990318u) continue;
+    const std::uint32_t rm = w32(pos + 4), rmo = w32(pos + 0x24), dfo = w32(pos + 0x1c), ob = w32(pos + 0x20), nd = w32(pos + 0xc);
+    if (rm == 0 || rm > 256 || dfo + nd * 0x14u != ob || rmo < ob || pos + rmo + rm * 8u > fog.size()) continue;
+    const int r = una(pos, std::size_t(rmo) + rm * 8u); if (r >= 0) total = r; }
+  if (total > 0) { const int z = mj2QuitarZonas(fog, g_mj2Indice[k]); LOG("multijugador: ARENA%02d: %d zonas de contacto de cajas quitadas (todas las copias)\n", k, z); }
+  return total;
+}
+
+static int mj2QuitarZonas(std::vector<std::byte>& fog, const std::vector<int>& nidx) {
+  auto w32 = [&](std::size_t o) { std::uint32_t v = 0; std::memcpy(&v, fog.data() + o, 4); return v; };
+  auto p32 = [&](std::size_t o, std::uint32_t v) { std::memcpy(fog.data() + o, &v, 4); };
+  auto esReg = [&](std::size_t r) { return r + 0x48 <= fog.size() && (w32(r) & 0xffu) != 0u && (w32(r) & 0xffu) < 16u && (w32(r) & 0xff00u) <= 0x100u && w32(r + 0x10) == 0xcacacacau && (w32(r + 0x24) >> 16) == 0xcacau && w32(r + 0x40) == 0xcacacacau && ((w32(r) & 0xffu) != 1u || w32(r + 0x44) < nidx.size()); };
+  int quit = 0;
+  for (std::size_t L = 0; L + 4 + 0x48 <= fog.size(); L += 4) {
+    const std::uint32_t n = w32(L); if (n == 0 || n > 512 || !esReg(L + 4)) continue;
+    bool ok = true; for (std::uint32_t i = 1; ok && i < n; ++i) ok = esReg(L + 4 + std::size_t(i) * 0x48u);
+    if (!ok) continue;
+    std::uint32_t m = 0;
+    for (std::uint32_t i = 0; i < n; ++i) { const std::size_t r = L + 4 + std::size_t(i) * 0x48u; const bool deObj = (w32(r) & 0xffu) == 1u; const int nu = deObj ? nidx[w32(r + 0x44)] : 0; if (nu < 0) { ++quit; continue; }
+      const std::size_t d = L + 4 + std::size_t(m++) * 0x48u; if (d != r) std::memmove(fog.data() + d, fog.data() + r, 0x48); if (deObj) p32(d + 0x44, std::uint32_t(nu)); }
+    if (m < n) std::memset(fog.data() + L + 4 + std::size_t(m) * 0x48u, 0, std::size_t(n - m) * 0x48u);
+    p32(L, m); L += std::size_t(n) * 0x48u; }
+  return quit;
+}
+static int mj2QuitarCajasEn(std::vector<std::byte>& fog, int k, std::size_t b0, std::size_t bn) {
+  auto w32 = [&](std::size_t o) { std::uint32_t v = 0; std::memcpy(&v, fog.data() + o, 4); return v; };
+  auto p32 = [&](std::size_t o, std::uint32_t v) { std::memcpy(fog.data() + o, &v, 4); };
+  const std::uint32_t rooms = w32(b0 + 4), cnt = w32(b0 + 8), ndef = w32(b0 + 0xc), defo = w32(b0 + 0x1c), objo = w32(b0 + 0x20), roomo = w32(b0 + 0x24);
+  if (w32(b0) != 0x00990318u || defo + ndef * 0x14u != objo || cnt == 0 || cnt > 2000 || objo + cnt * 0x4cu > bn || roomo + rooms * 8u > bn) return -2;
+  auto obj = [&](std::uint32_t q) { return b0 + objo + q * 0x4cu; };
+  auto cls = [&](std::uint32_t q) { const std::uint32_t ty = w32(obj(q)); return ty < ndef ? (w32(b0 + defo + ty * 0x14u) & 0xffffu) : 0xffffffffu; };
+  { auto& sem = g_mj2SemBin[k]; sem.clear();
+    for (std::uint32_t q = 0; q < cnt; ++q) { const std::int32_t x = std::int32_t(w32(obj(q) + 0x18)), y = std::int32_t(w32(obj(q) + 0x1c)), z = std::int32_t(w32(obj(q) + 0x20)); if (x || y || z) sem.push_back({x, y, z}); } }
+  const std::uint32_t pl = w32(b0 + 0x18);
+  std::vector<char> fuera(cnt, 0);
+  for (std::uint32_t q = 0; q < cnt; ++q) if (w32(obj(q) + 0x24) != 0 && q != pl) fuera[q] = 1;
+
+  if (envC("SF3O_MJ2_CAJAS_CADENA")) for (bool cambio = true; cambio;) { cambio = false;
+    for (std::uint32_t q = 0; q < cnt; ++q) { if (fuera[q]) continue; const std::uint32_t c = cls(q), l = w32(obj(q) + 0x30);
+      if ((c == 0x1eu || c == 0x5bu) && l < cnt && fuera[l]) { fuera[q] = 1; cambio = true; } } }
+  auto& nidx = g_mj2Indice[k]; nidx.assign(cnt, -1); std::uint32_t n2 = 0;
+  for (std::uint32_t q = 0; q < cnt; ++q) if (!fuera[q]) nidx[q] = int(n2++);
+  int quit = int(cnt - n2); if (!quit) return 0;
+  std::vector<std::byte> tabla(std::size_t(cnt) * 0x4cu); std::memcpy(tabla.data(), fog.data() + obj(0), tabla.size());
+  for (std::uint32_t q = 0; q < cnt; ++q) if (!fuera[q]) std::memcpy(fog.data() + obj(std::uint32_t(nidx[q])), tabla.data() + std::size_t(q) * 0x4cu, 0x4cu);
+  std::memset(fog.data() + obj(n2), 0, std::size_t(cnt - n2) * 0x4cu);
+
+  for (std::uint32_t q = 0; q < n2; ++q) { const std::uint32_t c = cls(q), l = w32(obj(q) + 0x30);
+    if (c != 0x62u && l < cnt) p32(obj(q) + 0x30, nidx[l] >= 0 ? std::uint32_t(nidx[l]) : 0xffffffffu); }
+  p32(b0 + 8, n2); p32(b0 + 0x18, std::uint32_t(nidx[pl]));
+  for (std::uint32_t r = 0; r < rooms; ++r) { const std::uint32_t n = w32(b0 + roomo + r * 8u), io = w32(b0 + roomo + r * 8u + 4u); if (io + n * 4u > bn) continue;
+    std::uint32_t m = 0; for (std::uint32_t i = 0; i < n; ++i) { const std::uint32_t q = w32(b0 + io + i * 4u); if (q < cnt && nidx[q] >= 0) p32(b0 + io + (m++) * 4u, std::uint32_t(nidx[q])); }
+    for (std::uint32_t i = m; i < n; ++i) p32(b0 + io + i * 4u, 0u);
+    p32(b0 + roomo + r * 8u, m); }
+  return quit;
+}
+
+#ifdef SF3_MULTIJUGADOR
+static std::string mjEditorCarpeta(int k) { return BootWindow::mjMapaCarpeta(BootWindow::mjArenaNom(k)); }
+#else
+static std::string mjEditorCarpeta(int) { return std::string(); }
+#endif
+
+static int mjCajasDePie(std::vector<std::byte>& d) {
+  auto r32 = [&](std::size_t o) { std::uint32_t x = 0; if (o + 4 <= d.size()) std::memcpy(&x, d.data() + o, 4); return x; };
+  int hechas = 0;
+  for (std::size_t b = 0; b + 0x28 <= d.size(); b += 4) {
+    if (r32(b) != 0x00990318u) continue;
+    const std::uint32_t n = r32(b + 8), nc = r32(b + 0xc), tc = r32(b + 0x1c), to = r32(b + 0x20);
+    if (!n || n > 2000 || !nc || nc > 256 || tc < 0x28 || to < tc + nc * 20u || b + to + std::size_t(n) * 76u > d.size()) continue;
+    for (std::uint32_t q = 0; q < n; ++q) {
+      const std::size_t o = b + to + std::size_t(q) * 76u; const std::uint32_t c = r32(o) & 0xffffu;
+      if (c >= nc || (r32(b + tc + 20u * c) & 0xffffu) != 0x48u) continue;
+      std::int16_t m[9]; std::memcpy(m, d.data() + o + 4, 18);
+      if (m[4] < 4090 || m[1] || m[3] || m[5] || m[7]) continue;
+      const std::int16_t t[9] = {0, m[0], m[2], -4096, 0, 0, 0, m[6], m[8]}; std::memcpy(d.data() + o + 4, t, 18); ++hechas; } }
+  return hechas; }
+static int mj2CopiaEditor(std::vector<std::byte>& fog, int k, std::string& info, const std::string& binEnt = "ARENA01.BIN") {
+  char an[16]; std::snprintf(an, sizeof an, "ARENA%02d", k);
+  const std::string ed = mjEditorCarpeta(k);
+  if (ed.empty()) return 0;
+  std::ifstream m(ed + "mapa.txt"); if (!m) return 0;
+  std::string ln, bin = "original", dlf = "original", wld = "original"; bool f1 = false;
+  while (std::getline(m, ln)) { if (!ln.empty() && ln.back() == '\r') ln.pop_back(); if (ln.empty() || ln[0] == '#') continue; char a[32] = {}, b[96] = {};
+    if (std::sscanf(ln.c_str(), "%31s %95s", a, b) == 2) { if (!std::strcmp(a, "formato") && !std::strcmp(b, "1")) f1 = true; else if (!std::strcmp(a, "bin")) bin = b; else if (!std::strcmp(a, "dlf")) dlf = b; else if (!std::strcmp(a, "wld")) wld = b; } }
+  if (!f1) { info = "mapa.txt sin \"formato 1\""; return -1; }
+  if (bin == "original" && dlf == "original" && wld == "original") { info = "solo salidas"; return 0; }
+  auto leerB = [&](const std::string& n, std::vector<std::byte>& out) { std::ifstream f(ed + n, std::ios::binary); if (!f) return false;
+    std::vector<char> c((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); out.resize(c.size()); if (!c.empty()) std::memcpy(out.data(), c.data(), c.size()); return !out.empty(); };
+  std::map<std::string, std::vector<std::byte>> nuevo;
+  if (bin != "original") { std::vector<std::byte> d; if (!leerB(bin, d)) { info = "no se pudo leer " + bin; return -1; } nuevo[binEnt] = std::move(d); }
+  if (dlf != "original") { std::vector<std::byte> d; if (!leerB(dlf, d)) { info = "no se pudo leer " + dlf; return -1; } nuevo["DLF.RFF"] = std::move(d); }
+  if (wld != "original") { std::vector<std::byte> d; if (!leerB(wld, d)) { info = "no se pudo leer " + wld; return -1; } nuevo["WLDEMD.HOG"] = std::move(d); }
+  int depie = 0; for (const std::string& a : {binEnt, std::string("DLF.RFF")}) if (const auto it = nuevo.find(a); it != nuevo.end() && !envC("SF3O_CAJAS_TUMBADAS")) depie = std::max(depie, mjCajasDePie(it->second));
+  auto w32v = [](const std::vector<std::byte>& v, std::size_t o) { std::uint32_t x = 0; if (o + 4 <= v.size()) std::memcpy(&x, v.data() + o, 4); return x; };
+  struct Ent { std::size_t off; std::string nm; std::uint32_t s, n; };
+  std::vector<Ent> ents;
+  for (std::size_t e = 16; e + 28 <= 2048 && e + 28 <= fog.size(); e += 28) {
+    if (fog[e] == std::byte{0} || fog[e] == std::byte{0xcd}) break;
+    std::string nm; for (std::size_t i = 0; i < 20; ++i) { const char c = char(fog[e + i]); if (c == 0 || std::uint8_t(c) == 0xcd) break; nm += c; }
+    ents.push_back({e, nm, w32v(fog, e + 20), w32v(fog, e + 24)}); }
+
+  std::vector<std::byte> binOrig;
+  for (const auto& e : ents) if (e.nm == binEnt && std::size_t(e.s + e.n) * 2048u <= fog.size()) binOrig.assign(fog.begin() + std::ptrdiff_t(e.s) * 2048, fog.begin() + std::ptrdiff_t(e.s + e.n) * 2048);
+  const auto& binNuevo = nuevo.count(binEnt) ? nuevo[binEnt] : binOrig;
+  auto objs = [&](const std::vector<std::byte>& b, std::vector<std::array<std::int32_t, 4>>& out) { out.clear(); if (b.size() < 0x30 || w32v(b, 0) != 0x00990318u) return;
+    const std::uint32_t cnt = w32v(b, 8), objo = w32v(b, 0x20); for (std::uint32_t q = 0; q < cnt && objo + (q + 1) * 0x4cu <= b.size(); ++q) { const std::size_t o = objo + q * 0x4cu;
+      out.push_back({std::int32_t(w32v(b, o)), std::int32_t(w32v(b, o + 0x18)), std::int32_t(w32v(b, o + 0x1c)), std::int32_t(w32v(b, o + 0x20))}); } };
+  std::vector<std::array<std::int32_t, 4>> oa, ob; objs(binOrig, oa); objs(binNuevo, ob);
+  { auto& sem = g_mj2SemBin[k]; sem.clear(); for (const auto& o : oa) if (o[1] || o[2] || o[3]) sem.push_back({o[1], o[2], o[3]}); }
+  { auto& ni = g_mj2Indice[k]; ni.assign(oa.size(), -1); std::vector<char> usado(ob.size(), 0);
+    for (std::size_t q = 0; q < oa.size(); ++q) for (std::size_t r = 0; r < ob.size(); ++r) if (!usado[r] && ob[r] == oa[q]) { ni[q] = int(r); usado[r] = 1; break; } }
+
+  std::vector<std::size_t> orden(ents.size()); for (std::size_t i = 0; i < orden.size(); ++i) orden[i] = i;
+  std::sort(orden.begin(), orden.end(), [&](std::size_t a, std::size_t b) { return ents[a].s < ents[b].s; });
+  std::vector<std::byte> v(fog.begin(), fog.begin() + 2048);
+  std::uint32_t sec = 1; int cambiados = 0;
+  for (const std::size_t i : orden) { const auto& e = ents[i];
+    std::span<const std::byte> d;
+    if (const auto it = nuevo.find(e.nm); it != nuevo.end()) { d = it->second; ++cambiados; }
+    else { if (std::size_t(e.s + e.n) * 2048u > fog.size()) { info = "entrada " + e.nm + " fuera del FOG"; return -1; } d = std::span<const std::byte>(fog.data() + std::size_t(e.s) * 2048u, std::size_t(e.n) * 2048u); }
+    const std::uint32_t ns = std::uint32_t((d.size() + 2047) / 2048);
+    std::memcpy(v.data() + e.off + 20, &sec, 4); std::memcpy(v.data() + e.off + 24, &ns, 4);
+    v.insert(v.end(), d.begin(), d.end()); v.resize(std::size_t(sec + ns) * 2048u, std::byte{0}); sec += ns; }
+  std::memcpy(v.data() + 4, &sec, 4);
+  if (cambiados != int(nuevo.size())) { info = "el FOG no tiene " + binEnt + ", DLF.RFF o WLDEMD.HOG"; return -1; }
+  fog = std::move(v);
+  info = std::string(an) + ": bin " + bin + ", dlf " + dlf + ", wld " + wld + ", " + std::to_string(ob.size()) + " objetos" + (depie ? ", " + std::to_string(depie) + " cajas puestas de pie" : std::string());
+  return 1;
+}
+
+#ifdef SF3_MULTIJUGADOR
+static std::map<int, std::uint64_t> g_mjFogHuella;
+
+static constexpr std::uint32_t kAnimTambaleo = 0x80006000u, kAnimTabla = 0x8012d3c8u + 4u * 184u;
+static std::vector<std::uint8_t> g_mjTambaleo;
+static void mjLeeTambaleo(sf::disc::Iso9660Image& image) {
+  if (!g_mjTambaleo.empty()) return;
+  try { const auto b = image.readFile("FOG/JUNGLE3.FOG"); const auto* p = reinterpret_cast<const std::uint8_t*>(b.data()); static const char nom[12] = "SHTBCK.HAN";
+    const auto* q = std::search(p, p + b.size(), nom, nom + 12); if (q == p + b.size() || q - p < 4) { LOG("MJ: sin la animacion SHTBCK.HAN: la UAS-12 empuja sin tambaleo\n"); return; }
+    const std::size_t n = q[-4] | q[-3] << 8 | q[-2] << 16 | q[-1] << 24; q += 12;
+    if (n >= 64 && n <= 0x800 && q + n <= p + b.size() && q[0] == 0xea) g_mjTambaleo.assign(q, q + n);
+    LOG("MJ: animacion del tambaleo leida del disco: %zu bytes\n", g_mjTambaleo.size());
+  } catch (const std::exception& ex) { LOG("MJ: sin la animacion del tambaleo: %s\n", ex.what()); } }
+template <class C> static bool mjPonTambaleo(C& cpu) {
+  std::uint32_t v = 0; if (!cpu.read32(kAnimTabla, v)) return false; if (v >= 0x80010000u && v < 0x80200000u) return true;
+  if (g_mjTambaleo.empty()) return false; std::uint32_t w = 0; std::memcpy(&w, g_mjTambaleo.data(), 4); (void)cpu.read32(kAnimTambaleo, v);
+  if (v != w) for (std::size_t i = 0; i < g_mjTambaleo.size(); ++i) (void)cpu.write8(kAnimTambaleo + std::uint32_t(i), g_mjTambaleo[i]);
+  (void)cpu.write32(kAnimTabla, kAnimTambaleo); return true; }
+
+struct Mj2Jug { int j1 = -1, vacia = 1; };
+static std::map<int, Mj2Jug> g_mj2Jug;
+static void mj2LeeJugador(const std::vector<std::byte>& fog, int k) {
+  auto r32 = [&](std::size_t o) { std::uint32_t v = 0; if (o + 4 <= fog.size()) std::memcpy(&v, fog.data() + o, 4); return v; };
+  for (std::size_t o = 16; o + 28 <= 2048 && o + 28 <= fog.size(); o += 28) {
+    if (std::memcmp(fog.data() + o, "ARENA01.BIN", 12) != 0) continue;
+    const std::size_t b = std::size_t(r32(o + 20)) * 2048u; if (r32(b) != 0x00990318u) return;
+    const std::uint32_t n = std::min(r32(b + 8), 400u), nc = std::min(r32(b + 0xc), 64u); const std::size_t tc = b + r32(b + 0x1c), to = b + r32(b + 0x20);
+    Mj2Jug j; auto clase = [&](std::uint32_t i) { return i < nc ? r32(tc + 20u * i) & 0xffffu : 0xffffu; };
+    for (std::uint32_t q = 0; q < n && j.j1 < 0; ++q) if (clase(r32(to + 76u * q)) == 0u) j.j1 = int(q);
+    { auto& so = g_mj2Solidos[k]; so.clear(); for (std::uint32_t q = 0; q < n; ++q) { const std::size_t o2 = to + 76u * q; const std::uint32_t c = clase(r32(o2)); if (c == 0x7cu || c == 0x5fu || c == 0x60u) so.push_back({std::int32_t(r32(o2 + 0x18)), std::int32_t(r32(o2 + 0x1c)), std::int32_t(r32(o2 + 0x20)), c == 0x7cu ? 150 : 400}); } }
+    if (clase(1u) != 5u) for (std::uint32_t i = 0; i < nc; ++i) if (clase(i) == 5u) { j.vacia = int(i); break; }
+    g_mj2Jug[k] = j; LOG("multijugador: ARENA%02d: jugador = objeto %d, clase sin personaje %d\n", k, j.j1, j.vacia); return; } }
+static void mjMapaFog(sf::disc::Iso9660Image& image, int k, bool enMarcha, std::uint64_t huella = 0) {
+  mjLeeTambaleo(image);
+  char src[32], dst[32], from[16], be[16]; std::snprintf(src, sizeof src, "FOG2/ARENA%02d.FOG", k); std::snprintf(dst, sizeof dst, k >= 11 && k <= 20 ? "FOG2/MJ_ARENA%02d.FOG" : "FOG2/ARENA%02d.FOG", k); std::snprintf(from, sizeof from, "ARENA%02d.", k); std::snprintf(be, sizeof be, "ARENA%02d.BIN", k);
+  if (!enMarcha) { const std::string ar = BootWindow::mjArenaNom(k); huella = BootWindow::mjMapaHuella(BootWindow::mjMapaPaquete(ar, BootWindow::mjMapaSrc(ar))); }
+  if (k > 20 && !enMarcha) return;
+  g_mjFogHuella[k] = huella; std::error_code ec;
+  if (k <= 10 && (mjEditorCarpeta(k).empty() || !std::filesystem::exists(mjEditorCarpeta(k) + "mapa.txt", ec))) {
+    if (enMarcha) virtualDisc().quita(dst); else { virtualDisc().add(dst, {}); virtualDisc().quita(dst); }
+    return; }
+  try { std::vector<std::byte> v; std::string edInfo;
+    if (k > 20) { v = mapaExtraFog(k, "ARENA01"); if (v.empty()) throw std::runtime_error(k == 43 ? "sin mapas_sf1b.pak (multijugador.pak)" : k > 40 ? "sin mapas_sf1.pak (multijugador.pak)" : "sin mapas_sf2.pak (multijugador.pak)"); } else { auto b = image.readFile(src); v.assign(b.begin(), b.end()); }
+    if (k >= 11 && k <= 20) for (std::size_t i = 0; i + 8 <= v.size() && i < 4096; ++i) if (std::memcmp(v.data() + i, from, 8) == 0) std::memcpy(v.data() + i, "ARENA01.", 8);
+    const int ed = mj2CopiaEditor(v, k, edInfo, k >= 11 ? "ARENA01.BIN" : be);
+    if (ed != 0) LOG("multijugador: %s: mapa del editor: %s%s\n", dst, ed > 0 ? "" : "ERROR, se usa el del disco: ", edInfo.c_str());
+    if (k >= 11 && ed <= 0 && !envC("SF3O_MJ2_CON_CAJAS")) { const int qn = mj2QuitarCajas(v, k); LOG("multijugador: %s: %d objetos quitados (cajas, armas sueltas y su reaparicion)\n", dst, qn); }
+    if (k >= 11) mj2LeeJugador(v, k);
+    const auto ns = std::uint32_t((v.size() + 2047) / 2048);
+    if (enMarcha) { if (k <= 10 && ed <= 0) virtualDisc().quita(dst); else virtualDisc().cambia(dst, std::move(v)); }
+    else { const bool vale = k >= 11 || ed > 0; virtualDisc().add(dst, vale ? std::move(v) : std::vector<std::byte>{}); if (vale) virtualDisc().reserva(dst, ns + 128u); else virtualDisc().quita(dst); }
+  } catch (const std::exception& ex) { LOG("multijugador: no se pudo preparar %s: %s\n", src, ex.what()); } }
+#endif
+
+static std::map<int, std::uint64_t> g_mjRepone; static int g_mjReponeNum = -1;
+static std::uint64_t mjReponeCampos() { static const std::uint64_t n = envC("SF3O_MJ_REPONE_S") ? std::uint64_t(std::atof(envC("SF3O_MJ_REPONE_S")) * 60.0) : 1800u; return n; }
+static MjPunto g_mjForzado{{0, 0, 0}, -1}; static bool g_mjHayForzado = false; static std::uint64_t g_mjProbando = 0;
+static std::vector<MjPunto> g_mjPuntos; static std::string g_mjPuntosFog; static bool g_mjPuntosArchivo = false;
+static std::string mjArenaDe(const std::string& fog) { const auto k = fog.find("ARENA"); return k == std::string::npos ? std::string() : fog.substr(k, 7); }
+template <class W> static std::vector<std::array<std::int32_t, 3>> mjCandidatos(W* w, const std::string& fog, bool todos = false) {
+  std::vector<std::array<std::int32_t, 3>> cand;
+  const auto* wl = todos ? salidasComprobadas(fog) : salidasMj(fog);
+  if ((!wl || wl->empty()) && !g_mj2Semillas.empty() && mjArenaDe(fog) == g_mj2SemArena) {
+    for (const auto& s : g_mj2Semillas) for (int d = -1; d < 8; ++d) {
+      const double an = d * 0.785398; const std::int32_t x = d < 0 ? s[0] : s[0] + std::int32_t(sf3_lround(160.0 * std::sin(an))), z = d < 0 ? s[2] : s[2] + std::int32_t(sf3_lround(160.0 * std::cos(an)));
+      const std::int32_t y = w->dePieEn(x, s[1], z); if (y == INT32_MIN || std::abs(y - s[1]) > 250) continue;
+      if (const auto it = g_mj2Solidos.find(std::atoi(g_mj2SemArena.c_str() + 5)); it != g_mj2Solidos.end() && std::any_of(it->second.begin(), it->second.end(), [&](const auto& q) { return std::hypot(double(x - q[0]), double(z - q[2])) < q[3] && std::abs(y - q[1]) < 300; })) continue;
+      int libres = 0; for (int e = 0; e < 8; ++e) { const double ae = e * 0.785398; const std::int32_t ex = x + std::int32_t(sf3_lround(130.0 * std::sin(ae))), ez = z + std::int32_t(sf3_lround(130.0 * std::cos(ae)));
+        libres += w->losJuego(x, y - 60, z, ex, y - 60, ez) && w->losJuego(x, y + 40, z, ex, y + 40, ez) ? 1 : 0; }
+      if (libres >= 7) cand.push_back({x, y, z}); }
+    return cand; }
+  if (!wl || wl->empty()) return cand;
+  for (const auto& q : *wl) {
+    const std::int32_t y = w->dePieEn(q[0], q[1], q[2]); if (y == INT32_MIN || std::abs(y - q[1]) > 30) continue;
+    int libres = 0; for (int e = 0; e < 8; ++e) { const double ae = e * 0.785398; const std::int32_t ex = q[0] + std::int32_t(sf3_lround(130.0 * std::sin(ae))), ez = q[2] + std::int32_t(sf3_lround(130.0 * std::cos(ae)));
+      libres += w->losJuego(q[0], y - 60, q[2], ex, y - 60, ez) && w->losJuego(q[0], y + 40, q[2], ex, y + 40, ez) ? 1 : 0; }
+    if (libres >= 7) cand.push_back({q[0], y, q[2]}); }
+  return cand;
+}
+template <class W> static std::vector<MjPunto> mjPuntosArena(W* w, const std::string& fog, const std::int32_t p0[3], bool& deArchivo) {
+  std::vector<MjPunto> out; const std::string ar = mjArenaDe(fog); deArchivo = false;
+  if (ar.empty()) return out;
+  if (w->mj_marcas_arena_ != ar) w->mjMarcasCarga(ar);
+  for (const auto& m : w->mjMarcasDe('J')) out.push_back({{m.p[0], m.p[1], m.p[2]}, m.rumbo});
+  deArchivo = out.size() >= 2;
+  if (!deArchivo) out.clear();
+  if (!deArchivo && (ar == "ARENA41" || ar == "ARENA42")) {
+
+    static const std::int32_t C[11][3] = {{986, 364, 2671}, {-972, -843, 704}, {-297, 795, 1851}, {522, -1352, 3819}, {-1107, -281, 1035}, {1197, -325, 3086}, {-54, -1450, 56}, {422, 783, 2266}, {-874, 391, 1444}, {963, -998, 3496}, {-591, -1262, 381}};
+    for (const auto& c : C) { const std::int32_t y = w->dePieEn(c[0], -166, c[1]); out.push_back({{c[0], y == INT32_MIN || std::abs(y + 166) > 60 ? -166 : y, c[1]}, c[2]}); }
+    return out; }
+  if (!deArchivo && ar == "ARENA43") {
+    static const std::int32_t C[12][4] = {{4776, 2228, 2808, 3072}, {3480, 2228, 6984, 2048}, {10536, 2228, 6984, 2816}, {-1032, 2235, 6840, 1280}, {6984, 2228, 5784, 768}, {9096, 2228, 9384, 1792},
+      {1272, 2235, 3960, 1280}, {11256, 2235, 10824, 2048}, {3480, 2228, 4680, 1792}, {13608, 2235, 9912, 0}, {1320, 2235, 6744, 2816}, {14616, 2235, 12840, 2816}};
+    for (const auto& c : C) { const std::int32_t y = w->dePieEn(c[0], c[1], c[2]); out.push_back({{c[0], y == INT32_MIN || std::abs(y - c[1]) > 60 ? c[1] : y, c[2]}, c[3]}); }
+    return out; }
+  if (!deArchivo) {
+    std::vector<std::array<std::int32_t, 3>> cand = mjCandidatos(w, fog);
+    if (cand.empty()) return out;
+    auto dist = [](const std::array<std::int32_t, 3>& a, const std::array<std::int32_t, 3>& b) { return std::hypot(double(a[0] - b[0]), double(a[2] - b[2])) + 1.5 * std::fabs(double(a[1] - b[1])); };
+    std::size_t m = 0; { double dm = 1e18; const std::array<std::int32_t, 3> j{p0[0], p0[1], p0[2]}; for (std::size_t i = 0; i < cand.size(); ++i) if (const double d = dist(cand[i], j); d < dm) { dm = d; m = i; } }
+    std::vector<std::array<std::int32_t, 3>> ord{cand[m]}; cand.erase(cand.begin() + std::ptrdiff_t(m));
+    while (ord.size() < 12 && !cand.empty()) { std::size_t b = 0; double bm = -1; for (std::size_t i = 0; i < cand.size(); ++i) { double d = 1e18; for (const auto& o : ord) d = std::min(d, dist(cand[i], o)); if (d > bm) { bm = d; b = i; } }
+      if (bm < 400.0) break; ord.push_back(cand[b]); cand.erase(cand.begin() + std::ptrdiff_t(b)); }
+    for (const auto& q : ord) out.push_back({{q[0], q[1], q[2]}, -1}); }
+  for (auto& q : out) if (q.rumbo < 0) {
+    int mejor = 0; double mv = -1;
+    for (int d = 0; d < 16; ++d) { const double a = d * 6.283185307179586 / 16.0; double v = 0;
+      for (int k = 1; k <= 10; ++k) { const double r = 400.0 * k; if (!w->losJuego(q.p[0], q.p[1] + 20, q.p[2], q.p[0] + std::int32_t(sf3_lround(r * std::sin(a))), q.p[1] + 20, q.p[2] + std::int32_t(sf3_lround(r * std::cos(a))))) break; v = r; }
+      if (v > mv) { mv = v; mejor = d; } }
+    q.rumbo = mejor * 256; }
+  return out;
+}
+static std::uint32_t g_mjCuchId = 0; static std::uint64_t g_mjCuchF = 0; static int g_mjCuchDano = 32767;
+static std::uint32_t g_mjPxAll[4] = {0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}; static std::int32_t g_mjPxPos[4][3]; static bool g_mjPxPosOk[4] = {false, false, false, false}; static int g_mjSel = -1; static std::uint32_t g_mjSelIdx = 0xffffffffu, g_mjPer1 = 0;
+static bool g_mjMiraPropia = false; static int g_mjLatStick = 0x80;
+
+static bool g_mjHudSw = false; static std::uint32_t g_mjHudFl = 0, g_mjHudBl = 0, g_mjHudW0 = 0, g_mjHudW3c = 0; static std::uint8_t g_mjHudB580 = 0;
+
+template <class C> static void mjOjoDetras(C& cpu, std::int32_t x, std::int32_t y, std::int32_t z, int rumbo) {
+    std::uint32_t co = 0; (void)cpu.read32(0x80123660u, co); if (co < 0x80000000u || co >= 0x80200000u) return;
+    const int yo = envC("SF3O_MJ_OJO_ALTO") ? std::atoi(envC("SF3O_MJ_OJO_ALTO")) : -88; const double dd = envC("SF3O_MJ_OJO_DIST") ? std::atof(envC("SF3O_MJ_OJO_DIST")) : 300.0;
+    const double ah = double(rumbo + 2048) * 6.283185307179586 / 4096.0; const std::int32_t ex = x + std::int32_t(sf3_lround(std::sin(ah) * dd)), ez = z + std::int32_t(sf3_lround(std::cos(ah) * dd)), ey = y - yo;
+    (void)cpu.write32(co + 0x14u, std::uint32_t(ex)); (void)cpu.write32(co + 0x18u, std::uint32_t(-ey)); (void)cpu.write32(co + 0x1cu, std::uint32_t(ez));
+    (void)cpu.write32(co + 0x34u, std::uint32_t(ex)); (void)cpu.write32(co + 0x38u, std::uint32_t(ey)); (void)cpu.write32(co + 0x3cu, std::uint32_t(ez)); (void)cpu.write32(co + 0x40u, std::uint32_t(ey));
+    (void)cpu.write32(co + 0xd4u, std::uint32_t(ex)); (void)cpu.write32(co + 0xd8u, std::uint32_t(ey)); (void)cpu.write32(co + 0xdcu, std::uint32_t(ez));
+
+    if (!envC("SF3O_MJ_OJO_SIN_COPIAS")) for (std::uint32_t o : {0x30u, 0x50u}) { (void)cpu.write32(0x80123660u + o, std::uint32_t(ex)); (void)cpu.write32(0x80123660u + o + 4u, std::uint32_t(-ey)); (void)cpu.write32(0x80123660u + o + 8u, std::uint32_t(ez)); } }
+template <class C> static void mjHudRestaura(C& cpu) {
+    if (!g_mjHudSw) return; g_mjHudSw = false;
+    (void)cpu.write32(g_mjHudFl, g_mjHudW0); (void)cpu.write32(g_mjHudFl + 0x3cu, g_mjHudW3c); (void)cpu.write8(g_mjHudBl + 0x580u, g_mjHudB580); }
+static bool g_mjProxActivo = false; static std::uint32_t g_mjProxOb[4] = {0, 0, 0, 0}; static bool g_mjHid = false; static std::int32_t g_mjProxRealY[4] = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff}; static int g_mjHideDy = envC("SF3O_MJ_PROX_ESC_DY") ? std::atoi(envC("SF3O_MJ_PROX_ESC_DY")) : 0;
+static std::uint64_t g_campoVigila = 0;
+static std::array<std::int32_t, 3> g_mjMirar{0, 0, 0}; static std::uint64_t g_mjMirarHasta = 0;
+static std::uint64_t g_repInicio0 = 0, g_todosEn = 0;
+static constexpr std::uint32_t kAvTrampAncho = 96u;
+static constexpr std::uint32_t kAvTramp = 0x80004200u, kAvTrampRet = kAvTramp + 4u * 33u, kAvHandle = 0x800042f0u;
+
+static constexpr std::uint32_t kVxTramp = 0x80004300u, kVxRet = kVxTramp + 4u * 11u, kVxDatos = 0x80004340u;
+static std::uint32_t g_vxExtra = 0; static int g_vxTurno = 0;
+
+static std::vector<std::array<std::int32_t, 3>> g_validar; static std::uint64_t g_validarCampo = 0; static std::string g_validarFog;
+static bool g_marRevivir[7] = {}, g_marRemMuerto[7] = {}; static std::uint32_t g_marPerK[7] = {};
+static std::uint8_t g_recogCuenta = 0; static std::uint16_t g_recogObj[4] = {}; static std::uint8_t g_recogSeqA[4] = {}, g_recogTipoA[4] = {};
+static std::map<std::uint32_t, std::uint8_t> g_recogVisto; static std::vector<std::pair<int, int>> g_recogQuitar;
+static void recogApunta(int tipo, int obj) { const int i = g_recogCuenta % 4; ++g_recogCuenta; if (!g_recogCuenta) g_recogCuenta = 1; g_recogObj[i] = std::uint16_t(obj); g_recogTipoA[i] = std::uint8_t(tipo); g_recogSeqA[i] = g_recogCuenta; }
+
+static constexpr std::uint32_t kMenos1[][3] = {
+    {0x800acc98u, 6, 4}, {0x800acd48u, 7, 4}, {0x800ace24u, 7, 4}, {0x800acf64u, 3, 4}, {0x800ad028u, 3, 4}, {0x800ad188u, 6, 4},
+    {0x800ad710u, 16, 4}, {0x800adbbcu, 18, 20}, {0x800add10u, 17, 18}, {0x800ade78u, 4, 17}, {0x800ae410u, 8, 4}, {0x800ae830u, 17, 4},
+    {0x800af2d4u, 3, 7}, {0x800af394u, 3, 16}, {0x800aed3cu, 99, 18} };
+static constexpr std::uint32_t kMenos1Aparte = 0x807a2000u;
+static constexpr std::uint32_t kRcTramp = 0x80004400u, kRcRet = kRcTramp + 4u * 12u;
+static std::uint16_t g_misDisparos = 0, g_marDispHechos[7] = {}; static bool g_marDispIni[7] = {};
+static std::uint64_t g_fijarCiclo = ~0ull;
+static bool g_r1Pend = false, g_r1Reciente = false; static std::uint64_t g_r1Pulso = 0;
+static std::uint16_t g_misBot = 0; static int g_ultBlancoIx = -1; static std::uint64_t g_ultBlancoCampo = 0;
+
+static int g_miEquipo = 0, g_marEquipo[7] = {}, g_ffPct = 100; static bool g_ffOn = true;
+static bool golpeDirecto(std::uint32_t ra) {
+    switch (ra) {
+        case 0x800403f0u:
+        case 0x8004b794u: case 0x8004bf04u: case 0x8004bf24u:
+        case 0x80067230u: case 0x800674e0u: case 0x80067cb0u:
+        case 0x80083fd8u: case 0x8008436cu:
+            return true;
+        default: return false;
+    }
+}
+
+static std::vector<int> g_fraseCola; static std::uint8_t g_fraseId = 0, g_fraseSeq = 0; static int g_fraseVisto[7] = {-1, -1, -1, -1, -1, -1, -1};
+static std::uint8_t g_fraseChar = 255; static std::uint64_t g_fraseUlt = 0, g_fraseProx = 0; static std::uint32_t g_fraseUsadas = 0; static int g_fraseKills = 0; static bool g_fraseInicio = false, g_fraseTiroteo = false, g_fraseMorir = false;
+static constexpr std::uint32_t kFrTramp = 0x800043c0u, kFrRet = kFrTramp + 4u * 14u;
+static int fraseCfg(const char* clave, int def) {
+    std::string env = std::string("SF3O_") + clave; for (auto& c : env) c = char(std::toupper(static_cast<unsigned char>(c)));
+    if (const char* e = std::getenv(env.c_str())) return std::atoi(e);
+#ifdef SF3B_SDL
+    const std::string v = BootWindow::iniGet(clave, ""); if (!v.empty()) return std::atoi(v.c_str());
+#endif
+    return def;
+}
+
+static const std::vector<std::string>& audiosVs(const std::string& carpeta) {
+    static std::map<std::string, std::vector<std::string>> cache;
+    std::string k = carpeta; for (auto& c : k) c = char(std::toupper(static_cast<unsigned char>(c)));
+    if (auto it = cache.find(k); it != cache.end()) return it->second;
+    std::vector<std::string> v;
+    try {
+        const std::filesystem::path base = pakfs::dataPath("audios_vs");
+        if (std::filesystem::is_directory(base))
+            for (const auto& d : std::filesystem::directory_iterator(base)) {
+                if (!d.is_directory()) continue;
+                std::string nm = d.path().filename().string(); for (auto& c : nm) c = char(std::toupper(static_cast<unsigned char>(c)));
+                if (nm != k) continue;
+                for (const auto& f : std::filesystem::directory_iterator(d.path())) {
+                    std::string ext = f.path().extension().string(); for (auto& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+                    if (f.is_regular_file() && ext == ".wav") v.push_back(f.path().string());
+                }
+            }
+    } catch (...) {}
+    std::sort(v.begin(), v.end());
+    if (!v.empty()) LOG("audios_vs: %s: %zu frases\n", k.c_str(), v.size());
+    return cache.emplace(k, std::move(v)).first->second;
+}
+
+static void crearAudiosVs(sf::disc::Iso9660Image& image) {
+    namespace fs = std::filesystem;
+    const fs::path base = pakfs::dataPath("audios_vs");
+    if (envC("SF3O_SIN_AUDIOS_VS") || fs::exists(base)) return;
+    static const char* nat[27] = {"GABE", "LIAN", "GIRDEU", "BAGLAD", "CHANCE", "CHEMO", "CORPSE", "ELSA", "GABNIN", "GREG", "KGB", "LARRY", "LEPER",
+                                  "MARA", "MARCOS", "MEX", "MIB", "MONK", "MP", "PHAGSM", "RAMIR", "RHOEME", "SCIEVL", "SPOOK", "SWATG", "TERESA", "VLAD"};
+    static const int tabla[27][2] = {{44, 13}, {10, 10}, {57, 6}, {73, 6}, {-1, 0}, {-1, 0}, {-1, 0}, {38, 6}, {44, 13}, {63, 5}, {-1, 0}, {0, 10}, {-1, 0},
+                                     {20, 11}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {-1, 0}, {68, 5}, {-1, 0}, {-1, 0}, {-1, 0}, {31, 7}, {79, 4}};
+    try {
+        const auto raw = image.readRawSectorFile("TRASH.XA");
+        if (raw.sector_size != 2352u) { LOG("audios_vs: TRASH.XA sin sectores en bruto (%u)\n", raw.sector_size); return; }
+        auto sec = [&](std::uint32_t i) { return reinterpret_cast<const std::uint8_t*>(raw.bytes.data()) + std::size_t(i) * 2352u; };
+        std::vector<std::vector<std::vector<std::uint32_t>>> canales(15);
+        std::vector<std::uint32_t> abierto[15];
+        for (std::uint32_t i = 0; i < raw.sector_count; ++i) {
+            const auto* d = sec(i); const unsigned ch = d[17], sm = d[18];
+            if (!(sm & 0x04u) || ch > 14u) continue;
+            abierto[ch].push_back(i);
+            if (sm & 0x80u) { if (abierto[ch].size() > 1) canales[ch].push_back(abierto[ch]); abierto[ch].clear(); }
+        }
+        static const int K0[5] = {0, 60, 115, 98, 122}, K1[5] = {0, 0, -52, -55, -60};
+        int total = 0;
+        fs::create_directories(base);
+        for (int c = 0; c < 27; ++c) {
+            const fs::path dir = base / nat[c]; fs::create_directories(dir);
+            if (tabla[c][0] < 0) { if (FILE* f = std::fopen((dir / "LEEME.txt").string().c_str(), "wb")) { std::fputs("Sin frases en el juego: pon aqui .wav para darle frases.\r\n", f); std::fclose(f); } continue; }
+            for (int k = 0; k < tabla[c][1]; ++k) {
+                const int id = tabla[c][0] + k, b = id / 15, ch = id % 15;
+                if (std::size_t(b) >= canales[std::size_t(ch)].size()) continue;
+                std::vector<std::int16_t> pcm; int o1 = 0, o2 = 0;
+                for (std::uint32_t si : canales[std::size_t(ch)][std::size_t(b)]) {
+                    const auto* d = sec(si) + 24;
+                    for (int g = 0; g < 18; ++g) { const auto* grp = d + g * 128;
+                        for (int u = 0; u < 8; ++u) { const int h = grp[4 + u], sh = h & 15, fl = std::min((h >> 4) & 7, 4);
+                            for (int j = 0; j < 28; ++j) { const int by = grp[16 + j * 4 + (u >> 1)]; int nb = (u & 1) ? (by >> 4) : (by & 15); if (nb >= 8) nb -= 16;
+                                int v = ((nb << 12) >> sh) + ((o1 * K0[fl] + o2 * K1[fl] + 32) >> 6); v = std::clamp(v, -32768, 32767); o2 = o1; o1 = v; pcm.push_back(std::int16_t(v)); } } }
+                }
+                std::size_t fin = pcm.size(); while (fin > 0 && std::abs(int(pcm[fin - 1])) < 8) --fin; pcm.resize(std::min(pcm.size(), fin + 3780u));
+                char nm[16]; std::snprintf(nm, sizeof nm, "%02d.wav", k + 1);
+                if (FILE* f = std::fopen((dir / nm).string().c_str(), "wb")) {
+                    const std::uint32_t datos = std::uint32_t(pcm.size() * 2), rate = 37800;
+                    auto w32 = [&](std::uint32_t v) { std::fwrite(&v, 4, 1, f); }; auto w16 = [&](std::uint16_t v) { std::fwrite(&v, 2, 1, f); };
+                    std::fwrite("RIFF", 1, 4, f); w32(36 + datos); std::fwrite("WAVEfmt ", 1, 8, f); w32(16); w16(1); w16(1); w32(rate); w32(rate * 2); w16(2); w16(16);
+                    std::fwrite("data", 1, 4, f); w32(datos); std::fwrite(pcm.data(), 2, pcm.size(), f); std::fclose(f); ++total;
+                }
+            }
+        }
+        if (FILE* f = std::fopen((base / "LEEME.txt").string().c_str(), "wb")) {
+            std::fputs("AUDIOS_VS - frases de los personajes (2 jugadores / hasta 6 jugadores)\r\n"
+                       "Una carpeta por personaje (nombre = archivo del personaje: GABE, LIAN, GIRDEU... o el de personajes.txt\r\n"
+                       "para los anadidos). Dentro, archivos .wav (PCM 16 bits, mono o estereo, cualquier frecuencia), en orden alfabetico.\r\n"
+                       "Cambiar: reemplaza el .wav. Anadir: pon mas .wav. Dar frases a quien no tiene: pon .wav en su carpeta.\r\n"
+                       "Carpeta vacia o sin carpeta: las del juego original. Borrando audios_vs se vuelve a crear desde el disco.\r\n"
+                       "En el multijugador todos los PC deben tener los mismos archivos.\r\n", f);
+            std::fclose(f);
+        }
+        LOG("audios_vs: creada desde el disco (%d frases)\n", total);
+    } catch (...) { LOG("audios_vs: no se pudo crear (sin TRASH.XA)\n"); }
+}
+static int personajeDelHueco(int hueco) {
+#ifdef SF3_MULTIJUGADOR
+    std::lock_guard<std::recursive_mutex> lk(online::mtx());
+    auto& N = online::net();
+    if (N.inRoom() && hueco >= 0 && N.state().n > hueco) return int(N.state().p[hueco].skin);
+#endif
+    return hueco >= 0 && hueco < 2 ? extraRoster().vp[hueco] : -1;
+}
+static std::string carpetaVs(int rosterIdx) {
+    auto& R = extraRoster();
+    if (rosterIdx < 0 || rosterIdx >= R.mpTotal()) return {};
+    const auto& it = R.mpItems[std::size_t(rosterIdx)];
+    if (it.native < 0 && it.virt >= 0 && std::size_t(it.virt) < R.mp.size()) return R.mp[std::size_t(it.virt)].stem;
+    if (it.native >= 0 && it.native < 27) return R.kMpNative[it.native];
+    return {};
+}
+static std::uint32_t g_marAsesino = 0; static std::uint64_t g_marAsesinoCampo = 0;
+static std::uint32_t soyExtra(const char* env) { if (g_np.on && g_np.seats.size() > 2) return g_np.mySeat >= 2 ? std::uint32_t(g_np.mySeat - 1) : 0u; return env ? std::uint32_t(std::atoi(env)) : 0u; }
+
+template <class C> static std::vector<std::pair<std::uint32_t, std::uint32_t>> zonasDibujo(const C& cpu) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> z;
+    const auto r = cpu.ram();
+    auto rd = [&](std::uint32_t a) -> std::uint32_t { a &= 0x1fffffu; if (a + 4u > r.size()) return 0u; std::uint32_t v; std::memcpy(&v, r.data() + a, 4); return v; };
+    auto add = [&](std::uint32_t lo, std::uint32_t hi) { if (lo < 0x80010000u || hi > 0x80200000u || hi <= lo || hi - lo > 0x40000u) return; z.emplace_back(lo & 0x1fffffu, hi & 0x1fffffu); };
+    const std::uint32_t tam = rd(0x801219a4u);
+    for (std::uint32_t k = 0; k < 2; ++k) { const std::uint32_t b = rd(0x801221ecu + 4u * k); add(b, b + tam); }
+    for (std::uint32_t k = 0; k < 10; ++k) { const std::uint32_t l = rd(0x80123270u + 0x14u * k), o = rd(0x80123274u + 0x14u * k); if (l >= 1 && l <= 12) add(o, o + (4u << l)); }
+    for (std::uint32_t k = 0; k < 24; ++k) { const std::uint32_t l = rd(0x80125c40u + 0x14u * k), o = rd(0x80125c44u + 0x14u * k); if (l >= 1 && l <= 12) add(o, o + (4u << l)); }
+    z.emplace_back(0x142edcu, 0x142ee0u);
+    std::sort(z.begin(), z.end());
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> m;
+    for (const auto& e : z) { if (!m.empty() && e.first <= m.back().second) m.back().second = std::max(m.back().second, e.second); else m.push_back(e); }
+    return m;
+}
+
+template <class C> static std::uint32_t personajeDeIndice(const C& cpu, std::uint32_t idx) {
+    std::uint32_t c[8] = {}; std::uint32_t n = 0, nx = 0;
+    (void)cpu.read32(0x8012d79cu, c[n++]); (void)cpu.read32(0x8012dd30u, c[n++]); (void)cpu.read32(0x80768000u, nx);
+    for (std::uint32_t i = 0; i < nx && i < 6u; ++i) (void)cpu.read32(0x80768020u + 4u * i, c[n++]);
+    for (std::uint32_t i = 0; i < n; ++i) { std::uint32_t w = 0; if (c[i] && cpu.read32(c[i], w) && (w >> 16) == idx) return c[i]; }
+    return 0;
+}
+template <class C> static std::uint32_t pilaJuego(const C& cpu, std::uint32_t margen) {
+    std::uint32_t sp = cpu.state().gpr[29];
+    if ((sp & 0xfffffc00u) == 0x1f800000u) { std::uint32_t v = 0; if (cpu.read32(0x1f8003fcu, v) && (v & 0xff000000u) == 0x80000000u) sp = v; }
+    return (sp - margen) & ~7u;
+}
+
+static std::uint64_t g_lanzaTira = 0;
+static bool armasEnLinea();
+template <class W> static bool lanzaPuesto(const W& w) { return w.weapon_bank_.ok && w.weapon_bank_.by_name.count("FLAMETRK.GMD") != 0; }
+template <class B, class C, class W> static void lanzaCampo(B& bios, C& cpu, W& w, std::uint64_t campo) {
+    static nat::LanzaFuego F; static std::uint32_t dueno = 0, tick = 0; static int resto = 0; static bool hubo = false;
+    auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; }; auto r16 = [&](std::uint32_t a) { std::uint16_t v = 0; (void)cpu.read16(a, v); return int(std::int16_t(v)); };
+    auto okp = [](std::uint32_t p) { return p >= 0x80000400u && p < 0x80800000u && (p & 3u) == 0u; };
+    const std::uint32_t per = r32(0x8012d79cu), t = r32(0x80122354u); const bool puede = w.inMission() && okp(per) && lanzaPuesto(w) && !armasEnLinea();
+    if (!puede || per != dueno || t < tick) { if (hubo) w.lanzaFuera(); hubo = false; F.fuera(); dueno = puede ? per : 0u; tick = t; resto = 0; g_lanzaTira = 0; if (!puede) return; }
+    resto += int(std::min(t - tick, 4u)); tick = t;
+    const std::uint32_t T = r32(per + 0x14u), pos = r32(per + 0xcu), vida = r32(per + 0x18u), bl = r32(per + 0x20u); if (!okp(T) || !okp(pos) || !okp(vida) || !okp(bl)) return;
+    const bool tira = g_lanzaTira && campo - g_lanzaTira <= 14u && r32(bl + 0xe4u) == 25u && r16(vida + 8u) > 0;
+    {
+        static bool pasado = false; const bool vacio = r32(bl + 0xe4u) == 25u && r32(bl + 0x44u + 4u * 25u) == 0u && r16(vida + 8u) > 0;
+        if (!vacio) pasado = false; else if (!pasado && !tira) { pasado = true; const std::uint32_t q[3] = {per, 0x29u, 0u}; bios.gameCall(0x8006606cu, q, 3, pilaJuego(cpu, 0x200u), false); LOG("armas: lanzallamas vacio, arma %u\n", r32(bl + 0xe4u)); } }
+    if (!tira && !F.activo() && !hubo) { resto = 0; return; }
+    constexpr std::uint32_t kEx = 0x8076f700u; const std::uint32_t yo = std::uint32_t(r16(per + 2u)) & 0xffffu;
+    auto llama = [&](std::uint32_t f, std::initializer_list<std::uint32_t> a) { std::uint32_t q[4]{}; int n = 0; for (auto x : a) q[n++] = x; return bios.gameCall(f, q, n, pilaJuego(cpu, 0x200u), false); };
+    auto v3 = [&](std::uint32_t a) { return nat::LanzaV3{double(std::int32_t(r32(a))), double(std::int32_t(r32(a + 4u))), double(std::int32_t(r32(a + 8u)))}; };
+    nat::LanzaFuego::Juego J;
+    J.prendeSuelo = [&](std::uint32_t id, const nat::LanzaV3& p) { for (std::uint32_t c = 0; c < 3; ++c) (void)cpu.write32(kEx + 4u * c, std::uint32_t(std::int32_t(std::lround(p[c])))); (void)llama(0x80072df4u, {id, kEx, 0x800u, 2u}); return llama(0x80072d0cu, {id}) != 0u; };
+    J.quitaSuelo = [&](std::uint32_t id) { (void)llama(0x80073250u, {id}); };
+    J.apagaSuelo = [&](std::uint32_t id) { (void)llama(0x8007330cu, {id}); };
+    J.toca = [&](const nat::LanzaV3& p) { const std::uint32_t tb = r32(0x80121c00u); if (!okp(tb)) return;
+        for (std::uint32_t k = 0; k < 5; ++k) { const std::int32_t id = std::int32_t(r32(0x80138460u + 4u * k)); if (id < 0 || id > 4095 || std::uint32_t(id) == yo) continue;
+            const std::uint32_t o = r32(tb + 4u * std::uint32_t(id)); if (!okp(o)) continue; const std::uint32_t ia = r32(o + 0x1cu), q = r32(o + 0xcu); if (!okp(ia) || !okp(q) || (r32(ia) & 1u)) continue;
+            const auto c = v3(q); double d[3]; for (std::size_t i = 0; i < 3; ++i) d[i] = std::fabs(c[i] - p[i]); const double m = std::max({d[0], d[1], d[2]});
+            if (m + (d[0] + d[1] + d[2] - m) / 4.0 < 72.0) { if (envC("SF3N_LLAMALOG")) LOG("LLAMA: prende al %d (ia %08x vida %d) [campo %llu]\n", id, r32(ia), r16(r32(o + 0x18u) + 8u), (unsigned long long)campo); (void)llama(0x8007bd0cu, {std::uint32_t(id)}); } } };
+    if (tira && !F.quema) { F.enciende(); hubo = true; resto = std::max(resto, 1); } else if (!tira && F.quema) { F.apaga(J); w.lanzaPon(F); }
+    for (; resto > 0; --resto) {
+        nat::LanzaV3 boca{}, bla{}, nor{}; if (F.quema) { (void)llama(0x80065980u, {per, kEx + 0x10u}); boca = v3(kEx + 0x10u); bla = v3(T + 0x4cu); nor = v3(T + 0x6cu); }
+        F.paso(boca, bla, nor, double(r16(pos + 0x106u)), J); w.lanzaPon(F);
+        if (envC("SF3N_LLAMALOG")) { int n = 0; for (const auto& e : F.esl) n += e.vivo; const auto& e = F.esl[std::size_t((F.ind + 71) % 72)]; LOG("LLAMA paso %u campo %llu eslabones %d quema %d boca %.0f %.0f %.0f blanco %.0f %.0f %.0f normal %.0f %.0f %.0f piso %d v %.1f %.1f %.1f\n", F.paso_n, (unsigned long long)campo, n, int(F.quema), boca[0], boca[1], boca[2], bla[0], bla[1], bla[2], nor[0], nor[1], nor[2], r16(pos + 0x106u), e.v[0], e.v[1], e.v[2]); } }
+    if (!F.activo()) hubo = false; }
+
+template <class B, class C, class W> static void girFuegos(B& bios, C& cpu, W& w) {
+    static std::map<std::uint8_t, bool> puestos;
+    if (!w.inMission() || !w.girPuesto()) { puestos.clear(); return; }
+    auto llama = [&](std::uint32_t f, std::initializer_list<std::uint32_t> a) { std::uint32_t q[4]{}; int n = 0; for (auto x : a) q[n++] = x; return bios.gameCall(f, q, n, pilaJuego(cpu, 0x200u), false); };
+    if (double m[3]; w.popGirBum(m)) {
+        const std::int32_t p[3] = {std::int32_t(sf3_lround(m[0])), std::int32_t(sf3_lround(-m[1])), std::int32_t(sf3_lround(m[2]))}; for (std::uint32_t c = 0; c < 3; ++c) (void)cpu.write32(0x8076f700u + 4u * c, std::uint32_t(p[c]));
+        (void)llama(0x80072914u, {0xffffffffu, 0x8076f700u, 0x8010d684u, 0x599u}); LOG("girdeux: explota la mochila en %d %d %d\n", p[0], p[1], p[2]); }
+    const auto& L = w.girFuegos(); if (L.empty() && puestos.empty()) return;
+    constexpr std::uint32_t kEx = 0x8076f700u, kId = 0x5400u; std::set<std::uint8_t> hay;
+    for (const auto& f : L) hay.insert(f.id);
+    for (auto it = puestos.begin(); it != puestos.end();) { if (hay.count(it->first)) { ++it; continue; } (void)llama(0x80073250u, {kId | it->first}); it = puestos.erase(it); }
+
+if (static const bool ll = envC("SF3N_LLAMALOG") != nullptr; ll) { static std::uint64_t ult = 0; const std::uint64_t ahora = std::uint64_t(nat::nowSeconds()); if (ahora != ult) { ult = ahora;
+  const std::uint32_t gp = cpu.state().gpr[28]; auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; }; std::string s; int vac = 0, per = 0;
+  for (const auto& [id, enc] : puestos) { const std::uint32_t e = llama(0x80072d0cu, {kId | id}); int n = 0; for (std::uint32_t q = e ? r32(e) : 0u; q && n < 60; q = r32(q + 0x1cu)) ++n; if (!e) ++per; else if (n < 2) ++vac; char b[40]; std::snprintf(b, sizeof b, " %u:%d%s", unsigned(id), e ? n : -1, enc ? "" : "a"); s += b; }
+  LOG("LLAMAS usadas %d de 119, fuegos %zu, perdidos %d, casi vacios %d:%s\n", int(std::int16_t(r32(gp + 0xc20u) & 0xffffu)), puestos.size(), per, vac, s.c_str()); } }
+for (const auto& f : L) { auto it = puestos.find(f.id);
+if (it == puestos.end() && f.fuerza == 255) { const std::int32_t p[3] = {f.x, -f.y, f.z}; for (std::uint32_t c = 0; c < 3; ++c) (void)cpu.write32(kEx + 4u * c, std::uint32_t(p[c]));
+            (void)llama(0x80072df4u, {kId | f.id, kEx, 0x480u, 2u}); const bool cabe = llama(0x80072d0cu, {kId | f.id}) != 0; if (cabe) puestos[f.id] = true;
+            if (static int nc = 0; envC("SF3N_LLAMALOG") || (!cabe && nc++ < 20)) LOG("girdeux: fuego %u en %d %d %d: %s, hay %zu\n", unsigned(f.id), int(f.x), int(f.y), int(f.z), cabe ? "encendido" : "NO CABE", puestos.size()); }
+        else if (it != puestos.end() && it->second && f.fuerza < 255) { it->second = false; (void)llama(0x8007330cu, {kId | f.id}); } }
+}
+
+static std::uint64_t g_barraUlt = 0, g_barraBaja = 0;
+static double g_mjBajaT = -100;
+template <class B, class C, class M> static void mjAvisoBaja(B& bios, C& cpu, const M& b, std::uint64_t campo) {
+    std::string en = b.nombre, tr;
+    auto l1 = [](const std::string& t) { std::string o; for (std::size_t i = 0; i < t.size(); ++i) { const unsigned char c = (unsigned char)t[i]; if ((c == 0xc3 || c == 0xc2) && i + 1 < t.size()) { o += char(c == 0xc3 ? (unsigned char)t[i + 1] + 0x40 : (unsigned char)t[i + 1]); ++i; } else o += char(c); } return o; };
+    static const char* kEn[5] = {" eliminated", " eliminated: headshot", " eliminated: knife", " eliminated: explosion", " eliminated: gas"};
+    static const char* kEs[5] = {" eliminado", " eliminado: disparo a la cabeza", " eliminado: cuchillo", " eliminado: explosi\xc3\xb3n", " eliminado: gas"};
+    static const char* kRu[5] = {" УБИТ", " УБИТ: В ГОЛОВУ", " УБИТ: НОЖОМ", " УБИТ: ВЗРЫВОМ", " УБИТ: ГАЗОМ"};
+    const int m = std::clamp(b.modo, 0, 4);
+    if (g_idioma == "es") tr = l1(b.nombre + (b.ultima ? " fuera de combate" : kEs[m]));
+    else if (g_idioma == "ru") tr = rufont::utf8ToRu(b.nombre + (b.ultima ? " ВЫБЫЛ ИЗ БОЯ" : kRu[m]));
+    en += b.ultima ? " is out of action" : kEn[m]; en = l1(en); if (en.size() > 120) en.resize(120);
+    g_mjBajaT = nat::nowSeconds();
+    const std::uint32_t sp = pilaJuego(cpu, 0x300u); std::uint32_t tx = tr.empty() ? 0u : g_textos.colocar(cpu, tr);
+    if (!tx) { tx = sp + 0x200u; for (std::uint32_t i = 0; i <= en.size(); ++i) (void)cpu.write8(tx + i, i < en.size() ? std::uint8_t(en[i]) : 0u); }
+    const std::uint32_t a[3] = {0u, tx, 0u}; (void)bios.gameCall(0x80063870u, a, 3, sp, false);
+    const bool barra = g_barraUlt && campo < g_barraUlt + 25u; if (barra) g_barraBaja = campo;
+    LOG("MJ: baja mia: \"%s\" (modo %d, ultima vida %d), barra %s [campo %llu]\n", en.c_str(), b.modo, int(b.ultima), barra ? "si" : "no estaba abierta", (unsigned long long)campo);
+}
+template <class C> static void mjBarraBaja(C& cpu, std::uint64_t campo) {
+    std::uint32_t v = 0, h = 0, c = 0; (void)cpu.read32(0x8011746cu, v); if (v < 0x80000000u || v >= 0x80200000u) return;
+    (void)cpu.read32(v + 0x74u + 0x114u, h); (void)cpu.read32(0x8010d170u, c);
+    if (h != 0xffffffffu) g_barraUlt = campo;
+    if (g_barraBaja && (campo > g_barraBaja + 60u || campo < g_barraBaja || (h == 0xffffffffu && campo > g_barraBaja + 45u))) g_barraBaja = 0;
+    const std::uint32_t q = g_barraBaja ? std::uint32_t(140 + int(115.0 * std::fabs(std::cos(double(campo - g_barraBaja) * 3.14159265 / 10.0)))) : 0x64ff64u;
+    if (c != q) (void)cpu.write32(0x8010d170u, q);
+}
+template <class C> static sf::psx::R3000State inicioBucleVistas(const C& cpu) {
+    auto s = cpu.state();
+    std::uint32_t nv = 0; (void)cpu.read32(s.gpr[28] + 0xcu, nv); nv &= 0xffffu;
+    s.gpr[20] = nv - 1u; s.gpr[2] = (nv - 1u) << 4;
+    s.pc = 0x80014584u; s.next_pc = 0x80014588u; s.branch_pc = 0; s.branch_delay_slot = false; s.load_delay = {}; s.next_load_delay = {};
+    return s;
+}
+#define SF3_PRIM_INI 0x8076811cu
 static inline bool hookPc(std::uint32_t pc) { const auto i = (pc & 0x1ffffcu) >> 2; return (g_hook_bits[i >> 6] >> (i & 63u)) & 1u; }
 static std::uint32_t g_fade_step = 0, g_pause_wait = 0;
 
 static std::uint32_t g_weapon_pick = 0;
+static std::uint64_t g_mjModo2Hasta = 0, g_mjArmaEn = 0, g_mjCamaraHasta = 0;
+static std::uint32_t g_mjPp3c0 = 0;
+static std::uint64_t g_mjNegroIni = 0, g_mjNegroFin = 0;
+template <class W> static std::uint16_t mjBlindajeIni(W& w) { return std::uint16_t(600 * std::clamp(w.on_blindaje_.load(), 0, 200) / 100); }
+
+struct NombresArma { std::uint32_t id; const char* gmd; const char* en[4]; const char* es[4]; };
+static const NombresArma kNombresArma[] = {
+    {25, "FLAMETRK.GMD", {"Flame Thrower", "Flame Thrower taken", "Flame Thrower ammo taken", "Flame Thrower ammo maxed"}, {"Lanzallamas", "Lanzallamas recogido", "Lanzallamas: munición recogida", "Lanzallamas: máx. munición"}},
+    {26, "CHNGUN.GMD", {"Gatling Gun", "Gatling Gun taken", "Gatling Gun ammo taken", "Gatling Gun ammo maxed"}, {"Ametralladora Gatling", "Ametralladora Gatling recogida", "Gatling: munición recogida", "Gatling: máx. munición"}},
+    {29, "TASERH.GMD", {"Hand Taser", "Hand Taser taken", "Hand Taser ammo taken", "Hand Taser ammo maxed"}, {"Táser de mano", "Táser de mano recogido", "Táser de mano: carga recogida", "Táser de mano: máx. carga"}},
+    {37, "COMBATSG.GMD", {"Combat Shotgun", "Combat Shotgun taken", "Combat Shotgun ammo taken", "Combat Shotgun ammo maxed"}, {"Escopeta de combate", "Escopeta de combate recogida", "Escopeta de combate: munición recogida", "Escopeta de combate: máx. munición"}},
+    {36, "REVOLVER.GMD", {"JYG Revolver .357", "JYG Revolver .357 taken", "JYG Revolver .357 ammo taken", "JYG Revolver .357 ammo maxed"}, {"JYG Revolver .357", "JYG Revolver .357 recogido", "JYG Revolver .357: munición recogida", "JYG Revolver .357: máx. munición"}},
+    {35, "SUPERG1.GMD", {"Super-G SF1", "Super-G SF1 taken", "Super-G SF1 ammo taken", "Super-G SF1 ammo maxed"}, {"Super-G SF1", "Super-G SF1 recogido", "Super-G SF1: munición recogida", "Super-G SF1: máx. munición"}},
+};
+template <class C> static void escribeNombresArma(C& cpu, std::size_t fila, std::uint32_t grupo) {
+    const auto& W = kNombresArma[fila]; const bool es = g_idioma == "es"; std::uint32_t at = 0x8076f000u + 0x100u * std::uint32_t(fila);
+    for (std::uint32_t k = 0; k < 4; ++k) { const std::string t = es ? W.es[k] : W.en[k]; std::string l1;
+        for (std::size_t i = 0; i < t.size(); ++i) { const unsigned char c = (unsigned char)t[i]; if (c == 0xc3 && i + 1 < t.size()) { l1 += char((unsigned char)t[i + 1] + 0x40); ++i; } else l1 += char(c); }
+        for (std::size_t i = 0; i <= l1.size(); ++i) (void)cpu.write8(at + std::uint32_t(i), i < l1.size() ? std::uint8_t(l1[i]) : 0);
+        (void)cpu.write32(grupo + 4u * k, at); at += std::uint32_t(l1.size() + 1 + 3) & ~3u; } }
+
+static constexpr std::uint32_t kTablaArmas = 0x80132b70u, kNomCombate = 0x80005ac0u, kNomRevolver = 0x80005ad0u, kNomSuperG1 = 0x80005ae0u, kGrupoTexto = 0x8013c078u;
+
+static constexpr std::uint32_t kFicha36 = 0x8076f600u, kFicha35 = 0x8076f680u;
+template <class C> static void armasNuevas(C& cpu, bool q35, bool q36, bool enLinea) {
+    auto nombre = [&](std::uint32_t id) { std::string n; std::uint32_t p = 0; if (!cpu.read32(kTablaArmas + 36u * id, p) || p < 0x80000000u || p >= 0x80200000u) return n;
+        for (std::uint32_t i = 0; i < 14; ++i) { std::uint8_t c = 0; if (!cpu.read8(p + i, c) || !c) break; n += char(c); } return n; };
+    auto pon = [&](std::uint32_t a, const char* t) { for (std::uint32_t i = 0;; ++i) { (void)cpu.write8(a + i, std::uint8_t(t[i])); if (!t[i]) break; } };
+    auto copia = [&](std::uint32_t de, std::uint32_t a, std::uint32_t k0, std::uint32_t k1) { for (std::uint32_t k = k0; k < k1; ++k) { std::uint8_t v = 0; (void)cpu.read8(kTablaArmas + 36u * de + k, v); (void)cpu.write8(kTablaArmas + 36u * a + k, v); } };
+    if (const std::string n37 = nombre(37); n37 == "STRYKER.GMD" && nombre(16) == "BERELLI.GMD") {
+        pon(kNomCombate, "COMBATSG.GMD"); copia(16, 37, 0x0c, 0x1c); copia(16, 37, 0x1d, 0x24); const std::uint32_t t = kTablaArmas + 36u * 37u;
+        (void)cpu.write8(t + 0x0cu, 30); (void)cpu.write8(t + 0x0du, 30); std::uint16_t d = 0; (void)cpu.read16(t + 0x1au, d); (void)cpu.write16(t + 0x1au, std::uint16_t((d & 0xfc00u) | 150u)); (void)cpu.write32(t, kNomCombate);
+        static int n = 0; if (n++ < 6) LOG("armas: la 37 es la escopeta de combate de SF1\n"); }
+    static std::array<std::uint8_t, 36> modem = {0x3a, 0x8b, 0x1f, 0x80, 0, 0, 0, 0, 0x02, 0, 0x49, 0, 0x05, 0x05, 0, 0x20, 0x40, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x22, 0x05, 0xa1, 0xef, 0x50, 0x40, 0x30, 0};
+    const std::string n36 = nombre(36); const std::uint32_t t6 = kTablaArmas + 36u * 36u;
+    if (q36 && n36 == "MODEM.ZZZ" && nombre(4) == "FALCON.GMD") {
+        for (std::uint32_t k = 0; k < 36; ++k) (void)cpu.read8(t6 + k, modem[k]);
+        pon(kNomRevolver, "REVOLVER.GMD"); copia(4, 36, 0x0c, 0x1c); copia(4, 36, 0x1d, 0x24); (void)cpu.write32(t6 + 8u, 0u);
+        (void)cpu.write8(t6 + 0x0cu, 6); (void)cpu.write8(t6 + 0x0du, 6); (void)cpu.write8(t6 + 0x0eu, 6); (void)cpu.write8(t6 + 0x0fu, 0x0c); (void)cpu.write32(t6, kNomRevolver);
+        static int n = 0; if (n++ < 6) LOG("armas: la 36 es el revolver\n"); }
+    else if (!q36 && n36 == "REVOLVER.GMD") { for (std::uint32_t k = 0; k < 36; ++k) (void)cpu.write8(t6 + k, modem[k]); LOG("armas: la 36 vuelve a ser el modem\n"); }
+
+    static std::array<std::uint8_t, 36> camara = {0xea, 0x8a, 0x1f, 0x80, 0, 0, 0, 0, 0x02, 0, 0x47, 0, 0, 0, 0, 0x20, 0x40, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x21, 0x02, 0xa1, 0xef, 0x50, 0x40, 0x30, 0};
+    static std::uint32_t camNombre = 0x801f8aeau; const std::string n35 = nombre(35); const std::uint32_t t5 = kTablaArmas + 36u * 35u;
+    if (q35 && n35 == "SPYCAM.ZZZ" && nombre(21) == "SUPERGS.GMD") {
+        for (std::uint32_t k = 0; k < 36; ++k) (void)cpu.read8(t5 + k, camara[k]); (void)cpu.read32(t5, camNombre);
+        pon(kNomSuperG1, "SUPERG1.GMD"); copia(21, 35, 0x0c, 0x1c); copia(21, 35, 0x1d, 0x24); (void)cpu.write32(t5 + 8u, 0u);
+        (void)cpu.write16(t5 + 0x1au, 0x1019u); (void)cpu.write8(t5 + 0x1du, 2u); (void)cpu.write32(t5, kNomSuperG1);
+        static int n = 0; if (n++ < 6) LOG("armas: la 35 es la SUPER-G de SF1\n"); }
+    else if (!q35 && n35 == "SUPERG1.GMD" && camNombre) { for (std::uint32_t k = 0; k < 36; ++k) (void)cpu.write8(t5 + k, camara[k]); LOG("armas: la 35 vuelve a ser la camara\n"); }
+
+    if (!enLinea && nombre(25) == "FLAMETRK.GMD") (void)cpu.write8(kTablaArmas + 36u * 25u + 0x0du, 0x5a);
+    nat::revolverPuesto() = nombre(36) == "REVOLVER.GMD"; nat::superG1Puesta() = nombre(35) == "SUPERG1.GMD";
+
+    const std::uint32_t gr[3] = {40u, 34u, 33u}; const bool qg[3] = {enLinea, nat::revolverPuesto(), nat::superG1Puesta()};
+    for (std::uint32_t i = 0; i < 3; ++i) { const std::uint32_t g = kGrupoTexto + 16u * gr[i], fila = 3u + i, f = 0x8076f000u + 0x100u * fila; std::uint32_t p = 0; (void)cpu.read32(g, p);
+        if (qg[i] && p >= 0x80180000u && p < 0x80200000u) { for (std::uint32_t k = 0; k < 4; ++k) { std::uint32_t v = 0; (void)cpu.read32(g + 4u * k, v); (void)cpu.write32(f + 0xf0u + 4u * k, v); } escribeNombresArma(cpu, fila, g); }
+        else if (!qg[i] && p == f) { std::uint32_t v0 = 0; (void)cpu.read32(f + 0xf0u, v0); if (v0 >= 0x80180000u && v0 < 0x80200000u) for (std::uint32_t k = 0; k < 4; ++k) { std::uint32_t v = 0; (void)cpu.read32(f + 0xf0u + 4u * k, v); (void)cpu.write32(g + 4u * k, v); } } } }
+
+struct ArmasPide { bool q35 = false, q36 = false, camara = false, explosivos = false, prismaticos = false; };
+template <class C, class W> static ArmasPide armasPide(C& cpu, W& w) {
+    static int ult = -1; static ArmasPide m; std::uint16_t cur = 0xffffu; (void)cpu.read16(0x8012e2c4u, cur);
+    if (int(cur) != ult) { const auto nn = w.debugMissionNames(); if (nn.size() > 19u) { ult = int(cur); m = {}; const std::string n = "," + (cur < nn.size() ? nn[cur] : std::string("?")) + ",";
+        auto en = [&](const char* l) { return std::string(l).find(n) != std::string::npos; };
+        m.camara = en(",AFGHAN2,MCAVES,RIDGE,SNOWCAMP,TRIAGE1,TRIAGE2,"); m.explosivos = en(",AFGHAN2,AFGHAN3,AFRICA1,AFRICA2,LONDON1,LONDON2,"); m.prismaticos = en(",JUNGLE,JUNGLE3,"); } }
+    ArmasPide r = m; if (!w.weapon_bank_.ok || cur >= 19u || w.twoPlayerMode()) return r;
+    std::uint32_t tiene = 0; (void)cpu.read32(0x8012d7dcu, tiene); const bool t = w.cheat_weapons_.load();
+    r.q35 = !m.camara && w.weapon_bank_.by_name.count("SUPERG1.GMD") && (t || (nat::superG1Puesta() && (tiene >> 3 & 1u)));
+    r.q36 = w.weapon_bank_.by_name.count("REVOLVER.GMD") && (t || (nat::revolverPuesto() && (tiene >> 4 & 1u)));
+    return r; }
+template <class C, class W> static void armasFichas(C& cpu, W& w) {
+    struct F { std::uint32_t id, en, de; const char* mano; const char* suelo; std::int32_t caja[7]; };
+    static const F fs[2] = {{36u, kFicha36, 4u, "REVOLVER.GMD", "XEVOLVER.GMD", {-15, -2, -24, 0, 15, 99, 8}}, {35u, kFicha35, 21u, "SUPERG1.GMD", "XUPERG1.GMD", {-2, -16, -14, 0, 2, 68, 7}}};
+    for (const auto& f : fs) { if (f.id == 36u ? !nat::revolverPuesto() : !nat::superG1Puesta()) continue; std::uint32_t p = 0, q = 0; (void)cpu.read32(kTablaArmas + 36u * f.id + 4u, p); (void)cpu.read32(kTablaArmas + 36u * f.de + 4u, q);
+        if (p == 0 && q >= 0x80100000u && q < 0x80200000u) { for (std::uint32_t k = 0; k < 0x78u; k += 4u) { std::uint32_t v = 0; (void)cpu.read32(q + k, v); (void)cpu.write32(f.en + k, k < 28u ? std::uint32_t(f.caja[k / 4u]) : v); }
+            const auto a = w.weapon_bank_.models[w.weapon_bank_.by_name.at(f.mano)].addr, b = w.weapon_bank_.models[w.weapon_bank_.by_name.at(f.suelo)].addr;
+            (void)cpu.write32(f.en + 0x20u, a); (void)cpu.write32(f.en + 0x24u, b); (void)cpu.write32(kTablaArmas + 36u * f.id + 4u, f.en); LOG("armas: ficha propia de la %u (%08x)\n", f.id, a); }
+        else if (static std::uint32_t visto[2] = {}; p != f.en && p >= 0x80100000u && visto[f.id - 35u] != p) { visto[f.id - 35u] = p; std::int32_t c[8]; for (std::uint32_t k = 0; k < 8; ++k) { std::uint32_t v = 0; (void)cpu.read32(p + 4u * k, v); c[k] = std::int32_t(v); }
+            LOG("armas: ficha del juego de la %u: caja %d %d %d %d %d %d %d %d\n", f.id, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]); } } }
+static std::uint32_t g_miraNoct = 0;
+
+template <class C> static void apagaMiraNocturna(C& cpu, std::uint32_t base) { const std::uint32_t b = base + 0xc60u; std::uint32_t av = 0; (void)cpu.read32(base + 0x34u, av);
+    const int p = std::clamp(int(std::int32_t(av)), 0, 12), x0 = -115 * p / 12, x1 = 116 * p / 12, y0 = -45 * p / 12, y1 = 46 * p / 12, X = 200, Y = 140;
+    auto pieza = [&](std::uint32_t a, std::uint32_t n) { for (std::uint32_t k = 0; k < n; ++k) (void)cpu.write32(a + 0x10u + 4u * k, 0x04000400u); };
+    auto marco = [&](std::uint32_t i, int l, int t, int r, int d) { const std::uint32_t a = b + 0x3ccu + 0x20u * i + 0x10u; const int q[4][2] = {{l, t}, {r, t}, {l, d}, {r, d}};
+        for (std::uint32_t k = 0; k < 4; ++k) (void)cpu.write32(a + 4u * k, (std::uint32_t(q[k][0]) & 0xffffu) | std::uint32_t(q[k][1]) << 16); };
+    for (std::uint32_t i = 4; i < 26; ++i) pieza(b + 0x3ccu + 0x20u * i, 4); for (std::uint32_t i = 0; i < 2; ++i) pieza(b + 0x70cu + 0x1cu * i, 3); for (std::uint32_t i = 0; i < 21; ++i) pieza(b + 0x6cu + 0x18u * i, 2);
+    if (std::int32_t(av) <= 0) { for (std::uint32_t i = 0; i < 4; ++i) pieza(b + 0x3ccu + 0x20u * i, 4); return; }
+    marco(0, -X, -Y, X, y0); marco(1, -X, y1, X, Y); marco(2, -X, y0, x0, y1); marco(3, x1, y0, X, y1); }
+static bool armasEnLinea() {
+#ifdef SF3_MULTIJUGADOR
+    if (g_mjOn || g_mjPartida) return true;
+    std::lock_guard<std::recursive_mutex> lk(online::mtx()); return online::net().inRoom();
+#else
+    return false;
+#endif
+}
+
+struct SaltoEscopeta { std::uint32_t pc; int arma, num; std::uint32_t op, id = 37u; };
+static constexpr SaltoEscopeta kSaltosEscopeta[] = {{0x80041cf4u, 17, 2, 0x12220006u}, {0x80066874u, 3, 2, 0x14620005u}, {0x80066a74u, 17, 2, 0x1222000au}, {0x80066c24u, 17, 2, 0x1222001au},
+    {0x80066d5cu, 17, 2, 0x16220004u}, {0x80070380u, 16, 2, 0x1202002eu}, {0x800714a4u, 18, 2, 0x124201e5u}, {0x80070344u, 16, 2, 0x12020009u, 35u}, {0x80079284u, 3, 2, 0x10620009u, 35u},
+    {0x800497f8u, 3, 2, 0x0002102bu, 35u}};
+static constexpr std::uint8_t kSinCargador[3][3] = {{16, 25, 25}, {17, 12, 24}, {19, 10, 20}};
+
+template <class C> static void mjReglasMemoria(C& cpu, bool on, std::uint16_t tope) {
+    for (const auto& q : kSinCargador) { const std::uint32_t a = 0x80132b70u + 36u * q[0] + 0xcu; std::uint8_t v = 0; if (!cpu.read8(a, v)) continue;
+        if (on && v == q[1]) (void)cpu.write8(a, q[2]); else if (!on && v == q[2]) (void)cpu.write8(a, q[1]); }
+    static std::uint16_t puesto = 600; const std::uint16_t quiere = on ? tope : std::uint16_t(600);
+    static constexpr std::uint32_t kTope[5][2] = {{0x800aeb00u, 0x2842u}, {0x800af040u, 0x2842u}, {0x800af070u, 0x2402u}, {0x800af088u, 0x2402u}, {0x800af098u, 0x2403u}};
+    int n = 0; for (const auto& k : kTope) { std::uint16_t v = 0, op = 0; if (!cpu.read16(k[0], v) || !cpu.read16(k[0] + 2u, op) || op != k[1] || (v != 600 && v != puesto) || v == quiere) continue; (void)cpu.write16(k[0], quiere); ++n; }
+    if (n) LOG("MJ: maximo de blindaje de los chalecos: %u (%d sitios)\n", unsigned(quiere), n);
+    puesto = quiere;
+    std::uint16_t sv = 0, sh = 0; if (cpu.read16(0x8005af30u, sv) && cpu.read16(0x8005af32u, sh) && sh == 0x0007u && (sv == 0x1043u || sv == 0x1083u)) { const std::uint16_t s2 = quiere > 600 ? 0x1083u : 0x1043u; if (sv != s2) (void)cpu.write16(0x8005af30u, s2); }
+}
+
+struct MjMun { int dentro = 0, reserva = 0, caja = 0, tope = 0; bool todoDentro = false; };
+template <class C> static MjMun mjMunicion(const C& cpu, std::uint32_t id, bool especial) {
+    std::uint8_t cabe = 0, gasta = 0, n = 0; const std::uint32_t t = 0x80132b70u + 36u * id; (void)cpu.read8(t + 0xcu, cabe); (void)cpu.read8(t + 0xdu, gasta); (void)cpu.read8(t + 0xfu, n); n &= 7u;
+    switch (id) {
+        case 16: return {9, 0, 9, 25, true};
+        case 37: return {9, 0, 9, 30, true};
+        case 17: return {12, 0, 6, 24, true};
+        case 19: return {10, 0, 10, 20, true};
+        case 18: case 24: return {3, 0, 3, 6, true};
+        case 27: return {3, 0, 3, 5, true};
+        case 31: case 32: return {3, 0, 2, 5, true};
+        case 30: return {1, 0, 0, 1, true};
+        default: break; }
+    if (!cabe || !gasta) return {int(cabe), 0, 0, int(cabe), true};
+    if (!n) return {int(cabe), 0, int(cabe), int(cabe), true};
+    return {int(cabe), especial ? 0 : int(cabe), especial ? int(cabe) : 3 * int(cabe), int(n) * int(cabe), false};
+}
+template <class C> static void mjPonMun(C& cpu, std::uint32_t id, int dentro, int reserva) { (void)cpu.write16(0x8012D7E0u + 4u * id, std::uint16_t(reserva)); (void)cpu.write16(0x8012D7E2u + 4u * id, std::uint16_t(dentro)); }
+template <class C> static bool mjMunLlena(const C& cpu, std::uint32_t id, bool especial) {
+    const MjMun m = mjMunicion(cpu, id, especial); if (m.caja <= 0) return true; std::uint16_t r = 0, d = 0; (void)cpu.read16(0x8012D7E0u + 4u * id, r); (void)cpu.read16(0x8012D7E2u + 4u * id, d);
+    return (m.todoDentro ? int(d) : int(r)) >= m.tope; }
+template <class C> static std::uint64_t mjInventario(const C& cpu) { std::uint64_t inv = 0; for (std::uint32_t k = 0; k < 3; ++k) { std::uint16_t v = 0; (void)cpu.read16(0x8012D7D8u + 2u * k, v); inv |= std::uint64_t(v) << (16u * k); } return inv; }
+
+template <class C, class W> static int mjArmasSala(C& cpu, W& w, bool llenar) {
+    std::uint64_t ids = 0, gob = 0, esp = 0; w.armasJuego(ids, gob, esp); if (llenar) ids &= ~esp;
+    std::uint64_t inv = 0; for (std::uint32_t k = 0; k < 3; ++k) { std::uint16_t v = 0; (void)cpu.read16(0x8012D7D8u + 2u * k, v); inv |= std::uint64_t(v) << (16u * k); }
+    const std::uint64_t nuevo = llenar ? ((inv & ~gob) | ids) : (inv & ~(gob & ~ids));
+    if (nuevo != inv) for (std::uint32_t k = 0; k < 3; ++k) (void)cpu.write16(0x8012D7D8u + 2u * k, std::uint16_t(nuevo >> (16u * k)));
+    if (llenar) for (std::uint32_t id = 1; id < 40; ++id) if (esp >> id & 1ull) (void)cpu.write32(0x8012D7E0u + 4u * id, 0u);
+    if (llenar) for (std::uint32_t id = 1; id < 48; ++id) if (ids >> id & 1ull) {
+        MjMun mm = mjMunicion(cpu, id, false); if (id == 36u && w.lmsPartida()) mm.reserva = W::kGirReservaIni; mjPonMun(cpu, id, mm.dentro, mm.reserva); }
+    std::uint8_t cur = 0; (void)cpu.read8(0x8012D880u, cur);
+    if (cur < 48 && (gob >> cur & 1ull) && !(ids >> cur & 1ull)) {
+        for (std::uint32_t id = 1; id < 48; ++id) if ((nuevo >> id & 1ull) && (ids >> id & 1ull) && id != 30u) return int(id);
+        return 30; }
+    return -1;
+}
+
+static constexpr std::uint32_t kTxtEspecial = 0x80005a80u;
+static std::map<int, int> g_mjEspecial;
+static std::set<int> g_mjEspObj;
+
+static std::set<int> g_mjMunObj;
+static std::uint16_t g_mjMunAntes[48][2]{}; static bool g_mjMunHud = false;
+static constexpr std::uint32_t kTxtMunicion = 0x80005aa0u;
+static std::uint64_t g_mjEmpujaEn = 0, g_mjAturdeOtra = 0; static double g_mjEmpujaDe[3] = {0, 0, 0}; static std::uint64_t g_mjEmpujado = 0;
+template <class C> static int mjCajaEspecial(C& cpu, std::uint32_t in, const std::set<int>& cuales = g_mjEspObj) {
+    if (in < 0x80000000u || in >= 0x801ffff0u) return -1;
+    std::uint16_t ob = 0xffff; std::uint32_t n = 0, tb = 0; std::uint8_t ty = 0;
+    (void)cpu.read16(in + 2u, ob); (void)cpu.read32(0x801222b4u, n); (void)cpu.read32(0x80121bfcu, tb);
+    if (ob >= n || tb < 0x80000000u || tb >= 0x80200000u) return -1;
+    (void)cpu.read8(tb + ob * 76u + 0x2au, ty);
+    return ty == 0x48u && cuales.count(int(ob)) ? int(ob) : -1;
+}
+
+static std::map<int, int> g_mjEspSuelta;
+template <class W> static std::uint8_t mjEspecialSuelta(W& w, int ob, int vez) {
+    std::uint64_t ids = 0, gob = 0, esp = 0; w.armasJuego(ids, gob, esp); std::vector<int> v; for (int id = 1; id < 40; ++id) if (esp >> id & 1ull) v.push_back(id);
+    if (v.empty()) return 0u; std::uint32_t h = 0;
+#ifdef SF3_MULTIJUGADOR
+    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); const auto& s = online::net().state(); h = s.host ^ std::uint32_t(s.start) * 0x9e3779b1u; }
+#endif
+h ^= std::uint32_t(ob) * 0x85ebca6bu; h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 13; h *= 0x297a2d39u; h ^= h >> 16;
+    return std::uint8_t(v[(h % v.size() + std::size_t(vez)) % v.size()]); }
+template <class C, class W> static std::uint8_t mjSorteaEspecial(C& cpu, W& w, int ob) {
+    std::uint64_t ids = 0, gob = 0, esp = 0, inv = 0; w.armasJuego(ids, gob, esp);
+    for (std::uint32_t k = 0; k < 3; ++k) { std::uint16_t v = 0; (void)cpu.read16(0x8012D7D8u + 2u * k, v); inv |= std::uint64_t(v) << (16u * k); }
+    if (!esp) { g_mjEspecial.erase(ob); return 0x40u; }
+    const std::uint64_t bolsa = (esp & ~inv) ? (esp & ~inv) : esp;
+    if (const auto it = g_mjEspecial.find(ob); it != g_mjEspecial.end() && (bolsa >> it->second & 1ull)) return std::uint8_t(it->second);
+    std::vector<int> v; for (int id = 1; id < 48; ++id) if (bolsa >> id & 1ull) v.push_back(id);
+    static std::mt19937 azar{std::random_device{}()};
+    const int id = v[std::uniform_int_distribution<std::size_t>(0, v.size() - 1)(azar)]; g_mjEspecial[ob] = id;
+    LOG("MJ: caja especial %d: sorteada el arma %d (de %zu)\n", ob, id, v.size()); return std::uint8_t(id);
+}
+template <class C, class W> static std::uint8_t mjArmaMunicion(C& cpu, W& w, bool* todasLlenas = nullptr) {
+    std::uint64_t ids = 0, gob = 0, esp = 0; w.armasJuego(ids, gob, esp); const std::uint64_t mias = mjInventario(cpu) & gob;
+    std::uint8_t cur = 0; (void)cpu.read8(0x8012D880u, cur); int una = 0, falta = 0;
+    for (std::uint32_t id = 1; id < 40; ++id) { if (!(mias >> id & 1ull) || mjMunicion(cpu, id, false).caja <= 0) continue;
+        if (!una || id == cur) una = int(id); if (!mjMunLlena(cpu, id, esp >> id & 1ull) && (!falta || id == cur)) falta = int(id); }
+    if (todasLlenas) *todasLlenas = !falta;
+    return std::uint8_t(falta ? falta : una);
+}
+template <class C, class W> static void mjTrasCoger(C& cpu, W& w, std::uint32_t arma, int ob, bool nueva) {
+    std::uint64_t ids = 0, gob = 0, esp = 0; w.armasJuego(ids, gob, esp); const bool caja = g_mjMunObj.count(ob) != 0; const std::uint64_t mias = mjInventario(cpu) & gob;
+    std::string t;
+    for (std::uint32_t id = 1; id < 40; ++id) { if (!(mias >> id & 1ull) || (!caja && id != arma)) continue;
+        const MjMun m = mjMunicion(cpu, id, esp >> id & 1ull); int d = g_mjMunAntes[id][1], r = g_mjMunAntes[id][0];
+        if (nueva && id == arma && !caja) { d = std::max(d, m.dentro); r = std::max(r, m.reserva); }
+        else if (m.todoDentro) d = std::max(d, std::min(d + m.caja, m.tope)); else r = std::max(r, std::min(r + m.caja, m.tope));
+        mjPonMun(cpu, id, d, r); char b[48]; std::snprintf(b, sizeof b, " %u:%d+%d", id, d, r); t += b; }
+    g_mjMunHud = true; LOG("MJ: municion de %s %d (arma %u%s):%s\n", caja ? "la caja de municion" : g_mjEspObj.count(ob) ? "la caja especial" : "el objeto", ob, arma, nueva ? ", nueva" : "", t.c_str());
+}
+static bool g_mjColocado = false; static std::uint64_t g_mjTapaDesde = 0;
+static int g_mjPartidaNum = 0; static bool g_mjArmasPuestas = false;
+static bool g_mjPonerSalida = false, g_mjEnSitio = false; static bool g_mjPonerYa = false; static std::uint64_t g_mjOjoEn = 0, g_mjDiagOjoHasta = 0, g_mjOjoFijoHasta = 0; static int g_mjReapFase = 0; static std::uint64_t g_mjReapCampo = 0;
+static std::vector<std::tuple<std::uint64_t, std::uint64_t, std::uint16_t>> g_padInyecta;
 
 static std::uint32_t g_radar_blip = 0;
 static double g_radar_exact[2] = {0, 0};
@@ -159,6 +1171,7 @@ static std::uint64_t g_radar_field = 0;
 static std::uint32_t g_camupd_in = 0;
 
 static constexpr std::uint32_t kDbgTramp = 0x80004000u, kDbgTrampRet = kDbgTramp + 4u * 19u;
+static bool g_injActive = false;
 
 static constexpr std::uint32_t kOnTramp = 0x80004100u, kOnTrampRet = kOnTramp + 4u * 16u;
 
@@ -167,6 +1180,21 @@ static constexpr std::uint32_t kDbgFrameEnd = 0x8002a250u;
 static std::uint32_t g_cam_dir = 0;
 static std::uint16_t g_pad_pressed = 0;
 static std::uint64_t g_aim_path_field = 0;
+
+template <class C> static bool relativoAlBlanco(C& cpu, std::uint32_t per, double p[3]) {
+    std::uint32_t pp = 0; if (per < 0x80000000u || per >= 0x80800000u || !cpu.read32(per + 0xcu, pp) || pp < 0x80000000u || pp >= 0x80800000u) return false;
+    for (int i = 0; i < 3; ++i) { std::uint32_t v = 0; (void)cpu.read32(pp + 4u * std::uint32_t(i), v); p[i] -= double(std::int32_t(v)); }
+    return true;
+}
+template <class C> static void sangreAlCuerpo(C& cpu, std::uint32_t per, double p[3], double maxD = 14.0) {
+    auto r = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; }; auto ok = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+    if (!ok(per)) return; const std::uint32_t m8 = r(per + 8u), m18 = ok(m8) ? r(m8 + 0x18u) : 0u; if (!ok(m18)) return;
+    double mejor = 1e18, b[3] = {0, 0, 0};
+    for (std::uint32_t k = 0; k < 15u; ++k) { const std::uint32_t mv = r(m18 + 4u * k); if (!ok(mv)) continue;
+        const double q[3] = {double(std::int32_t(r(mv + 0x14u))), -double(std::int32_t(r(mv + 0x18u))), double(std::int32_t(r(mv + 0x1cu)))};
+        const double d = std::hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]); if (d < mejor) { mejor = d; b[0] = q[0]; b[1] = q[1]; b[2] = q[2]; } }
+    if (mejor > maxD && mejor < 1e17) for (int i = 0; i < 3; ++i) p[i] = b[i] + (p[i] - b[i]) * maxD / mejor;
+}
 static inline void addHook(std::uint32_t pc) { if (!pc) return; const auto i = (pc & 0x1ffffcu) >> 2; g_hook_bits[i >> 6] |= 1ull << (i & 63u); }
 static void findFxOverlay(std::span<const std::byte> ram) {
     static const std::uint32_t pat[] = {0x8c860004u, 0x8c870000u, 0x00063022u, 0x00063400u, 0x30e7ffffu, 0x00e63825u, 0x48870000u};
@@ -210,6 +1238,8 @@ public:
     std::uint64_t dma_reads{};
     bool writeDmaWord(std::uint32_t value) noexcept override { gp0(value); return true; }
     void toggleField() { field_ = !field_; }
+    std::uint32_t dmaDir() const noexcept { return dma_dir_; } bool fieldBit() const noexcept { return field_; }
+    void setDmaDir(std::uint32_t d, bool f) noexcept { dma_dir_ = d; field_ = f; }
     bool idle() const noexcept { return remaining_ == 0; }
 
     struct Pic { std::uint16_t x = 0, y = 0, w = 0, h = 0; const std::vector<std::uint16_t>* px = nullptr; };
@@ -227,6 +1257,8 @@ public:
     }
     void showMenuPic() { putImage(menu_clut_); putImage(menu_pic_); }
     template <class F> void state(F&& f) {
+
+        if (!g_port_estado_sin_pintar) { soft.flush_why = "estado"; soft.flushDeferred(); soft.flush_why = "fuera"; }
         soft.state(f);
         f(dma_dir_); f(remaining_); f(image_words_); f(pending_cmd_); f(field_);
         f(display_flips); f(disp_x); f(disp_y); f(display_mode); f(display_on);
@@ -258,7 +1290,7 @@ public:
         else if (cmd == 0xe5) { off_w_ = w; xr_e5_cur_ = w; }
         else if (cmd == 0xe4) {
             const int x1 = int(w & 0x3ff), y1 = int((w >> 10) & 0x1ff);
-            static const bool noFix = std::getenv("SF3N_SIN_MIRA_RAYOSX") != nullptr;
+            static const bool noFix = envC("SF3N_SIN_MIRA_RAYOSX") != nullptr;
 
             if (!noFix && (off_w_ & 0xffffffu) == 0 && area_x0_ + x1 == 383 && (area_y0_ + y1 == 719 || area_y0_ + y1 == 239) && x1 - area_x0_ < 200 && y1 - area_y0_ < 120) {
                 static const int adjX = BootWindow::xrayCfg("rayosx_ajuste_x", "SF3N_RAYOSX_X", 0), adjY = BootWindow::xrayCfg("rayosx_ajuste_y", "SF3N_RAYOSX_Y", 0);
@@ -317,8 +1349,8 @@ public:
 
     std::vector<std::vector<std::uint32_t>> hud_building_;
     bool seen_world_ = false;
-    const bool no_dedup_ = std::getenv("SF3N_HUD_SIN_DEDUP") != nullptr;
-    const bool dedup_log_ = std::getenv("SF3N_HUDDUPLOG") != nullptr;
+    const bool no_dedup_ = envC("SF3N_HUD_SIN_DEDUP") != nullptr;
+    const bool dedup_log_ = envC("SF3N_HUDDUPLOG") != nullptr;
     void closeSegment() {
         if (segs_.empty()) return;
         auto& seg = segs_.back();
@@ -336,19 +1368,20 @@ public:
             const bool small = ax0 >= 0 && ax1 > ax0 && ay1 > ay0 && ax1 - ax0 < 200 && ay1 - ay0 < 120 && polys >= 10;
             const bool au300 = small && ax0 + ax1 == 383 && (ay0 + ay1 == 239 || ay0 + ay1 == 719);
             if (small && !au300) { static int n = 0; if (n++ < 20 && g_log) std::fprintf(g_log, "gpu: pasada de area pequena %d,%d-%d,%d (%d poligonos) sin tratar\n", ax0, ay0, ax1, ay1, polys); }
-            if (au300 && !std::getenv("SF3N_SIN_MIRA_NATIVA")) {
+            if (au300 && !envC("SF3N_SIN_MIRA_NATIVA")) {
                 auto& sp = nat::scopePic();
                 {
                     std::lock_guard<std::mutex> lk(sp.m);
                     sp.w = ax1 - ax0 + 1; sp.h = ay1 - ay0 + 1; sp.x = ax0; sp.y = ay0 % 240;
                     sp.pix.resize(std::size_t(sp.w) * std::size_t(sp.h));
                     for (int y = 0; y < sp.h; ++y) for (int x = 0; x < sp.w; ++x) {
+                        if (x == 0 && y == 0) { soft.flush_why = "mira"; soft.flushDeferred(); soft.flush_why = "fuera"; }
                         const std::uint16_t v = soft.vram[std::size_t(((ay0 + y) & 511) * 1024 + ((ax0 + x) & 1023))];
                         sp.pix[std::size_t(y) * std::size_t(sp.w) + std::size_t(x)] = v ? v : 0x8000u;
                     }
                     sp.pk.assign(seg.begin(), seg.end());
                     sp.actor = on_scope ? on_scope(seg) : std::vector<std::uint8_t>{};
-                    if (static int dv = std::getenv("SF3N_RAYOSX_VRAMDUMP") ? std::atoi(std::getenv("SF3N_RAYOSX_VRAMDUMP")) : -1; dv >= 0 && int(sp.seq) == dv) {
+                    if (static int dv = envC("SF3N_RAYOSX_VRAMDUMP") ? std::atoi(envC("SF3N_RAYOSX_VRAMDUMP")) : -1; dv >= 0 && int(sp.seq) == dv) {
                         if (FILE* f = std::fopen("vram_rayosx.bin", "wb")) { std::fwrite(soft.vram.data(), 2, soft.vram.size(), f); std::fclose(f); }
                         if (FILE* f = std::fopen("pk_rayosx.txt", "w")) { for (const auto& q : seg) { for (auto w : q) std::fprintf(f, "%08x ", w); std::fprintf(f, "\n"); } std::fclose(f); }
                     }
@@ -360,23 +1393,33 @@ public:
                 return;
             }
         }
-        if (static const bool sl = std::getenv("SF3N_SEGLOG") != nullptr; sl) {
+        if (static const bool sl = envC("SF3N_SEGLOG") != nullptr; sl) {
+            { int e3x = -1, e3y = -1, e4x = -1; for (const auto& p : seg) { const auto c = p[0] >> 24; if (c == 0xe3) { e3x = int(p[0] & 0x3ff); e3y = int((p[0] >> 10) & 0x1ff); } else if (c == 0xe4) e4x = int(p[0] & 0x3ff); } std::fprintf(stderr, "SEG area %d,%d..%d ", e3x, e3y, e4x); }
             std::fprintf(stderr, "SEG %zu gt %d:", seg.size(), gt);
             int shown = 0;
             for (const auto& p : seg) { const auto c = p[0] >> 24; if ((c >= 0x60 && c < 0x80) || (c >= 0x20 && c < 0x30) || c == 0xe1 || c == 0x02) { if (shown++ < 14) { std::fprintf(stderr, " [%08x", p[0]); for (std::size_t k = 1; k < p.size() && k < 3; ++k) std::fprintf(stderr, " %08x", p[k]); std::fprintf(stderr, "]"); } } }
             std::fprintf(stderr, "\n");
         }
 
-        static const bool trasBorrado = std::getenv("SF3N_MUNDO_SOLO_30") == nullptr;
+        static const bool trasBorrado = envC("SF3N_MUNDO_SOLO_30") == nullptr;
         bool clearSeg = false;
         for (const auto& p : seg) if ((p[0] >> 24) == 0x02 && p.size() >= 3 && (p[2] & 0xffff) >= 256 && (p[2] >> 16) >= 200) clearSeg = true;
         const bool mundoTras = trasBorrado && gt >= 1 && gt < 30 && after_clear_;
         after_clear_ = clearSeg ? true : (gt >= 1 ? false : after_clear_);
-        if (gt >= 30 && relaxed_flip_ == display_flips) { hud_building_.clear(); auto keep = std::move(seg); segs_.clear(); if (on_world) on_world(keep); return; }
+
+        const bool dosV = two_views && two_views();
+        int areaX = -1; if (dosV) for (const auto& p : seg) if ((p[0] >> 24) == 0xe3) { areaX = int(p[0] & 0x3ff); break; }
+        if (dosV && (gt >= 30 || (gt >= 1 && gt < 30 && after_clear_)) && areaX >= 0 && areaX < 160) {
+            if (on_world) on_world(seg);
+            seen_world_ = true; world_seen_flip_ = display_flips; after_clear_ = false; segs_.clear(); return;
+        }
+        if (gt >= 30 && relaxed_flip_ == display_flips) { if (!dosV) hud_building_.clear();   auto keep = std::move(seg); segs_.clear(); if (on_world) on_world(keep); return; }
         if (mundoTras) relaxed_flip_ = display_flips;
         if (gt >= 30 || mundoTras) {
             if (on_world) on_world(seg);
-            if (seen_world_) {
+
+            const bool secondWorld = !dosV && seen_world_ && hud_building_.empty() && world_seen_flip_ == display_flips;
+            if (seen_world_ && !secondWorld) {
 
                 if (!no_dedup_) {
                     std::set<std::vector<std::uint32_t>> seenp;
@@ -395,7 +1438,19 @@ public:
                     if (dups && dedup_log_) std::fprintf(stderr, "HUDDUP seq %llu quitados %zu de %zu\n", (unsigned long long)hud_sequence, dups, n0);
                 }
                 hud.swap(hud_building_); hud_valid = true; ++hud_sequence;
-                if (std::getenv("SF3N_HUDLOG") && hud_sequence % 7 == 0) { int sp = 0, fl = 0; for (auto& p : hud) { auto c = p[0] >> 24; if (c >= 0x60 && c < 0x80) ++sp; if (c >= 0x20 && c < 0x60) ++fl; } std::fprintf(stderr, "HUD %llu sprites=%d otros=%d total=%zu\n", (unsigned long long)hud_sequence, sp, fl, hud.size()); }
+                if (static const bool hm = envC("SF3N_PORT_HUDMITADES") != nullptr; hm) {
+                    int iz = 0, de = 0, ofx = 0; for (const auto& p : hud) { const auto c = p[0] >> 24; if (c == 0xe5) { ofx = int(std::int32_t(p[0] << 21) >> 21); continue; } if (c < 0x20 || c >= 0x80 || p.size() < 2) continue; const int x = ofx + int(std::int16_t(std::uint16_t((p[1] & 0x7ff) << 5)) >> 5); (x >= 192 ? de : iz)++; }
+                    std::fprintf(stderr, "HUDMITADES seq %llu flip %llu izq %d der %d\n", (unsigned long long)hud_sequence, (unsigned long long)display_flips, iz, de);
+                    if (static int nd = 0; envC("SF3N_PORT_HUDMITADES")[0] == '2' && nd++ < 12) {
+                        int ox = 0;
+                        for (const auto& p : hud) { const auto c = p[0] >> 24; if (c == 0xe5) ox = int(std::int32_t(p[0] << 21) >> 21);
+                            std::fprintf(stderr, " %02x", unsigned(c));
+                            if (c >= 0x20 && c < 0x80 && p.size() >= 2) std::fprintf(stderr, "@%d,%d", ox + (int(std::int16_t(std::uint16_t((p[1] & 0x7ff) << 5)) >> 5)), int(std::int16_t(std::uint16_t(((p[1] >> 16) & 0x7ff) << 5)) >> 5));
+                            if (c >= 0xe1 && c <= 0xe6) std::fprintf(stderr, "=%06x", unsigned(p[0] & 0xffffff)); }
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+                if (envC("SF3N_HUDLOG") && hud_sequence % 7 == 0) { int sp = 0, fl = 0; for (auto& p : hud) { auto c = p[0] >> 24; if (c >= 0x60 && c < 0x80) ++sp; if (c >= 0x20 && c < 0x60) ++fl; } std::fprintf(stderr, "HUD %llu sprites=%d otros=%d total=%zu\n", (unsigned long long)hud_sequence, sp, fl, hud.size()); }
             }
             hud_building_.clear();
             seen_world_ = true;
@@ -410,14 +1465,34 @@ public:
     std::uint64_t relaxed_flip_ = ~0ull; bool after_clear_ = false;
     void publishFrame() {
 
-        static const bool salaVale = std::getenv("SF3N_HUD_SOLO_MUNDO") == nullptr;
+        static const bool salaVale = envC("SF3N_HUD_SOLO_MUNDO") == nullptr;
         const bool salas = salaVale && room_seen_flip_ != ~0ull && display_flips <= room_seen_flip_ + 2;
         if (display_flips > world_seen_flip_ + 4 && !salas) { hud_valid = false; seen_world_ = false; hud_building_.clear(); }
         else if (display_flips > world_seen_flip_ + 4) hud_building_.clear();
     }
 
+    std::function<bool()> want_defer;
+    std::function<bool()> two_views;
+    bool frame_decided_ = false;
+    int defer_cooldown_ = 0, plain_frames_ = 0;
+    void endFrameDefer() {
+        const bool was = soft.defer;
+        soft.dropDeferred(); soft.defer = false; frame_decided_ = false;
+
+        if (was) plain_frames_ = 0; else if (++plain_frames_ >= 2) soft.clearStale();
+        if (defer_cooldown_ > 0) --defer_cooldown_;
+        if (soft.stale_read) {
+            soft.stale_read = false; defer_cooldown_ = 200;
+            static int n = 0; if (n++ < 10 && g_log) std::fprintf(g_log, "imagen PS1: el juego leyo una imagen aplazada; se pinta siempre durante 200 cuadros\n");
+        }
+    }
     void gp0(std::uint32_t w) {
+        if (g_gpuDescartar) { ++g_gp0Tirados; return; }
         ++gp0_words;
+        if (!frame_decided_ && remaining_ == 0) {
+            const auto c0 = w >> 24;
+            if ((c0 >= 0x20 && c0 < 0x80) || c0 == 0x02) { frame_decided_ = true; soft.defer = defer_cooldown_ == 0 && want_defer && want_defer(); }
+        }
         if (xr_drop_ > 0) { --xr_drop_; recordWord(w); return; }
 
         if (xr_on_ && rec_left_ == 0 && rec_img_ == 0) {
@@ -531,7 +1606,7 @@ public:
         case 0x0: transfer(std::uint8_t(v)); break;
         case 0x8: mode_ = v & 0xffff; break;
         case 0xa:
-            if (std::getenv("SF3B_SIOLOG") && exchanges > 200 && exchanges < 240) { std::fprintf(stderr, "SIO ctrl<=%04x\n", v); if (v == 0x1013 && exchanges < 205) g_trace = 400; }
+            if (envC("SF3B_SIOLOG") && exchanges > 200 && exchanges < 240) { std::fprintf(stderr, "SIO ctrl<=%04x\n", v); if (v == 0x1013 && exchanges < 205) g_trace = 400; }
             if (v & 0x40) { ctrl_ = 0; irq_ = false; seq_ = 0; rx_full_ = false; break; }
             if (v & 0x10) irq_ = false;
             ctrl_ = v & ~0x50u;
@@ -543,6 +1618,7 @@ public:
     }
     std::uint64_t exchanges{};
     template <class F> void state(F&& f) { f(mode_); f(ctrl_); f(baud_); f(rx_); f(rx_full_); f(irq_); f(seq_); f(ack_at_); f(exchanges); }
+    std::uint64_t ackAt() const noexcept { return ack_at_; }
     void poll() noexcept {
         if (ack_at_ && m_.currentTick() >= ack_at_) { ack_at_ = 0; irq_ = true; m_.pulseInterrupt(InterruptSource::controller); }
     }
@@ -554,12 +1630,12 @@ private:
         std::uint8_t rx = 0xff;
         bool ack = false;
         if (!port2) {
-            if (std::getenv("SF3N_PADCMDLOG") && seq_ == 1) { static int cnt[256]{}; if (cnt[tx]++ < 3) std::fprintf(stderr, "PADCMD %02x config=%d\n", tx, int(config_)); }
+            if (envC("SF3N_PADCMDLOG") && seq_ == 1) { static int cnt[256]{}; if (cnt[tx]++ < 3) std::fprintf(stderr, "PADCMD %02x config=%d\n", tx, int(config_)); }
             switch (seq_) {
             case 0: if (tx == 0x01) { rx = 0xff; ack = true; seq_ = 1; } break;
             case 1: {
                 cmd_ = tx;
-                if ((!config_ && cmd_ != 0x43) || std::getenv("SF3N_PADSIMPLE")) cmd_ = 0x42;
+                if ((!config_ && cmd_ != 0x43) || envC("SF3N_PADSIMPLE")) cmd_ = 0x42;
                 rx = config_ ? 0xf3 : analog ? 0x73 : 0x41;
                 buildResponse();
                 ack = true; seq_ = 2;
@@ -581,7 +1657,7 @@ private:
                 case 0x44: if (i == 0 && tx <= 1) analog = tx == 1; break;
                 case 0x46: if (i == 0 && tx == 1) { resp_[3] = 0x01; resp_[4] = 0x01; resp_[5] = 0x14; } break;
                 case 0x4c: if (i == 0 && tx == 1) resp_[3] = 0x07; break;
-                case 0x4d: if (i < 6) { map_[i] = tx; if (std::getenv("SF3N_PADCMDLOG")) std::fprintf(stderr, "PAD4D %d=%02x\n", i, tx); } break;
+                case 0x4d: if (i < 6) { map_[i] = tx; if (envC("SF3N_PADCMDLOG")) std::fprintf(stderr, "PAD4D %d=%02x\n", i, tx); } break;
                 default: break;
                 }
                 ack = i < len_ - 1;
@@ -596,7 +1672,7 @@ private:
         }
         else if (p2.connected) transferPort2(tx, rx, ack);
         rx_ = rx; rx_full_ = true;
-        if (std::getenv("SF3B_SIOLOG") && exchanges > 200 && exchanges < 240) std::fprintf(stderr, "SIO tx=%02x rx=%02x seq=%d ctrl=%04x ack=%d\n", tx, rx, seq_, ctrl_, int(ack));
+        if (envC("SF3B_SIOLOG") && exchanges > 200 && exchanges < 240) std::fprintf(stderr, "SIO tx=%02x rx=%02x seq=%d ctrl=%04x ack=%d\n", tx, rx, seq_, ctrl_, int(ack));
 
         if (ack && (ctrl_ & 0x1000)) ack_at_ = m_.currentTick() + 450;
     }
@@ -725,7 +1801,7 @@ struct Bios {
     int view_show = -1;
     std::string view_name;
 
-    bool game_list = std::getenv("SF3N_LISTA_PC") == nullptr;
+    bool game_list = envC("SF3N_LISTA_PC") == nullptr;
     std::vector<std::pair<std::string, int>> view_ids;
     static constexpr int kPagePer = 5;
     int view_page = 0, view_pages = 1;
@@ -809,7 +1885,7 @@ struct Bios {
     }
 
     void deliverEvent(std::uint32_t cls, std::uint32_t spec) {
-        if (std::getenv("SF3N_CARDLOG") && (cls == 0xF0000011u || cls == 0xF4000001u)) LOG("evento %08x %04x (pc=%08x)\n", cls, spec, cpu.state().pc);
+        if (envC("SF3N_CARDLOG") && (cls == 0xF0000011u || cls == 0xF4000001u)) LOG("evento %08x %04x (pc=%08x)\n", cls, spec, cpu.state().pc);
         for (auto& e : events) {
             if (!e.used || !e.enabled || e.cls != cls || (e.spec & spec) == 0) continue;
             if (e.mode == 0x2000) e.ready = true;
@@ -848,7 +1924,23 @@ struct Bios {
         }
         jump(addr);
         std::uint64_t n = 0;
-        while (cpu.state().pc != R3000Runtime::return_sentinel && n++ < budget) {
+        static const bool pureGuest = envC("SF3N_SIN_PURAS") == nullptr && envC("SF3N_SIN_LOTES") == nullptr;
+        while (cpu.state().pc != R3000Runtime::return_sentinel && n < budget) {
+
+            if (pureGuest) {
+                const std::uint64_t k = m.ticksBeforeFlush();
+                if (k > 2) {
+                    R3000PureRun pr;
+                    pr.hook_bits = g_hook_bits.data(); pr.hook_gen = g_hook_gen; pr.range_lo = 0x801467d8u; pr.range_hi = 0x80164000u;
+                    pr.budget = std::min<std::uint64_t>(k - 1, budget - n);
+                    if (pad) if (const auto ack = pad->ackAt()) { const auto t = m.currentTick(); pr.budget = ack > t ? std::min<std::uint64_t>(pr.budget, ack - t) : 0; }
+                    if (pr.budget > 0) {
+                        cpu.runPure(pr);
+                        if (pr.executed > 0) { m.addCpuTicksNoFlush(pr.executed); n += pr.executed; continue; }
+                    }
+                }
+            }
+            ++n;
             if (pad) pad->poll();
             const auto r = m.step();
             if (r.reason == R3000StopReason::running) continue;
@@ -861,7 +1953,55 @@ struct Bios {
         return v0;
     }
 
+    std::uint64_t irq_count = 0;
+    std::uint32_t gameCall(std::uint32_t addr, const std::uint32_t* a, int n, std::uint32_t sp, bool conTiempo, std::uint64_t budget = 50'000'000) {
+        auto before = cpu.state();
+        if (!conTiempo) { auto s = before; s.cop0_cause &= ~(1u << 10); cpu.restoreCpuState(s); }
+        for (int i = 0; i < 4; ++i) setReg(4 + i, i < n ? a[i] : 0u);
+        for (int i = 4; i < n; ++i) (void)cpu.write32(sp + 0x10u + 4u * std::uint32_t(i - 4), a[i]);
+        setReg(29, sp); setReg(31, R3000Runtime::return_sentinel);
+        jump(addr);
+        std::uint64_t k = 0;
+        while (cpu.state().pc != R3000Runtime::return_sentinel && k < budget) {
+            ++k;
+            const auto r = conTiempo ? m.step() : cpu.step();
+            if (r.reason == R3000StopReason::running) continue;
+            if (!service(r)) { LOG("decomp: llamada a %08x parada (%s en %08x, sp %08x ra %08x)\n", addr, std::string(toString(r.reason)).c_str(), r.pc, cpu.state().gpr[29], cpu.state().gpr[31]); break; }
+        }
+        if (k >= budget) LOG("decomp: la llamada a %08x no vuelve (pc %08x)\n", addr, cpu.state().pc);
+        const auto v0 = reg(2);
+        cpu.restoreCpuState(before);
+        return v0;
+    }
+
+    void emuSeguir(sf3_ctx* c, std::uint32_t ret, std::uint32_t sp0, bool conTiempo, std::uint64_t budget = 80'000'000) {
+        auto s = cpu.state();
+        for (int i = 1; i < 32; ++i) s.gpr[std::size_t(i)] = c->r[i];
+        s.hi = c->hi; s.lo = c->lo; s.pc = c->pc; s.next_pc = c->pc + 4; s.branch_delay_slot = false; s.branch_pc = 0; s.load_delay = {}; s.next_load_delay = {};
+        if (!conTiempo) s.cop0_cause &= ~(1u << 10);
+        cpu.restoreCpuState(s);
+        if (conTiempo) { m.addCpuTicksNoFlush(c->n); decomp_port::g_rc_instr += c->n; c->n = 0; }
+        std::uint64_t k = 0;
+        while (k < budget) {
+            const auto& st = cpu.state();
+            if (st.pc == ret && st.gpr[29] == sp0 && !st.branch_delay_slot) break;
+            ++k;
+            const auto r = conTiempo ? m.step() : cpu.step();
+            if (r.reason == R3000StopReason::running) continue;
+            if (!service(r)) { LOG("rc: emulador parado (%s en %08x)\n", std::string(toString(r.reason)).c_str(), r.pc); break; }
+        }
+        if (k >= budget) LOG("rc: el emulador no vuelve a %08x (pc %08x)\n", ret, cpu.state().pc);
+        auto e = cpu.state();
+        if (e.load_delay.valid && e.load_delay.reg) e.gpr[e.load_delay.reg] = e.load_delay.value;
+        e.load_delay = {}; e.next_load_delay = {};
+        cpu.restoreCpuState(e);
+        for (int i = 0; i < 32; ++i) c->r[i] = e.gpr[std::size_t(i)];
+        c->hi = e.hi; c->lo = e.lo; c->pc = e.pc;
+        if (conTiempo) c->lim = cpu.interruptPending() ? 0u : decomp_port::g_rc_lim();
+    }
+
     void interrupt() {
+        ++irq_count;
 
         saved.push_back(cpu.state());
         {
@@ -995,8 +2135,14 @@ struct Bios {
         case 0x28: for (std::uint32_t i = 0; i < a1; ++i) cpu.write8(a0 + i, 0); ret(a0); return;
         case 0x2a: for (std::uint32_t i = 0; i < a2; ++i) { std::uint8_t c{}; cpu.read8(a1 + i, c); cpu.write8(a0 + i, c); } ret(a0); return;
         case 0x2b: for (std::uint32_t i = 0; i < a2; ++i) cpu.write8(a0 + i, std::uint8_t(a1)); ret(a0); return;
+#ifdef SF3_MULTIJUGADOR
+
+        case 0x2f: { std::uint32_t sd = 0; (void)cpu.read32(0x80009010u, sd); sd = sd * 0x41c64e6du + 0x3039u; (void)cpu.write32(0x80009010u, sd); ret((sd >> 16) & 0x7fffu); return; }
+        case 0x30: (void)cpu.write32(0x80009010u, a0); ret(0); return;
+#else
         case 0x2f: ret(std::uint32_t(std::rand() & 0x7fff)); return;
         case 0x30: std::srand(a0); ret(0); return;
+#endif
         case 0x33: { const auto sz = (a0 + 7) & ~7u; if (heap_cur + sz > heap_end) { ret(0); return; } const auto p = heap_cur; heap_cur += sz; ret(p); return; }
         case 0x34: ret(0); return;
         case 0x39: heap_start = heap_cur = a0; heap_end = a0 + a1; ret(0); return;
@@ -1051,7 +2197,7 @@ struct Bios {
     void callB0(std::uint32_t fn) {
         char k[16]; std::snprintf(k, sizeof k, "B0:%02x", fn); ++counts[k];
         const auto a0 = reg(4), a1 = reg(5), a2 = reg(6), a3 = reg(7);
-        if (std::getenv("SF3N_CARDLOG") && ((fn >= 0x32 && fn <= 0x36) || (fn >= 0x41 && fn <= 0x5f))) LOG("B0:%02x(%08x, %08x, %08x) ra=%08x\n", fn, a0, a1, a2, reg(31));
+        if (envC("SF3N_CARDLOG") && ((fn >= 0x32 && fn <= 0x36) || (fn >= 0x41 && fn <= 0x5f))) LOG("B0:%02x(%08x, %08x, %08x) ra=%08x\n", fn, a0, a1, a2, reg(31));
         switch (fn) {
         case 0x00: { const auto p = kernel_heap; kernel_heap += (a0 + 3) & ~3u; ret(p); return; }
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: ret(1); return;
@@ -1137,7 +2283,7 @@ struct Bios {
             auto& f = it->second;
             std::vector<std::uint8_t> buf(a2);
             const bool wr = fn == 0x35;
-            if (std::getenv("SF3N_CARDLOG")) LOG("BIOS %s fd %u pos %u len %u\n", wr ? "write" : "read", a0, f.pos, a2);
+            if (envC("SF3N_CARDLOG")) LOG("BIOS %s fd %u pos %u len %u\n", wr ? "write" : "read", a0, f.pos, a2);
             if (wr) for (std::uint32_t i = 0; i < a2; ++i) cpu.read8(a1 + i, buf[i]);
             const auto n = card.io(f.first, f.pos, buf.data(), buf.size(), wr);
             if (wr && n) f.wrote = true;
@@ -1154,7 +2300,7 @@ struct Bios {
         }
         case 0x42: {
             const auto pat = str(a0);
-            if (std::getenv("SF3N_CARDLOG")) { std::uint32_t c1{}, c2{}; (void)cpu.read32(reg(29) + 0x20, c1); (void)cpu.read32(reg(29) + 0x28 + 0x2c, c2); LOG("BIOS firstfile %s (llamada desde %08x / %08x)\n", pat.c_str(), c1, c2); }
+            if (envC("SF3N_CARDLOG")) { std::uint32_t c1{}, c2{}; (void)cpu.read32(reg(29) + 0x20, c1); (void)cpu.read32(reg(29) + 0x28 + 0x2c, c2); LOG("BIOS firstfile %s (llamada desde %08x / %08x)\n", pat.c_str(), c1, c2); }
             if (!isCard(pat) || !card.present()) { ret(0); return; }
             dir_pattern = pat.substr(5);
             if (dir_pattern.empty()) dir_pattern = "*";
@@ -1179,7 +2325,7 @@ struct Bios {
         }
         case 0x4e: case 0x4f: {
             if ((a0 & 0x30) == 0 && card.present()) {
-                std::uint8_t sec[128];
+                std::uint8_t sec[128]{};
                 if (fn == 0x4e) { for (int i = 0; i < 128; ++i) cpu.read8(a2 + std::uint32_t(i), sec[i]); card.writeSector(int(a1), sec); card.flush(); }
                 else { card.readSector(int(a1), sec); for (int i = 0; i < 128; ++i) cpu.write8(a2 + std::uint32_t(i), sec[i]); }
                 pending_events.push_back({0xF0000011u, 0x0004u}); ret(1); return;
@@ -1276,6 +2422,39 @@ static void dumpScreen(const SoftGpu& g, const std::string& path) {
     std::fclose(f);
 }
 
+static std::vector<unsigned char> screenRgb(const SoftGpu& g, int& w, int& h) {
+    w = g.disp_w; h = std::min(g.disp_h, 256); std::vector<unsigned char> o(std::size_t(w) * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            unsigned char* px = &o[(std::size_t(y) * w + x) * 3];
+            if (g.rgb24) {
+                const int bx = g.disp_x * 2 + x * 3;
+                auto byteAt = [&](int i) { const auto wv = g.vram[((g.disp_y + y) & 511) * 1024 + ((i / 2) & 1023)]; return (i & 1) ? (wv >> 8) : (wv & 0xff); };
+                px[0] = (unsigned char)byteAt(bx); px[1] = (unsigned char)byteAt(bx + 1); px[2] = (unsigned char)byteAt(bx + 2);
+            } else {
+                const auto c = g.vram[((g.disp_y + y) & 511) * 1024 + ((g.disp_x + x) & 1023)];
+                px[0] = (unsigned char)((c & 31) << 3); px[1] = (unsigned char)(((c >> 5) & 31) << 3); px[2] = (unsigned char)(((c >> 10) & 31) << 3);
+            }
+        }
+    return o;
+}
+static bool saveBmpRgb(const std::string& path, const std::vector<unsigned char>& rgb, int sw, int x0, int y0, int x1, int y1) {
+    const int w = x1 - x0, h = y1 - y0; if (w <= 0 || h <= 0) return false;
+    const int stride = (w * 3 + 3) & ~3; const std::uint32_t size = 54u + std::uint32_t(stride) * std::uint32_t(h);
+    std::vector<unsigned char> b(size, 0);
+    auto p16 = [&](std::size_t o, unsigned v) { b[o] = (unsigned char)v; b[o + 1] = (unsigned char)(v >> 8); };
+    auto p32 = [&](std::size_t o, std::uint32_t v) { for (int k = 0; k < 4; ++k) b[o + std::size_t(k)] = (unsigned char)(v >> (8 * k)); };
+    b[0] = 'B'; b[1] = 'M'; p32(2, size); p32(10, 54); p32(14, 40); p32(18, std::uint32_t(w)); p32(22, std::uint32_t(h)); p16(26, 1); p16(28, 24);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const unsigned char* s = &rgb[(std::size_t(y0 + y) * sw + std::size_t(x0 + x)) * 3];
+            unsigned char* d = &b[54 + std::size_t(h - 1 - y) * stride + std::size_t(x) * 3];
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
+        }
+    FILE* f = std::fopen(path.c_str(), "wb"); if (!f) return false;
+    std::fwrite(b.data(), 1, b.size(), f); std::fclose(f); return true;
+}
+
 struct Ser {
     std::vector<char>* out = nullptr; const char* in = nullptr; std::size_t pos = 0, size = 0; bool ok = true;
     void raw(void* p, std::size_t n) {
@@ -1304,12 +2483,33 @@ static void marcaArranque(const char* que) {
     std::fflush(g_log);
 }
 int main(int argc, char** argv) {
+#ifdef SF3_MULTIJUGADOR
+
+#if defined(_WIN32) && defined(SF3B_SDL)
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--demo") return demoLanza(i + 1 < argc ? std::atoi(argv[i + 1]) : 4);
+#endif
+    if (!std::getenv("SF3O_MINIJUEGO") && !std::getenv("SF3O_VS_CLASICO")) {
+#ifdef _WIN32
+        _putenv_s("SF3O_MINIJUEGO", "1");
+#else
+        setenv("SF3O_MINIJUEGO", "1", 1);
+#endif
+    }
+
+    if (!std::getenv("SF3O_MJ_SIN_PROXY")) {
+#ifdef _WIN32
+        _putenv_s("SF3O_MJ_SIN_PROXY", "1");
+#else
+        setenv("SF3O_MJ_SIN_PROXY", "1", 1);
+#endif
+    }
+#endif
     {
         const char* bp = SDL_GetBasePath();
         const std::string exeDirS = bp ? std::string(bp) : std::filesystem::absolute(argv[0]).parent_path().string();
         for (int i = 1; i < argc; ++i)
-            if (const std::string a = argv[i]; a == "--crear-paks" || a == "--crear-pak-personajes" || a == "--crear-pak-media") {
-                const std::string msg = pakfs::createPaks(exeDirS, a == "--crear-paks" ? "" : a == "--crear-pak-personajes" ? "personajes" : "media");
+            if (const std::string a = argv[i]; a == "--crear-paks") {
+                const std::string msg = pakfs::createPaks(exeDirS);
                 std::fprintf(stdout, "%s", msg.c_str());
 #ifdef SF3B_SDL
                 SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Syphon Filter 3 - PC", msg.c_str(), nullptr);
@@ -1323,10 +2523,10 @@ int main(int argc, char** argv) {
         const auto exeDir = std::filesystem::absolute(argv[0]).parent_path();
 
         std::string dataIni;
-        if (const char* e = std::getenv("SF3N_DATOS")) dataIni = std::string(e) + "/" SF3_INI;
-#if defined(_WIN32)
+        if (const char* e = envC("SF3N_DATOS")) dataIni = std::string(e) + "/" SF3_INI;
+#if defined(_WIN32) && !defined(SF3_MULTIJUGADOR)
 
-        else if (const char* la = std::getenv("LOCALAPPDATA")) {
+        else if (const char* la = envC("LOCALAPPDATA")) {
             namespace fs = std::filesystem;
             std::error_code mec;
             const fs::path old = fs::path(la) / "SF3_NATIVO";
@@ -1363,6 +2563,11 @@ int main(int argc, char** argv) {
         }
 #endif
         std::error_code iec;
+#ifdef SF3_MULTIJUGADOR
+
+        if (!std::filesystem::exists(exeDir / SF3_INI, iec) && std::filesystem::exists(exeDir / "sf3_nativo.ini", iec))
+            std::filesystem::copy_file(exeDir / "sf3_nativo.ini", exeDir / SF3_INI, iec);
+#endif
         const std::string iniFile = (!dataIni.empty() && std::filesystem::exists(dataIni, iec)) ? dataIni : (exeDir / SF3_INI).string();
 
         const std::string exeIni = (exeDir / SF3_INI).string();
@@ -1373,7 +2578,7 @@ int main(int argc, char** argv) {
                 while (std::fgets(line, sizeof line, f)) {
                     std::string l(line);
                     while (!l.empty() && l[0] == ' ') l.erase(0, 1);
-                    if ((l.rfind("idioma", 0) == 0 || l.rfind("lenguaje", 0) == 0) && l.find('=') != std::string::npos) {
+                    if ([&]{ const auto q = l.find('='); if (q == std::string::npos) return false; std::string k = l.substr(0, q); while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back(); return k == "idioma" || k == "lenguaje"; }()    ) {
                         std::string v = l.substr(l.find('=') + 1);
                         while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
                         while (!v.empty() && v[0] == ' ') v.erase(0, 1);
@@ -1385,7 +2590,7 @@ int main(int argc, char** argv) {
             return found;
         };
         bool exeHasLang = false;
-        if (const char* e = std::getenv("SF3N_IDIOMA")) g_idioma = e;
+        if (const char* e = envC("SF3N_IDIOMA")) g_idioma = e;
         else {
             if (iniFile != exeIni) (void)readLang(iniFile, g_idioma);
             std::string ev;
@@ -1394,11 +2599,11 @@ int main(int argc, char** argv) {
         for (auto& c : g_idioma) c = char(std::tolower(static_cast<unsigned char>(c)));
 #ifdef SF3B_SDL
 
-        if (g_idioma.empty() && !std::getenv("SF3N_IDIOMA") && !std::getenv("SF3N_TEST")) {
+        if (g_idioma.empty() && !envC("SF3N_IDIOMA") && !envC("SF3N_TEST")) {
             const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "English"}, {0, 2, "Espa\xc3\xb1ol"}};
             const SDL_MessageBoxData box{SDL_MESSAGEBOX_INFORMATION, nullptr, "Syphon Filter 3", "Select language / Selecciona el idioma", 2, buttons, nullptr};
-            int pick = 2;
-            if (SDL_ShowMessageBox(&box, &pick) != 0 || pick < 1) pick = 2;
+            int pick = 1;
+            if (SDL_ShowMessageBox(&box, &pick) != 0 || pick < 1) pick = 1;
             g_idioma = pick == 1 ? "en" : "es";
             std::vector<std::string> targets{!dataIni.empty() ? dataIni : exeIni};
             if (exeHasLang && targets[0] != exeIni) targets.push_back(exeIni);
@@ -1409,7 +2614,7 @@ int main(int argc, char** argv) {
                 while (std::fgets(line, sizeof line, f)) {
                     std::string l(line);
                     while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
-                    if ((l.rfind("idioma", 0) == 0 || l.rfind("lenguaje", 0) == 0) && l.find('=') != std::string::npos) { if (done) continue; l = "idioma=" + g_idioma; done = true; }
+                    if ([&]{ const auto q = l.find('='); if (q == std::string::npos) return false; std::string k = l.substr(0, q); while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back(); return k == "idioma" || k == "lenguaje"; }()    ) { if (done) continue; l = "idioma=" + g_idioma; done = true; }
                     lines.push_back(l);
                 }
                 std::fclose(f);
@@ -1420,11 +2625,11 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        if (g_idioma.empty()) g_idioma = "es";
+        if (g_idioma.empty()) g_idioma = "en";
         if (g_idioma == "ingles" || g_idioma == "english") g_idioma = "en";
         if (g_idioma == "espanol" || g_idioma == "spanish" || g_idioma == "castellano") g_idioma = "es";
         if (g_idioma == "ruso" || g_idioma == "russian" || g_idioma == "rus") g_idioma = "ru";
-        if (g_idioma != "en" && g_idioma != "ru") g_idioma = "es";
+        if (g_idioma != "es" && g_idioma != "ru") g_idioma = "en";
     }
     g_idioma_actual = &g_idioma;
     std::string cuePath = argc > 1 ? argv[1] : "";
@@ -1435,6 +2640,11 @@ int main(int argc, char** argv) {
         const std::string lang = g_idioma;
         std::vector<fs::path> cues;
         g_cues.clear();
+#ifdef SF3B_SDL
+        if (const std::string di = BootWindow::iniGet("disco", ""); !di.empty()) {
+            const fs::path p = deUtf8(di); if (discoMira(p) == 0) if (const std::string r = rutaDisco(p); !r.empty()) { cuePath = r; g_cues.push_back(r); } }
+#endif
+        if (cuePath.empty())
         for (const auto& dir : {exeDir, exeDir.parent_path(), exeDir.parent_path().parent_path(), exeDir.parent_path().parent_path().parent_path(), fs::current_path()}) {
             std::error_code ec;
             for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -1445,46 +2655,77 @@ int main(int argc, char** argv) {
             }
         }
 
-        auto isUsa = [](const fs::path& p) {
-            try {
-                auto img = sf::disc::Iso9660Image::open(p.string());
-                const auto cnf = img.readFile("SYSTEM.CNF");
-                const std::string t(reinterpret_cast<const char*>(cnf.data()), cnf.size());
-                return t.find("SCUS_946.40") != std::string::npos;
-            } catch (...) { return false; }
-        };
+        auto isUsa = [](const fs::path& p) { return discoMira(p) == 0; };
         (void)lang;
         for (const auto& c : cues) if (isUsa(c)) g_cues.push_back(c.string());
-        if (!g_cues.empty()) cuePath = g_cues.front();
+        if (cuePath.empty() && !g_cues.empty()) cuePath = g_cues.front();
     }
 #ifdef SF3B_SDL
-    const bool windowed = argc <= 2 || std::getenv("SF3N_TEST") != nullptr;
+    const bool windowed = argc <= 2 || envC("SF3N_TEST") != nullptr;
 #else
     const bool windowed = false;
 #endif
     if (cuePath.empty() && !windowed) { std::fprintf(stderr, "uso: sf3_boot <sf3.cue> [segundos] [log]\n"); return 1; }
-    const double seconds = std::getenv("SF3N_TEST") ? std::atof(std::getenv("SF3N_TEST")) : argc > 2 ? std::atof(argv[2]) : (windowed ? 1e9 : 10.0);
+    const double seconds = envC("SF3N_TEST") ? std::atof(envC("SF3N_TEST")) : argc > 2 ? std::atof(argv[2]) : (windowed ? 1e9 : 10.0);
     if (argc > 3) g_log = std::fopen(argv[3], "w");
-    else if (windowed) { g_log = std::fopen(SF3_REGISTRO, "w"); if (!g_log) g_log = stderr; }
-#ifdef SF3B_SDL
-    std::unique_ptr<BootWindow> window;
-    const bool wantLauncher = windowed && (std::getenv("SF3N_TEST") == nullptr || std::getenv("SF3N_LAUNCHERSHOT")) && std::getenv("SF3N_SIN_LANZADOR") == nullptr && !(argc > 1 && std::string(argv[argc - 1]) == "--sin-lanzador");
+    else if (windowed) {
 #ifdef _WIN32
 
-    if (wantLauncher && std::getenv("SF3N_LANZADOR_JUEGO") == nullptr) {
+        g_log = _fsopen(SF3_REGISTRO, "w", _SH_DENYWR);
+        for (int k = 2; !g_log && k <= 8; ++k) { std::string nm = SF3_REGISTRO; nm.insert(nm.size() - 4, "_" + std::to_string(k)); g_log = _fsopen(nm.c_str(), "w", _SH_DENYWR); }
+#else
+        g_log = std::fopen(SF3_REGISTRO, "w");
+#endif
+        if (!g_log) g_log = stderr; }
+#ifdef _WIN32
+    {
+
+        static const bool fallosOk = [] {
+            SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* e) -> LONG {
+                static volatile LONG yaEnFallo = 0; if (InterlockedExchange(&yaEnFallo, 1)) return EXCEPTION_CONTINUE_SEARCH;
+                if (g_log && e && e->ExceptionRecord) {
+                    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));
+                    const auto rec = e->ExceptionRecord;
+                    std::fprintf(g_log, "\n*** FALLO: excepcion %08lx en exe+%llx (acceso %llu dir %llx) hilo %lu\n", (unsigned long)rec->ExceptionCode,
+                                 (unsigned long long)(reinterpret_cast<std::uintptr_t>(rec->ExceptionAddress) - base),
+                                 rec->NumberParameters > 0 ? (unsigned long long)rec->ExceptionInformation[0] : 0ull,
+                                 rec->NumberParameters > 1 ? (unsigned long long)rec->ExceptionInformation[1] : 0ull, (unsigned long)GetCurrentThreadId());
+                    void* fr[40]; const USHORT n = RtlCaptureStackBackTrace(0, 40, fr, nullptr);
+                    for (USHORT i = 0; i < n; ++i) std::fprintf(g_log, "  pila %u: exe+%llx\n", unsigned(i), (unsigned long long)(reinterpret_cast<std::uintptr_t>(fr[i]) - base));
+                    if (e->ContextRecord) std::fprintf(g_log, "  RIP exe+%llx\n", (unsigned long long)(e->ContextRecord->Rip - base));
+                    std::fflush(g_log);
+                }
+                return EXCEPTION_CONTINUE_SEARCH; });
+            std::set_terminate([] { if (g_log) { std::fprintf(g_log, "\n*** FALLO: terminate (excepcion de C++ sin captura)\n"); std::fflush(g_log); } std::abort(); });
+            return true; }();
+        (void)fallosOk;
+    }
+#endif
+#ifdef SF3B_SDL
+    std::unique_ptr<BootWindow> window;
+#ifdef SF3_MULTIJUGADOR
+    const bool wantLauncher = false;
+#else
+    const bool wantLauncher = windowed && (envC("SF3N_TEST") == nullptr || envC("SF3N_LAUNCHERSHOT")) && envC("SF3N_SIN_LANZADOR") == nullptr && !(argc > 1 && std::string(argv[argc - 1]) == "--sin-lanzador");
+#endif
+#ifdef _WIN32
+
+    if (wantLauncher && envC("SF3N_LANZADOR_JUEGO") == nullptr) {
         const bool play = natlaunch::run(BootWindow::dataDir() + "lanzador_fondo.bmp",
                                          [](const char* k, const char* d) { return BootWindow::iniGet(k, d); },
-                                         [](const std::string& k, const std::string& v) { BootWindow::iniSave(k, v); });
+                                         [](const std::string& k, const std::string& v) { BootWindow::iniSave(k, v); },
+                                         [](const std::wstring& p) { return discoMira(std::filesystem::path(p)); }, cuePath.empty() ? std::wstring() : std::filesystem::path(cuePath).wstring());
         if (!play) return 0;
-        { const std::string li = BootWindow::iniGet("idioma", g_idioma.c_str()); g_idioma = li == "en" ? "en" : li == "ru" ? "ru" : "es"; }
+        if (const std::wstring d = natlaunch::st().disco; !d.empty()) if (const std::string r = rutaDisco(std::filesystem::path(d)); !r.empty()) { cuePath = r; g_cues.assign(1, r); }
+        { const std::string li = BootWindow::iniGet("idioma", g_idioma.c_str()); g_idioma = li == "es" ? "es" : li == "ru" ? "ru" : "en"; }
     }
 #endif
     if (windowed) { window = std::make_unique<BootWindow>(); if (!window->open()) { std::fprintf(stderr, "no se pudo abrir la ventana\n"); return 1; } }
     marcaArranque("ventana abierta");
 
-    std::string bootLoad = std::getenv("SF3N_LOAD") ? std::getenv("SF3N_LOAD") : "";
+    std::string bootLoad = envC("SF3N_LOAD") ? envC("SF3N_LOAD") : "";
 #ifdef _WIN32
-    const bool sdlLauncher = std::getenv("SF3N_LANZADOR_JUEGO") != nullptr;
+    const bool sdlLauncher = envC("SF3N_LANZADOR_JUEGO") != nullptr;
 #else
     const bool sdlLauncher = true;
 #endif
@@ -1497,14 +2738,26 @@ int main(int argc, char** argv) {
 #endif
 
     {
-        std::string v = std::getenv("SF3N_VOCES") ? std::getenv("SF3N_VOCES") : "";
+        std::string v = envC("SF3N_VOCES") ? envC("SF3N_VOCES") : "";
 #ifdef SF3B_SDL
         if (v.empty()) v = BootWindow::iniGet("idioma_voces", "");
 #endif
         for (auto& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
-        if (v != "en" && v != "es" && v != "ru") v = g_idioma == "en" ? "en" : "es";
+        if (v != "en" && v != "es" && v != "ru") v = g_idioma;
         g_voces = v;
     }
+#ifdef _WIN32
+    if (cuePath.empty() && windowed && envC("SF3N_TEST") == nullptr) {
+        const int l = g_idioma == "es" ? 0 : g_idioma == "ru" ? 2 : 1;
+        static const wchar_t* t[3] = {L"No se encontró el disco USA de Syphon Filter 3 (SCUS_946.40).\n\n¿Quieres buscarlo en tu equipo? Vale el .cue, el .bin o una .iso completa.",
+                                      L"The USA disc of Syphon Filter 3 (SCUS_946.40) was not found.\n\nDo you want to look for it on your computer? A .cue, a .bin or a full .iso will do.",
+                                      L"Диск Syphon Filter 3 для США (SCUS_946.40) не найден.\n\nУказать его на компьютере? Подойдёт .cue, .bin или полный .iso."};
+        if (MessageBoxW(nullptr, t[l], L"Syphon Filter 3 - PC", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) return 1;
+        const std::wstring d = natlaunch::pideDisco(nullptr, l, L"", [](const std::wstring& p) { return discoMira(std::filesystem::path(p)); });
+        if (d.empty()) return 1;
+        cuePath = rutaDisco(std::filesystem::path(d)); BootWindow::iniSave("disco", natlaunch::U8(d));
+    }
+#endif
     if (cuePath.empty()) {
         const char* msg = "No se encontro el disco USA de Syphon Filter 3 (SCUS_946.40, .cue y .bin). Ponlo en la carpeta SYPHON3 (o en una subcarpeta, p. ej. SYPHON3\\NTSC). El disco PAL ya no se usa.";
         std::fprintf(stderr, "%s\n", msg);
@@ -1540,16 +2793,19 @@ int main(int argc, char** argv) {
     if (window) window->setDiscId(bootExe);
 #endif
     auto exeBytes = image.readFile(bootExe);
+#ifdef SF3B_SDL
+    g_exeUsa = exeBytes;
+#endif
 
     if (g_idioma == "ru") {
         const char* bp = SDL_GetBasePath();
-        const std::string tp = std::getenv("SF3N_TEXTOS_PAK") ? std::getenv("SF3N_TEXTOS_PAK") : (std::filesystem::path(bp ? bp : "") / "textos_ru.pak").string();
-        const int np = TextosEs::patchExe(tp, exeBytes);
+        std::string tp; const int np = rufont::patchRu(bp ? bp : "", exeBytes, tp, envC("SF3N_TEXTOS_PAK")); g_pakRu = tp;
         if (np < 0) { LOG("textos rusos: falta %s (textos en ingles)\n", tp.c_str()); g_idioma = "en"; }
-        else LOG("textos rusos: %d parches del ejecutable (fuente)\n", np);
+        else LOG("textos rusos: %d parches del ejecutable (fuente) de %s\n", np, tp.c_str());
     }
     const auto exe = Executable::parse(exeBytes);
 #ifdef SF3B_SDL
+    g_exePropio = exeBytes;
     if (window && (!window->gameFontReady() || g_idioma == "ru")) window->loadGameFont(exeBytes, true);
 #endif
     BinMedia media(image.binaryPath().string());
@@ -1557,20 +2813,84 @@ int main(int argc, char** argv) {
     {
 
         std::filesystem::path dir;
-        if (const char* e = std::getenv("SF3N_PERSONAJES")) dir = e;
+        if (const char* e = envC("SF3N_PERSONAJES")) dir = e;
         else dir = pakfs::dataPath("personajes");
         marcaArranque("antes de personajes");
         const int n = virtualDisc().load(dir);
         marcaArranque("personajes.pak cargado");
 #ifdef SF3B_SDL
-        if (!std::getenv("SF3N_SIN_BANCO_ARMAS")) nat::collectWeaponMenuTims(image, g_log, pakfs::dataPath("armas") + "/menu");
+        if (!envC("SF3N_SIN_BANCO_ARMAS")) nat::collectWeaponMenuTims(image, g_log, pakfs::dataPath("armas") + "/menu");
 #endif
         marcaArranque("fotos de armas");
+#ifdef SF3_MULTIJUGADOR
+        if (envC("SF3O_MINIJUEGO") || envC("SF3O_MJ_ARENA_FORZADA")) for (int k = 11; k <= 20; ++k) {
+            char src[32], dst[32], from[16]; std::snprintf(src, sizeof src, "FOG2/ARENA%02d.FOG", k); std::snprintf(dst, sizeof dst, "FOG2/MJ_ARENA%02d.FOG", k); std::snprintf(from, sizeof from, "ARENA%02d.", k);
+            if (const char* hib = envC("SF3O_MJ2_HIBRIDO")) {
+
+                try {
+                    const auto base = image.readFile("FOG2/ARENA01.FOG"), otro = image.readFile(src);
+                    const auto fb = sf::assets::FogArchive::parse(std::vector<std::byte>(base.begin(), base.end())), fo = sf::assets::FogArchive::parse(std::vector<std::byte>(otro.begin(), otro.end()));
+                    std::set<std::string> cambiar = {"WLDEMD.HOG", "VRAM.HOG", "VRAM1.HOG"}; if (std::strstr(hib, "vlf")) cambiar.insert("VLF.RFF");
+                    auto tiene = [](const sf::assets::FogArchive& f, const std::string& n) { for (const auto& e : f.entries()) if (e.name == n) return true; return false; };
+                    std::vector<std::pair<std::string, std::span<const std::byte>>> sal; std::vector<std::byte> datMix;
+                    if (std::strstr(hib, "dat")) {
+
+                        const auto dm = fb.file("ARENA01.DAT"); char dn[16]; std::snprintf(dn, sizeof dn, "ARENA%02d.DAT", k); const auto d2 = fo.file(dn);
+                        if (std::strstr(hib, "dat1")) { datMix.assign(d2.begin(), d2.end()); LOG("multijugador: FOG mixto: .DAT del mapa, byte 11 %02x -> %02x\n", unsigned(std::to_integer<int>(datMix[11])), unsigned(std::to_integer<int>(dm[11]))); datMix[11] = dm[11]; }
+                        else { datMix.assign(dm.begin(), dm.end()); datMix[2] = d2[2]; datMix[3] = d2[3]; }
+                        cambiar.clear();
+                        for (const auto& e : fo.entries()) { std::string n = e.name; if (n.rfind(from, 0) == 0) n = "ARENA01." + n.substr(8);
+                            if (n == "ARENA01.DAT") { sal.push_back({n, std::span<const std::byte>(datMix)}); cambiar.insert(n); } else sal.push_back({n, fo.file(e.name)}); }
+                    } else {
+                    for (const auto& e : fb.entries()) { if (cambiar.count(e.name)) { if (tiene(fo, e.name)) sal.push_back({e.name, fo.file(e.name)}); } else sal.push_back({e.name, fb.file(e.name)}); }
+                    for (const auto& n : cambiar) if (!tiene(fb, n) && tiene(fo, n)) sal.push_back({n, fo.file(n)}); }
+                    std::vector<std::byte> v(2048, std::byte{0xcd}); for (int q = 0; q < 16; ++q) v[std::size_t(q)] = std::byte{0};
+                    std::memcpy(v.data(), base.data(), 4);
+                    std::uint32_t sec = 1; std::size_t o = 16;
+                    for (const auto& [n, d] : sal) {
+                        const std::uint32_t ns = std::uint32_t((d.size() + 2047) / 2048);
+                        std::memset(v.data() + o, 0xcd, 20); std::memcpy(v.data() + o, n.c_str(), std::min<std::size_t>(n.size() + 1, 20));
+                        std::memcpy(v.data() + o + 20, &sec, 4); std::memcpy(v.data() + o + 24, &ns, 4); o += 28;
+                        v.insert(v.end(), d.begin(), d.end()); v.resize(std::size_t(sec + ns) * 2048u, std::byte{0}); sec += ns; }
+                    std::memcpy(v.data() + 4, &sec, 4); v[o] = std::byte{0};
+                    std::string lst; for (const auto& [n, d] : sal) lst += " " + n + (cambiar.count(n) ? "*" : "");
+                    LOG("multijugador: FOG mixto %s: %zu archivos (* = del mapa de 2 jugadores):%s\n", dst, sal.size(), lst.c_str());
+                    virtualDisc().add(dst, std::move(v));
+                } catch (const std::exception& ex) { LOG("multijugador: FOG mixto %s: ERROR %s\n", src, ex.what()); }
+                continue;
+            }
+            (void)dst; (void)from; mjMapaFog(image, k, false); }
+        if (envC("SF3O_MINIJUEGO") || envC("SF3O_MJ_ARENA_FORZADA")) for (int k = 1; k <= 10; ++k) mjMapaFog(image, k, false);
+        if (const char* df = envC("SF3O_DIAG_FOG")) {
+            for (const char* f : {"FOG2/ARENA01.FOG", "FOG2/ARENA02.FOG", "FOG2/ARENA11.FOG", "FOG2/ARENA13.FOG"}) {
+                if (const char* dd = envC("SF3O_DIAG_FOG_VOLCAR")) { try { const auto raw = image.readFile(f); std::string nm = f; for (char& c : nm) if (c == '/') c = '_'; std::ofstream(std::filesystem::path(dd) / nm, std::ios::binary).write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size())); } catch (const std::exception&) {} }
+                try { const auto fa = sf::assets::FogArchive::parse(image.readFile(f)); LOG("DIAG FOG %s: %zu archivos\n", f, fa.entries().size());
+                    for (const auto& e : fa.entries()) if (std::string(df) == "todo" || e.name.find(".GMD") == std::string::npos) LOG("   %-14s %8zu\n", e.name.c_str(), e.size);
+                } catch (const std::exception& ex) { LOG("DIAG FOG %s: %s\n", f, ex.what()); } } }
+#endif
+        {
+            const std::string ruta = envC("SF3N_MAPAS_SF2") ? envC("SF3N_MAPAS_SF2") : std::string("mj/mapas_sf2.pak");
+            try { auto b17 = image.readFile("FOG2/ARENA17.FOG"); if (mapasSf2().carga(ruta, std::vector<std::byte>(b17.begin(), b17.end()), g_log)) {
+                const auto h = sf::assets::HogArchive::parse(image.readFile("MPTITLE.HOG")); mapasVersus().orig = MapasSf2::tim(h.file("ARENA11.TIM"));
+            }
+                const std::string r1 = envC("SF3N_MAPAS_SF1") ? envC("SF3N_MAPAS_SF1") : std::string("mj/mapas_sf1.pak");
+                (void)mapasSf1().carga(r1, std::vector<std::byte>(b17.begin(), b17.end()), g_log);
+                (void)mapasSf1b().carga(envC("SF3N_MAPAS_SF1B") ? envC("SF3N_MAPAS_SF1B") : "mj/mapas_sf1b.pak", std::vector<std::byte>(b17.begin(), b17.end()), g_log);
+            } catch (const std::exception& ex) { LOG("mapas de SF2: %s\n", ex.what()); }
+            for (int k = 1; k <= MapasSf2::kN + 3; ++k) { char nb[24]; std::snprintf(nb, sizeof nb, "FOG2/ARENA%02d.FOG", k + 20); virtualDisc().add(nb, {}); virtualDisc().reserva(nb, 1500u); virtualDisc().quita(nb); } }
         virtualDisc().layout(media.discSectors());
         if (n) LOG("personajes: %d archivos en %s\n", n, dir.string().c_str());
         extraRoster().setUsa(true);
         g_roster_ingles = g_idioma != "es";
         if (n) extraRoster().load(dir, g_log);
+        if (n) {
+            auto tims = [&](const char* hog) { std::vector<ExtraRoster::RetratoTim> v;
+                try { const auto h = sf::assets::HogArchive::parse(image.readFile(hog));
+                    for (const auto& e : h.entries()) { if (e.name.find(".TIM") == std::string::npos) continue; const auto d = h.file(e.name); ExtraRoster::RetratoTim r; if (ExtraRoster::leeTim(e.name, d.data(), d.size(), r)) v.push_back(std::move(r)); }
+                } catch (const std::exception& ex) { LOG("personajes: retratos de %s: %s\n", hog, ex.what()); }
+                return v; };
+            extraRoster().preparaRetratos(tims("MPTITLE2.HOG"), tims("MPTITLE.HOG"), g_log);
+        }
     }
 #ifdef SF3B_SDL
     if (window) { window->image = &image; window->log = g_log; window->setFieldRate(59.94); }
@@ -1579,6 +2899,95 @@ int main(int argc, char** argv) {
     R3000Runtime cpu;
     PsxMachine m(cpu);
     CaptureGpu gpu;
+
+    { static CaptureGpu* gp = &gpu; g_gp0Fn = [](std::uint32_t w) { gp->gp0(w); };
+      g_leeRam = [&cpu](std::uint32_t a, std::uint32_t& v) { return cpu.read32(a, v); };
+      sf::psx::g_ll_palabra = [](std::uint32_t ad, std::uint32_t v) -> std::uint32_t {
+          if (static const bool dl = envC("SF3N_DIAG_LISTAS") != nullptr; dl) { g_llMin = std::min(g_llMin, ad); g_llMax = std::max(g_llMax, ad); ++g_llN; }
+          if (static const std::uint32_t bv = envC("SF3N_DIAG_BUSCA") ? std::uint32_t(std::strtoul(envC("SF3N_DIAG_BUSCA"), nullptr, 16)) : 0u; bv && v == bv) {
+              static int nb = 0; if (nb < 300) { ++nb; LOG("BUSCA %08x en %06x (lista %06x)\n", v, ad, g_llActual); } }
+          if (g_hudDir && ad >= g_hudDir && ad < g_hudDir + 4u * std::uint32_t(g_hudFoto.size())) {
+              if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static std::uint64_t n = 0; if ((n++ % 20000u) == 0u) LOG("SOY diag HUD: palabra %06x del HUD (%08x -> %08x), %llu en total\n", ad, v, g_hudFoto[(ad - g_hudDir) >> 2], (unsigned long long)n); }
+              return g_hudFoto[(ad - g_hudDir) >> 2]; }
+          return v; };
+      sf::psx::g_ll_gpu = [](std::uint32_t madr, bool fin) {
+          if (!fin) g_llActual = madr & 0x1ffffcu;
+          if (static const bool dl = envC("SF3N_DIAG_LISTAS") != nullptr; dl) {
+              static std::uint64_t nl = 0; ++nl;
+              if (fin && nl > 4000u && nl < 4200u) LOG("LISTA GPU desde %06x: %u palabras, de %06x a %06x\n", madr, g_llN, g_llMin, g_llMax);
+              if (!fin) { g_llMin = 0xffffffffu; g_llMax = 0; g_llN = 0; } }
+          if (!fin) {
+              if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static int n = 0; if (n < 4000 && (n++ % 200) < 12) LOG("SOY diag: lista DMA GPU desde %08x (esperada %08x, grabada %d)\n", madr, g_soyListaDir, int(g_soyListaLista)); }
+              if (const auto it = g_soyListas.find(madr & 0x1ffffcu); it != g_soyListas.end()) { g_soyLista.swap(it->second); g_soyListas.erase(it); g_soySust = true; g_gpuDescartar = true; return; }
+
+              if (const auto it = g_soyNodos.find(madr & 0x1ffffcu); it != g_soyNodos.end() && g_leeRam) {
+                  const auto& pn = it->second; std::size_t pi = 0; std::uint32_t ad = madr & 0x1ffffcu; g_soyLista.clear(); std::size_t tom = 0;
+
+                  bool entera = envC("SF3N_HUD_SOLO_NODOS") == nullptr;
+                  if (entera) {
+
+                      auto mala = [](std::uint32_t c) { return (c >= 0x01u && c < 0x20u) || (c >= 0x80u && c < 0xe0u); };
+                      std::vector<std::vector<std::uint32_t>> vp, vj;
+                      for (std::size_t q = 0; q < pn.size(); q += 1 + pn[q]) if (pn[q] && q + pn[q] < pn.size() && mala(pn[q + 1] >> 24)) vp.emplace_back(pn.begin() + std::ptrdiff_t(q + 1), pn.begin() + std::ptrdiff_t(q + 1 + pn[q]));
+                      std::uint32_t a5 = madr & 0x1ffffcu;
+                      for (std::uint32_t nodo = 0; nodo < 65536u; ++nodo) { std::uint32_t h = 0; if (!g_leeRam(0x80000000u | a5, h)) break; const std::uint32_t n5 = h >> 24;
+                          if (n5) { std::vector<std::uint32_t> v(n5); for (std::uint32_t k = 0; k < n5; ++k) (void)g_leeRam(0x80000000u | ((a5 + 4u * (k + 1u)) & 0x1ffffcu), v[k]); if (mala(v[0] >> 24)) vj.push_back(std::move(v)); }
+                          if (h & 0x800000u) break; a5 = h & 0x1ffffcu; }
+                      if (vp != vj) { entera = false;
+                          if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static int nm = 0; if (nm++ < 20) LOG("SOY diag HUD: lista %06x: copias de VRAM distintas (pasada %zu, juego %zu)\n", madr, vp.size(), vj.size()); } }
+                  }
+                  if (entera) {
+
+                      std::vector<std::uint32_t> envJ[3]; std::size_t envI[3] = {0, 0, 0};
+                      { std::uint32_t a6 = madr & 0x1ffffcu;
+                        for (std::uint32_t nodo = 0; nodo < 65536u; ++nodo) { std::uint32_t h = 0; if (!g_leeRam(0x80000000u | a6, h)) break;
+                            for (std::uint32_t k = 0; k < (h >> 24); ++k) { std::uint32_t w = 0; (void)g_leeRam(0x80000000u | ((a6 + 4u * (k + 1u)) & 0x1ffffcu), w); const std::uint32_t c = w >> 24; if (c >= 0xe3u && c <= 0xe5u) envJ[c - 0xe3u].push_back(w); }
+                            if (h & 0x800000u) break; a6 = h & 0x1ffffcu; } }
+
+                      std::size_t saltaP = 0;
+                      { std::uint32_t a8 = madr & 0x1ffffcu; std::vector<std::uint32_t> cab;
+                        for (std::uint32_t nodo = 0; nodo < 64u; ++nodo) { std::uint32_t h = 0; if (!g_leeRam(0x80000000u | a8, h)) break; const std::uint32_t n8 = h >> 24; bool sigue = true; std::vector<std::uint32_t> v(n8);
+                            for (std::uint32_t k = 0; k < n8; ++k) { (void)g_leeRam(0x80000000u | ((a8 + 4u * (k + 1u)) & 0x1ffffcu), v[k]); const std::uint32_t c = v[k] >> 24; if (!(v[k] == 0u || c == 0xe3u || c == 0xe4u || c == 0xe5u)) sigue = false; }
+                            if (!sigue) break; cab.insert(cab.end(), v.begin(), v.end()); if (h & 0x800000u) break; a8 = h & 0x1ffffcu; }
+                        g_soyLista = cab;
+
+                        for (std::size_t q = 0; q < pn.size(); q += 1 + pn[q]) { bool cabN = true; for (std::uint32_t k = 0; k < pn[q] && q + 1 + k < pn.size(); ++k) { const std::uint32_t w = pn[q + 1 + k], c = w >> 24; if (!(w == 0u || c == 0xe3u || c == 0xe4u || c == 0xe5u)) cabN = false; } if (!cabN) break; saltaP = q + 1 + pn[q]; } }
+                      for (std::size_t q = saltaP; q < pn.size(); q += 1 + pn[q]) {
+                          const std::uint32_t c0 = (pn[q] && q + 1 < pn.size()) ? (pn[q + 1] >> 24) : 0u;
+                          const bool soloEnv = c0 >= 0xe1u && c0 <= 0xe6u;
+                          for (std::uint32_t k = 0; k < pn[q] && q + 1 + k < pn.size(); ++k) {
+                              std::uint32_t w = pn[q + 1 + k]; const std::uint32_t c = w >> 24;
+                              if (soloEnv && c >= 0xe3u && c <= 0xe5u) { auto& e = envJ[c - 0xe3u]; auto& i2 = envI[c - 0xe3u]; if (!e.empty()) { w = e[std::min(i2, e.size() - 1u)]; ++i2; } }
+                              g_soyLista.push_back(w); } }
+                      g_soyNodos.erase(it); g_soySust = true; g_gpuDescartar = true;
+                      if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static int nn = 0; if ((nn++ % 100) < 3) LOG("SOY diag HUD: lista %06x entera de la pasada (%zu palabras)\n", madr, g_soyLista.size());
+                          if (envC("SF3N_DIAG_HUD_LISTA")) { static int nd = 0; if (nd++ < 6) { std::string t; for (std::size_t q = 0; q < g_soyLista.size() && q < 400; ++q) { char b3[12]; std::snprintf(b3, sizeof b3, " %08x", g_soyLista[q]); t += b3; } LOG("HUDLISTA pasada %06x:%s\n", madr, t.c_str());
+                              t.clear(); std::uint32_t a7 = madr & 0x1ffffcu; for (std::uint32_t nodo = 0; nodo < 65536u && t.size() < 4000; ++nodo) { std::uint32_t h = 0; if (!g_leeRam(0x80000000u | a7, h)) break; for (std::uint32_t k = 0; k < (h >> 24); ++k) { std::uint32_t w = 0; (void)g_leeRam(0x80000000u | ((a7 + 4u * (k + 1u)) & 0x1ffffcu), w); char b3[12]; std::snprintf(b3, sizeof b3, " %08x", w); t += b3; } if (h & 0x800000u) break; a7 = h & 0x1ffffcu; }
+                              LOG("HUDLISTA juego  %06x:%s\n", madr, t.c_str()); } } }
+                      return;
+                  }
+                  for (std::uint32_t nodo = 0; nodo < 65536u; ++nodo) {
+                      std::uint32_t h = 0; if (!g_leeRam(0x80000000u | ad, h)) break;
+                      const std::uint32_t n = h >> 24; std::vector<std::uint32_t> mio(n); for (std::uint32_t k = 0; k < n; ++k) (void)g_leeRam(0x80000000u | ((ad + 4u * (k + 1u)) & 0x1ffffcu), mio[k]);
+                      bool usa = false;
+                      if (static const bool dl = envC("SF3N_DIAG_NODOS") != nullptr; dl && (madr & 0x1ffffcu) >= 0x1f8c00u) { static int nn2 = 0; if (nn2 < 400) { ++nn2; LOG("NODO %06x n %u orden %02x %s\n", ad, n, n ? (mio[0] >> 24) : 0u, (pi < pn.size() && pn[pi] == n && n && pn[pi + 1] != mio[0]) ? "(distinto)" : ""); } }
+                      if (pi < pn.size() && pn[pi] == n && pi + n < pn.size() + 0u && n >= 1u) { const std::uint32_t c1 = mio[0] >> 24, c2 = pn[pi + 1] >> 24; usa = (c1 == c2 && c1 >= 0x20u && c1 < 0x80u); }
+                      if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { if (pi >= pn.size()) ++g_nodSin; else if (pn[pi] != n) ++g_nodLargo; else if (!usa) ++g_nodOrden; else ++g_nodIgual; }
+                      if (usa) { bool dist = false; for (std::uint32_t k = 0; k < n; ++k) { g_soyLista.push_back(pn[pi + 1 + k]); if (pn[pi + 1 + k] != mio[k]) dist = true; } if (dist) ++tom; } else for (auto w : mio) g_soyLista.push_back(w);
+                      if (pi < pn.size()) pi += 1 + pn[pi];
+                      const std::uint32_t nx2 = h & 0xffffffu; if (nx2 & 0x800000u) break; ad = nx2 & 0x1ffffcu;
+                  }
+                  g_soyNodos.erase(it); g_soySust = true; g_gpuDescartar = true;
+                  if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static int nn = 0; if ((nn++ % 100) < 3) LOG("SOY diag HUD: lista %06x, %zu nodos distintos tomados de la pasada (casan %llu, otro largo %llu, otra orden %llu, sin pareja %llu; la pasada %zu palabras)\n", madr, tom, (unsigned long long)g_nodIgual, (unsigned long long)g_nodLargo, (unsigned long long)g_nodOrden, (unsigned long long)g_nodSin, pn.size()); }
+                  g_nodIgual = g_nodLargo = g_nodOrden = g_nodSin = 0;
+              }
+              return; }
+          if (!g_soySust) return;
+          g_soySust = false; g_gpuDescartar = false; ++g_soySustN;
+          if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (g_soySustN % 300u) == 7u) LOG("SOY diag: lista sustituida: la del juego %llu palabras, la de la pasada %zu\n", (unsigned long long)g_gp0Tirados, g_soyLista.size());
+          g_gp0Tirados = 0;
+          for (const auto w : g_soyLista) g_gp0Fn(w);
+      }; }
     m.setCdRomMedia(&media);
     m.attachGpu(&gpu);
     m.attachDmaPort(DmaChannel::gpu, &gpu);
@@ -1588,13 +2997,13 @@ int main(int argc, char** argv) {
     m.attachMdec(&mdec);
     m.attachDmaPort(DmaChannel::mdec_in, &mdec.in);
     m.attachDmaPort(DmaChannel::mdec_out, &mdec.out);
-    g_mdec = &mdec;
+    g_mdec = &mdec; mdec.log = g_log;
     cpu.loadExecutable(exe);
     marcaArranque("ejecutable cargado");
 
     {
         double sp = 4.0;
-        if (const char* e = std::getenv("SF3N_CD_RAPIDO")) sp = std::atof(e);
+        if (const char* e = envC("SF3N_CD_RAPIDO")) sp = std::atof(e);
 #ifdef SF3B_SDL
         else if (window) sp = BootWindow::iniDouble("cd_rapido", 4.0);
 #endif
@@ -1607,8 +3016,9 @@ int main(int argc, char** argv) {
     {
         std::uint32_t xaLo = 0, xaHi = 0;
         try { const auto e = image.find("SCENES1.XA"); xaLo = e.extent_lba; xaHi = e.extent_lba + (e.size + 2047) / 2048; } catch (...) {}
+        crearAudiosVs(image);
         double semis = 0.0;
-        if (const char* e = std::getenv("SF3N_VOCES_TONO")) semis = std::atof(e);
+        if (const char* e = envC("SF3N_VOCES_TONO")) semis = std::atof(e);
 #ifdef SF3B_SDL
         if (window) { window->voice_semitones = semis; voiceSemis = &window->voice_semitones; }
 #endif
@@ -1619,27 +3029,42 @@ int main(int argc, char** argv) {
         static VocesEs vocesEs;
         if (xaHi > xaLo) {
             bool want = g_voces == "es";
-            if (const char* e = std::getenv("SF3N_VOCES_ES")) want = std::atoi(e) != 0;
+            if (const char* e = envC("SF3N_VOCES_ES")) want = std::atoi(e) != 0;
             const bool wantText = g_idioma == "es" || g_idioma == "ru";
             const char* basep = SDL_GetBasePath();
             const std::filesystem::path base = basep ? basep : "";
             const auto list = (base / "voces_es.txt").string();
-            std::string pak = std::getenv("SF3N_VOCES_PAK") ? std::getenv("SF3N_VOCES_PAK") : (base / "voces_es.pak").string();
+            std::string pak = envC("SF3N_VOCES_PAK") ? envC("SF3N_VOCES_PAK") : (base / "voces_es.pak").string();
             g_textos.setLog(g_log);
+            if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_CON_TEXTOS")) g_textos.quitar = [](const std::string& t) {
+                if (!(g_mjOn || g_mjPartida) || !envC("SF3O_MINIJUEGO")) return false;
+                if (t.find("arget") != std::string::npos && t.find("vailab") != std::string::npos && (nat::nowSeconds() - g_mjBajaT < 4.0 || nat::nowSeconds() - nat::g_golpe_t.load() < 1.5)) return true;
+                if (g_mjMiraPropia && (t.find("Target") != std::string::npos || t.find("target") != std::string::npos) && (t.find("vailab") != std::string::npos)) return true;
+                return t == "Mission Failed" || t == "Mission Complete" || (t.size() > 13 && t.compare(t.size() - 13, 13, " Left To Kill") == 0) || t == "One Left To Kill"; };
             if (wantText) {
-                const std::string tp = std::getenv("SF3N_TEXTOS_PAK") ? std::getenv("SF3N_TEXTOS_PAK") : (base / (g_idioma == "ru" ? "textos_ru.pak" : "textos_es.pak")).string();
+                const std::string tp = envC("SF3N_TEXTOS_PAK") ? envC("SF3N_TEXTOS_PAK") : g_idioma == "ru" ? g_pakRu : (base / "textos_es.pak").string();
                 g_textos.ru = g_idioma == "ru";
                 if (g_textos.ru) {
                     const char* kRu[][2] = {{"Flame Thrower", "ОГНЕМЁТ"}, {"Flame Thrower taken", "ВЗЯТ ОГНЕМЁТ"}, {"Flame Thrower ammo taken", "ОГНЕМЁТ: ВЗЯТО ТОПЛИВО"}, {"Flame Thrower ammo maxed", "ОГНЕМЁТ: МАКС. ТОПЛИВА"},
                         {"Gatling Gun", "ПУЛЕМЁТ ГАТЛИНГА"}, {"Gatling Gun taken", "ВЗЯТ ПУЛЕМЁТ ГАТЛИНГА"}, {"Gatling Gun ammo taken", "ГАТЛИНГ: ВЗЯТЫ ПАТРОНЫ"}, {"Gatling Gun ammo maxed", "ГАТЛИНГ: МАКС. ПАТРОНОВ"},
                         {"Hand Taser", "РУЧНОЙ ШОКЕР"}, {"Hand Taser taken", "ВЗЯТ РУЧНОЙ ШОКЕР"}, {"Hand Taser ammo taken", "ШОКЕР: ВЗЯТ ЗАРЯД"}, {"Hand Taser ammo maxed", "ШОКЕР: МАКС. ЗАРЯДА"},
-                        {"Shotgun Stryker", "ДРОБОВИК СТРАЙКЕР"}, {"Shotgun Stryker taken", "ВЗЯТ ДРОБОВИК СТРАЙКЕР"}, {"Shotgun Stryker ammo taken", "СТРАЙКЕР: ВЗЯТЫ ПАТРОНЫ"}, {"Shotgun Stryker ammo maxed", "СТРАЙКЕР: МАКС. ПАТРОНОВ"}};
+                        {"Combat Shotgun", "БОЕВОЙ ДРОБОВИК"}, {"Combat Shotgun taken", "ВЗЯТ БОЕВОЙ ДРОБОВИК"}, {"Combat Shotgun ammo taken", "БОЕВОЙ ДРОБОВИК: ВЗЯТЫ ПАТРОНЫ"}, {"Combat Shotgun ammo maxed", "БОЕВОЙ ДРОБОВИК: МАКС. ПАТРОНОВ"},
+                        {"JYG Revolver .357 taken", "ВЗЯТ JYG REVOLVER .357"}, {"JYG Revolver .357 ammo taken", "JYG REVOLVER .357: ВЗЯТЫ ПАТРОНЫ"}, {"JYG Revolver .357 ammo maxed", "JYG REVOLVER .357: МАКС. ПАТРОНОВ"},
+                        {"Super-G SF1 taken", "ВЗЯТ SUPER-G SF1"}, {"Super-G SF1 ammo taken", "SUPER-G SF1: ВЗЯТЫ ПАТРОНЫ"}, {"Super-G SF1 ammo maxed", "SUPER-G SF1: МАКС. ПАТРОНОВ"}};
                     for (const auto& e : kRu) g_textos.addEntry(e[0], rufont::utf8ToRu(e[1]));
+                    g_textos.addEntry("Special", rufont::utf8ToRu("ОСОБОЕ"));
+                    g_textos.addEntry("Ammo", rufont::utf8ToRu("ПАТРОНЫ")); g_textos.addEntry("Ammo taken", rufont::utf8ToRu("ВЗЯТЫ ПАТРОНЫ")); g_textos.addEntry("Ammo maxed", rufont::utf8ToRu("МАКС. ПАТРОНОВ"));
                 } else {
 
+                g_textos.addEntry("Special", "Especial");
+                g_textos.addEntry("Ammo", "Munici\xf3n"); g_textos.addEntry("Ammo taken", "Munici\xf3n recogida"); g_textos.addEntry("Ammo maxed", "M\xe1x. munici\xf3n");
                 g_textos.addEntry("Flame Thrower", "Lanzallamas"); g_textos.addEntry("Flame Thrower taken", "Lanzallamas recogido");
                 g_textos.addEntry("Flame Thrower ammo taken", "Lanzallamas: munici\xf3n recogida"); g_textos.addEntry("Flame Thrower ammo maxed", "Lanzallamas: m\xe1x. munici\xf3n");
                 }
+                mapasSf2().textos([&](const std::string& en, const std::string& es, const std::string& ru) { g_textos.addEntry(en, g_textos.ru ? rufont::utf8ToRu(ru) : es); });
+                mapasSf1().textos([&](const std::string& en, const std::string& es, const std::string& ru) { g_textos.addEntry(en, g_textos.ru ? rufont::utf8ToRu(ru) : es); });
+                mapasSf1b().textos([&](const std::string& en, const std::string& es, const std::string& ru) { g_textos.addEntry(en, g_textos.ru ? rufont::utf8ToRu(ru) : es); });
+                for (int k = 1; k <= MapasSf2::kN; ++k) { const auto& n = mapaSf2Nombre(k); g_textos.addEntry(n.en, g_textos.ru ? rufont::utf8ToRu(n.ru) : MapasSf2::latin1(n.es)); }
                 if (!g_textos.open(tp, g_log)) LOG("textos castellano: falta %s\n", tp.c_str());
                 else g_textos.placeFiles([&](const std::string& n, std::uint32_t& lba, std::uint32_t& size) {
                     try { const auto e = image.find(n); lba = e.extent_lba; size = std::uint32_t(e.size); return true; } catch (...) { return false; } });
@@ -1686,8 +3111,8 @@ int main(int argc, char** argv) {
 #ifdef SF3B_SDL
             if (window) { on = BootWindow::iniGet("menu_alta_calidad", "1") != "0"; delay = std::atoi(BootWindow::iniGet("titulo_alta_desfase", "3").c_str()); }
 #endif
-            if (const char* e = std::getenv("SF3N_MENU_ALTA")) on = std::atoi(e) != 0;
-            if (const char* e = std::getenv("SF3N_TITULO_DESFASE")) delay = std::atoi(e);
+            if (const char* e = envC("SF3N_MENU_ALTA")) on = std::atoi(e) != 0;
+            if (const char* e = envC("SF3N_TITULO_DESFASE")) delay = std::atoi(e);
             if (on) try {
                 const auto e = image.find("MOVIE1.HOG");
 
@@ -1739,7 +3164,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    if (window) { window->setRam(cpu.ram()); window->soft_vram_ = &gpu.soft.vram; window->player_ptr_addr_ = g_prof->player_pointer; window->hud_source = &gpu.hud; window->hud_valid = &gpu.hud_valid; gpu.on_world = [w = window.get()](const auto& seg) { w->onWorldList(seg); }; gpu.on_scope = [w = window.get()](const auto& seg) { return w->classifyActorPolys(seg); }; }
+    if (window) { window->setRam(cpu.ram()); window->soft_vram_ = &gpu.soft.vram; window->soft_flush_ = [&gpu] { gpu.soft.flushDeferred(); }; window->soft_peek_ = [&gpu](int a, int b, int c2, int d, std::vector<std::uint16_t>& o) { gpu.soft.peekDeferred(a, b, c2, d, o); };    gpu.want_defer = [&window] { return window && window->wantDeferPs1(); }; window->player_ptr_addr_ = g_prof->player_pointer; window->hud_source = &gpu.hud; window->hud_valid = &gpu.hud_valid; gpu.on_world = [w = window.get()](const auto& seg) { w->onWorldList(seg); }; gpu.two_views = [w = window.get()] { return w->twoViewsCapture(); }; gpu.on_scope = [w = window.get()](const auto& seg) { return w->classifyActorPolys(seg); }; }
 #endif
 
     auto w32 = [&](std::uint32_t a, std::uint32_t v) { (void)cpu.write32(a, v); };
@@ -1761,7 +3186,7 @@ int main(int argc, char** argv) {
 
     Bios bios{cpu, m, gpu};
 
-    if (std::getenv("SF3N_SIN_TARJETA") == nullptr) {
+    if (envC("SF3N_SIN_TARJETA") == nullptr) {
 #ifdef SF3B_SDL
         const std::string cardPath = window ? BootWindow::dataDir() + SF3_PARTIDAS "/" + bootExe + "/tarjeta1.mcr" : std::string("tarjeta1.mcr");
 #else
@@ -1776,8 +3201,8 @@ int main(int argc, char** argv) {
         LOG("tarjeta de memoria: %s (%zu partidas, ajustes %s)\n", storeDir.c_str(), bios.store.slots().size(), bios.card.find(CardStore::kSettings) >= 0 ? "si" : "no");
     }
     bios.pad = &pad;
-    const bool movieSkip = std::getenv("SF3B_NOMOVIES") != nullptr;
-    const std::uint32_t movieSkipResult = std::getenv("SF3B_MOVIERET") ? std::uint32_t(std::atoi(std::getenv("SF3B_MOVIERET"))) : 0u;
+    const bool movieSkip = envC("SF3B_NOMOVIES") != nullptr;
+    const std::uint32_t movieSkipResult = envC("SF3B_MOVIERET") ? std::uint32_t(std::atoi(envC("SF3B_MOVIERET"))) : 0u;
     const std::uint64_t ticksPerField = std::uint64_t(PsxMachine::cpu_clock_hz / 59.94);
     const std::uint64_t linesPerField = 263;
     std::uint64_t nextVblank = m.currentTick() + ticksPerField;
@@ -1801,15 +3226,20 @@ int main(int argc, char** argv) {
         std::uint32_t magic = 0x53334653u, version = 6; sr(magic); sr(version);
         if (magic != 0x53334653u || version < 1 || version > 6) { sr.ok = false; return; }
         std::vector<char> fog(currentFog.begin(), currentFog.end()); sr(fog);
-        if (!sr.out) currentFog.assign(fog.begin(), fog.end());
+        if (!sr.out) { currentFog.assign(fog.begin(), fog.end());
+            int k = 0; const auto p = currentFog.find("ARENA"); if (p != std::string::npos) (void)std::sscanf(currentFog.c_str() + p, "ARENA%d", &k);
+            const int s2 = k > 20 && k <= 40 && mapasSf2().ok() ? k - 20 : 0; mapasVersus().v = s2 ? s2 + MapasVersus::kPropios - 1 : 0;
+            if (s2) { char nb[24]; std::snprintf(nb, sizeof nb, "FOG2/ARENA%02d.FOG", k); virtualDisc().cambia(nb, mapasSf2().fog(s2, "ARENA11")); } }
         auto cs = cpu.state(); sr(cs);
         std::vector<std::byte> ram(cpu.ram().begin(), cpu.ram().end()); sr(ram);
         std::vector<std::byte> sp(cpu.scratchpad().begin(), cpu.scratchpad().end()); sr(sp);
         std::vector<std::byte> io(cpu.mmio().begin(), cpu.mmio().end()); sr(io);
         auto ms = m.captureState();
-        sr(ms.cpu_clock_scale); sr(ms.scheduler); sr(ms.interrupts); sr(ms.dma); sr(ms.cdrom); sr(*ms.spu);
-        sr(ms.xa_decoder); sr(ms.timers); sr(ms.pending_cpu_ticks); sr(ms.device_tick_remainder);
-        gpu.state(sr); pad.state(sr); bios.state(sr);
+        static const bool secc = envC("SF3O_SECC") != nullptr;
+        auto SO = [&](const char* n) { if (secc && sr.out) LOG("secc %s %zx\n", n, sr.out->size()); };
+        SO("ini"); sr(ms.cpu_clock_scale); SO("sched"); sr(ms.scheduler); SO("irq"); sr(ms.interrupts); SO("dma"); sr(ms.dma); SO("cd"); sr(ms.cdrom); SO("spu"); sr(*ms.spu);
+        SO("xa"); sr(ms.xa_decoder); SO("tim"); sr(ms.timers); SO("pend"); sr(ms.pending_cpu_ticks); sr(ms.device_tick_remainder);
+        SO("gpu"); gpu.state(sr); SO("pad"); pad.state(sr); SO("bios"); bios.state(sr); SO("fin");
         sr(nextVblank); sr(nextHblank); sr(fields);
         if (version >= 2) pad.state2(sr);
         else if (!sr.out) pad.legacyState();
@@ -1826,10 +3256,11 @@ int main(int argc, char** argv) {
         if (version >= 5) sr(armsSnd);
         if (!sr.out && sr.ok) {
             const bool r1 = cpu.restoreRam(ram), r2 = cpu.restoreScratchpad(sp), r3 = cpu.restoreMmio(io), r4 = m.restoreState(ms);
-            if (!(r1 && r2 && r3 && r4)) LOG("estado: ram %d scratch %d mmio %d maquina %d\n", int(r1), int(r2), int(r3), int(r4));
+            if (!(r1 && r2 && r3 && r4)) { LOG("estado: ram %d scratch %d mmio %d maquina %d (machine.cpp motivo %d, cdrom.cpp linea %d)\n", int(r1), int(r2), int(r3), int(r4), sf::psx::g_psx_validate_why, sf::psx::g_psx_cd_why); }
             sr.ok = r1 && r2 && r3 && r4;
+            if (sr.ok) g_injActive = false;
             cpu.restoreCpuState(cs);
-            if (sr.ok) { if (version < 4) extra.assign(sf::psx::R3000Runtime::extra_ram_size, std::byte{0}); (void)cpu.restoreExtraRam(extra); g_textos.resync(cpu); }
+            if (sr.ok) { if (version < 4) extra.assign(sf::psx::R3000Runtime::extra_ram_size, std::byte{0}); (void)cpu.restoreExtraRam(extra); g_textos.resync(cpu); g_estadoCargado = true; }
             if (sr.ok && version >= 5 && armsSnd.size() == 0x30000) std::copy(armsSnd.begin(), armsSnd.end(), cpu.armsRam().begin() + 0x70000);
 #ifdef SF3B_SDL
 
@@ -1861,15 +3292,13 @@ int main(int argc, char** argv) {
         }
 
         std::vector<char> bankOrder;
-        if (sr.out && window) { for (const auto& n : window->weapon_bank_.ok ? window->weaponBankOrder() : std::vector<std::string>{}) { bankOrder.insert(bankOrder.end(), n.begin(), n.end()); bankOrder.push_back(','); } }
+        if (sr.out && window) { for (const auto& n : window->weapon_bank_.ok ? window->weaponBankOrderSaved() : std::vector<std::string>{}) { bankOrder.insert(bankOrder.end(), n.begin(), n.end()); bankOrder.push_back(','); } }
         if (version >= 6) sr(bankOrder);
-        if (!sr.out && sr.ok && window && window->weapon_bank_.ok && !std::getenv("SF3N_BANCO_SIN_ORDEN")) {
+        if (!sr.out && sr.ok && window && window->weapon_bank_.ok && !envC("SF3N_BANCO_SIN_ORDEN")) {
             std::vector<std::string> order;
-            if (version >= 6 && !std::getenv("SF3N_PRUEBA_ORDEN_HEUR")) { std::string t(bankOrder.begin(), bankOrder.end()); std::size_t p = 0; while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size(); if (q > p) order.push_back(t.substr(p, q - p)); p = q + 1; } }
-            else {
 
-                static const auto initOrder = g_bank_init_order;
-                const auto la = window->weaponBankLayout(initOrder), lb = window->weaponBankLayout(g_bank_v192_order);
+            auto cuenta = [&](const std::vector<std::string>& oa, const std::vector<std::string>& ob) {
+                const auto la = window->weaponBankLayout(oa), lb = window->weaponBankLayout(ob);
                 std::set<std::uint32_t> sa, sb; for (auto& [n, a] : la) sa.insert(a); for (auto& [n, a] : lb) sb.insert(a);
                 int ha = 0, hb = 0; const auto r = cpu.ram();
                 for (std::size_t o = 0; o + 4 <= r.size(); o += 4) {
@@ -1878,9 +3307,21 @@ int main(int argc, char** argv) {
                     const bool ia = sa.count(w), ib = sb.count(w);
                     if (ia && !ib) ++ha; else if (ib && !ia) ++hb;
                 }
+                return std::pair<int, int>{ha, hb}; };
+            if (version >= 6 && !envC("SF3N_PRUEBA_ORDEN_HEUR")) { std::string t(bankOrder.begin(), bankOrder.end()); std::size_t p = 0; while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size(); if (q > p) order.push_back(t.substr(p, q - p)); p = q + 1; } }
+            else {
+
+                static const auto initOrder = g_bank_init_order;
+                const auto [ha, hb] = cuenta(initOrder, g_bank_v192_order);
                 order = hb > ha ? g_bank_v192_order : initOrder;
                 LOG("estado: banco de armas sin orden guardado; punteros actual %d v192 %d -> %s\n", ha, hb, hb > ha ? "v192" : "actual");
             }
+
+            if (auto x = std::find(order.begin(), order.end(), "XASERH.GMD"); x != order.end() && x + 1 != order.end() && *(x + 1) == "COMBATSG.GMD") {
+                auto con = order; con.insert(con.begin() + (x - order.begin()) + 1, "HUECO:2060");
+                if (auto y = std::find(con.begin(), con.end(), "TASERH.GMD"); y != con.end()) con.insert(y + 1, "HUECO:2060");
+                const auto [ha, hb] = cuenta(order, con); LOG("estado: banco de armas sin el hueco de la Stryker: punteros sin %d, con %d\n", ha, hb);
+                if (hb > ha) order = con; }
             if (!order.empty() && window->relayoutWeaponBank(order)) {
                 auto arms = cpu.armsRam();
                 std::fill(arms.begin(), arms.begin() + 0x70000, std::byte{0});
@@ -1889,17 +3330,26 @@ int main(int argc, char** argv) {
             }
         }
     };
+
+    std::vector<char> tituloMem;
+    auto esTitulo = [](const std::string& p) { static const std::string t = "titulo.sf3s"; return p.size() >= t.size() && p.compare(p.size() - t.size(), t.size(), t) == 0; };
     auto saveStateTo = [&](const std::string& path) {
         std::vector<char> buf; Ser sr; sr.out = &buf; serialize(sr);
-        FILE* f = std::fopen(path.c_str(), "wb");
+        if (esTitulo(path)) tituloMem = buf;
+        const std::string tmp = path + "." + std::to_string(std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())) + ".tmp"; std::error_code ec;
+        FILE* f = std::fopen(tmp.c_str(), "wb");
         if (!f) { LOG("estado: no se pudo escribir %s\n", path.c_str()); return false; }
-        std::fwrite(buf.data(), 1, buf.size(), f); std::fclose(f);
+        const bool bien = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size(); const bool cierra = std::fclose(f) == 0;
+        if (!bien || !cierra) { std::filesystem::remove(tmp, ec); LOG("estado: no se pudo escribir %s (disco lleno?)\n", path.c_str()); return false; }
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) { std::error_code e2; std::filesystem::remove(tmp, e2); LOG("estado: no se pudo escribir %s (en uso)\n", path.c_str()); return false; }
         LOG("estado: guardado %s (%zu bytes, t=%.1fs)\n", path.c_str(), buf.size(), double(fields) / 50.0);
         return true;
     };
     auto loadState = [&](const std::string& path) {
         std::vector<char> buf;
         if (FILE* f = std::fopen(path.c_str(), "rb")) { std::fseek(f, 0, SEEK_END); buf.resize(std::size_t(std::ftell(f))); std::fseek(f, 0, SEEK_SET); if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) buf.clear(); std::fclose(f); }
+        if (buf.empty() && esTitulo(path) && !tituloMem.empty()) { buf = tituloMem; LOG("estado: el titulo, de la memoria\n"); }
         if (buf.empty()) { LOG("estado: no existe %s\n", path.c_str()); return false; }
         Ser sr; sr.in = buf.data(); sr.size = buf.size(); serialize(sr);
         ++g_idle_epoch;
@@ -1941,8 +3391,8 @@ int main(int argc, char** argv) {
         };
         makeItems();
         int choice = 0;
-        if (const char* e = std::getenv("SF3N_TARJETA_ELIGE")) choice = std::atoi(e);
-        else if (window && std::getenv("SF3N_TEST") == nullptr) {
+        if (const char* e = envC("SF3N_TARJETA_ELIGE")) choice = std::atoi(e);
+        else if (window && envC("SF3N_TEST") == nullptr) {
             window->openCardPicker(save, items);
             while (!window->quit && window->cardPickResult() == -99) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -2048,7 +3498,6 @@ int main(int argc, char** argv) {
     };
     auto listTick = [&] {
         if (!bios.game_list || !window) return;
-        const bool saving = cardFlow.save_list >= cardFlow.load_list;
         if (cardFlow.list_on) { std::uint32_t scr = 0; (void)cpu.read32(0x8015741cu, scr); if (scr != 4 && !g_list_redraw) cardFlow.list_on = false; }
         const bool on = cardFlow.list_on;
         window->setGameList(on);
@@ -2068,7 +3517,7 @@ int main(int argc, char** argv) {
         }
         int req = window->takeListPage();
         bool del = window->takeListDelete();
-        if (static const char* lp = std::getenv("SF3N_LISTA_PRUEBA"); lp) {
+        if (static const char* lp = envC("SF3N_LISTA_PRUEBA"); lp) {
             std::string s(lp);
             for (std::size_t p = 0; p < s.size();) {
                 auto q = s.find(',', p); if (q == std::string::npos) q = s.size();
@@ -2149,9 +3598,14 @@ int main(int argc, char** argv) {
     auto cardFieldTick = [&] {
         std::uint8_t mode = 0;
         (void)cpu.read8(0x80121b88u, mode);
-        if (mode == 0 && window->inMission() && fields % 10 == 0) {
+
+        static const std::uint64_t copiaCada = std::uint64_t(std::max(1, envC("SF3N_PORT_COPIA_CAMPOS") ? std::atoi(envC("SF3N_PORT_COPIA_CAMPOS")) : 50));
+        if (mode == 0 && window->inMission() && fields % copiaCada == 0) {
             cardFlow.run_snap.clear();
-            Ser sr; sr.out = &cardFlow.run_snap; serialize(sr);
+            Ser sr; sr.out = &cardFlow.run_snap;
+            g_port_estado_sin_pintar = envC("SF3N_PORT_COPIA_PINTA") == nullptr;
+            serialize(sr);
+            g_port_estado_sin_pintar = false;
             cardFlow.run_fog = currentFog;
         }
         if (mode == 9 && cardFlow.prev_mode == 0 && !cardFlow.run_snap.empty()) {
@@ -2176,8 +3630,8 @@ int main(int argc, char** argv) {
             }
         }
         window->setNameEntry(nameOn);
-        if (static const bool nl = std::getenv("SF3N_NOMBRELOG") != nullptr; nl) { static int last = -1; std::uint8_t c = 0; (void)cpu.read8(0x80158de1u + 4 * cur, c); if (c != last) { LOG("nombre: casilla %u = '%c' (%u) on=%d\n", cur, c, c, int(nameOn)); last = c; } }
-        if (static const char* np = std::getenv("SF3N_NOMBRE_PRUEBA"); np) {
+        if (static const bool nl = envC("SF3N_NOMBRELOG") != nullptr; nl) { static int last = -1; std::uint8_t c = 0; (void)cpu.read8(0x80158de1u + 4 * cur, c); if (c != last) { LOG("nombre: casilla %u = '%c' (%u) on=%d\n", cur, c, c, int(nameOn)); last = c; } }
+        if (static const char* np = envC("SF3N_NOMBRE_PRUEBA"); np) {
             double t = 0; char txt[64] = {};
             if (std::sscanf(np, "%lf:%63s", &t, txt) == 2 && fields == std::uint64_t(t * 50)) { std::string v(txt); for (auto& c : v) { if (c == '|') c = '\n'; if (c == '<') c = '\b'; } window->addTyped(v); }
         }
@@ -2222,9 +3676,13 @@ int main(int argc, char** argv) {
         (void)cpu.read32(g_prof->player_pointer, pl);
         if (pl >= 0x80000000u && pl < 0x80200000u) (void)cpu.read32(pl + 0x1d8, act);
         const bool died = mode == 0 && pl && pl == lastPl && (act == 16 || act == 17) && lastAct != 16 && lastAct != 17 && fields > lastLoadField + 2;
-        if (static const bool dl = std::getenv("SF3N_GRITOLOG") != nullptr; dl && (act != lastAct || pl != lastPl)) LOG("grito: accion %u (antes %u) pl %08x (antes %08x) modo %u campo %llu carga %llu\n", act, lastAct, pl, lastPl, unsigned(mode), (unsigned long long)fields, (unsigned long long)lastLoadField);
+        if (static const bool dl = envC("SF3N_GRITOLOG") != nullptr; dl && (act != lastAct || pl != lastPl)) LOG("grito: accion %u (antes %u) pl %08x (antes %08x) modo %u campo %llu carga %llu\n", act, lastAct, pl, lastPl, unsigned(mode), (unsigned long long)fields, (unsigned long long)lastLoadField);
         lastPl = pl; lastAct = act;
-        if (!died || !window || std::getenv("SF3N_SIN_GRITO")) return;
+        if (!died || !window || envC("SF3N_SIN_GRITO")) return;
+#ifdef SF3_MULTIJUGADOR
+
+        if ((g_mjOn || g_mjPartida) && !envC("SF3O_MJ_CON_GRITO")) { LOG("grito de muerte: no en la partida multijugador\n"); return; }
+#endif
 
         std::string fogStem = currentFog;
         if (auto k = fogStem.find_last_of("/\\"); k != std::string::npos) fogStem = fogStem.substr(k + 1);
@@ -2274,7 +3732,7 @@ int main(int argc, char** argv) {
     bool replaying = false;
     std::vector<char> repState;
     std::array<std::uint8_t, 6> repPad{};
-    if (const char* rp = std::getenv("SF3N_REPETIR")) {
+    if (const char* rp = envC("SF3N_REPETIR")) {
         std::vector<std::uint8_t> f;
         if (FILE* fp = std::fopen(rp, "rb")) { std::fseek(fp, 0, SEEK_END); f.resize(std::size_t(std::ftell(fp))); std::fseek(fp, 0, SEEK_SET); if (std::fread(f.data(), 1, f.size(), fp) != f.size()) f.clear(); std::fclose(fp); }
         auto g32 = [&](std::size_t o) { return o + 4 <= f.size() ? std::uint32_t(f[o]) | (std::uint32_t(f[o + 1]) << 8) | (std::uint32_t(f[o + 2]) << 16) | (std::uint32_t(f[o + 3]) << 24) : 0u; };
@@ -2292,7 +3750,7 @@ int main(int argc, char** argv) {
                 std::uint64_t nf = 0;
                 for (std::size_t q = 0; q < repData.size();) {
                     const auto tg = repData[q];
-                    if (tg == 'F') { ++nf; q += 7; } else if (tg == 'A' || tg == 'Y') q += 9; else if (tg == 'T') q += 5; else if (tg == 'M') { g_rep_marks.push_back(nf); ++q; } else break;
+                    if (tg == 'F') { ++nf; q += 7; } else if (tg == 'A' || tg == 'Y') q += 9; else if (tg == 'T') q += 5; else if (tg == 'C') q += 2; else if (tg == 'M') { g_rep_marks.push_back(nf); ++q; } else break;
                 }
                 g_rep_fields = nf;
             }
@@ -2311,6 +3769,7 @@ int main(int argc, char** argv) {
         recCur.start = fields;
         recCur.valid = true;
         recNewSeg = false;
+        if (static const int pausa = envC("SF3N_PRUEBA_PAUSA_MS") ? std::atoi(envC("SF3N_PRUEBA_PAUSA_MS")) : 0; pausa > 0) std::this_thread::sleep_for(std::chrono::milliseconds(pausa));
     };
     auto writeRecording = [&](const std::string& path) {
         const RecSeg& base = recPrev.valid ? recPrev : recCur;
@@ -2341,6 +3800,7 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> emuDone{false};
     auto rebuildHooks = [&] {
+        static std::vector<std::uint64_t> hookBefore; hookBefore = g_hook_bits;
         std::fill(g_hook_bits.begin(), g_hook_bits.end(), 0ull);
         const auto& P = *g_prof;
         for (auto a : {TextosEs::kPrint, 0x800a86b4u, TextosEs::kUpdate, P.world_room, P.room_section, P.actor_rtpt, P.actor_rtpt_x, P.actor_begin, P.actor_begin_x,
@@ -2349,21 +3809,76 @@ int main(int argc, char** argv) {
             addHook(a);
         for (auto a : P.fx_rtps) addHook(a);
         addHook(0x800199d0u);
+        if (envC("SF3N_DIF_DIBUJO") || envC("SF3N_PRUEBA_TERCERO") || envC("SF3N_LEE_DIBUJO")) { addHook(0x800142f4u); addHook(0x8002a8b8u); }
+        if (const char* tfn = envC("SF3N_TRAZA_FUNC")) addHook(std::uint32_t(std::strtoul(tfn, nullptr, 16)));
+        if (envC("SF3O_MINIJUEGO")) { addHook(0x8002e4c8u); addHook(0x8002e3fcu); }
+        if (envC("SF3O_MJ_FIJDIAG")) for (std::uint32_t ha : {0x8004de64u, 0x8004dfe4u, 0x8004e030u, 0x8004e078u, 0x8004e1e4u, 0x8004d8a4u, 0x8007a114u, 0x8004e200u}) addHook(ha);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_CON_ENEMIGOS")) addHook(0x80089434u);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_CON_TEXTOS")) addHook(0x800a9768u);
+        if (envC("SF3O_MJ_PRECDIAG")) addHook(0x8004d5ccu);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_SIN_PROXY") && !envC("SF3O_MJ_PROX_SIN_ESCONDER")) for (std::uint32_t a : {0x80090d00u, 0x800196b4u, 0x8005ae54u, 0x8004dd74u, 0x8004d8a4u}) addHook(a);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_CON_ESCENA")) addHook(envC("SF3O_MJ_ESCENA_ESPERA") ? 0x80050fc4u : 0x80050fa8u);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_CON_ESCENA")) addHook(0x80039ed4u);
+        if (envC("SF3O_DIAG_CAM")) for (std::uint32_t a : {0x800331d4u, 0x800335e8u, 0x80036278u, 0x80057664u}) addHook(a);
+        if (envC("SF3O_MJ_ARENA_FORZADA") || envC("SF3O_MINIJUEGO")) { addHook(0x80036278u); addHook(0x8015f090u); }
+        if (envC("SF3O_MINIJUEGO") && envC("SF3O_MJ_SIN_PROXY") && !envC("SF3O_MJ_SIN_MIRA_NATIVA")) for (std::uint32_t a : {0x8005dc60u, 0x800357d4u, 0x8005d4c4u}) addHook(a);
+        if (envC("SF3N_DIAG_COSAS")) { addHook(0x8008a7c0u); addHook(0x800784f4u); } else if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_SIN_COSAS")) { addHook(0x8008a7c0u); if (!envC("SF3O_MJ_SIN_DANO_COSAS")) addHook(0x8008bae0u); if (!envC("SF3O_MJ_SIN_RECOGER")) { for (std::uint32_t h : {0x800ae4dcu, 0x800ae268u, 0x800ad5acu, 0x800ae9e0u, 0x800aea80u, 0x800aee50u, 0x80065794u, 0x800654e4u, 0x800aee70u, 0x800aefd4u, 0x800ac7a0u}) addHook(h); } }
+        if (envC("SF3O_MINIJUEGO") && envC("SF3O_MJ_SIN_PROXY")) addHook(0x8004e574u);
+    if (envC("SF3O_MINIJUEGO") && envC("SF3O_MJ_SIN_PROXY") && !envC("SF3O_MJ_FIJADO_SIN_BLANCO")) addHook(0x800577e8u);
+        if (envC("SF3O_MINIJUEGO") && envC("SF3O_MJ_SIN_PROXY") && !envC("SF3O_MJ_SIN_POSTURA")) addHook(0x80043dc4u);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_SIN_MIRA_RIVAL")) addHook(0x8005d9d4u);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_TIRO_LIBRE_VIEJO")) addHook(0x8008da0cu);
+        if (envC("SF3N_PRECLOG")) for (std::uint32_t a : {0x8004fd4cu, 0x8004facc}) addHook(a);
+        if (envC("SF3O_FUEGO_DIAG")) for (std::uint32_t a : {0x8004f2f8u, 0x8004f8e0u, 0x8004facc, 0x8004fba4u, 0x8004fc00u, 0x8004fd08u, 0x8004fd24u, 0x8004fd4cu, 0x8004fe08u, 0x8004f5f4u, 0x8008d86cu, 0x8008da0cu}) addHook(a);
+        if (envC("SF3O_MINIJUEGO") && envC("SF3O_MJ_SIN_PROXY") && !envC("SF3O_MJ_SIN_DESVIO")) addHook(0x8008da0cu);
+        if (envC("SF3O_MINIJUEGO") && envC("SF3O_MJ_DIAG")) { addHook(0x8008dc04u); addHook(0x8008e3e4u); }
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_SIN_EXPLOSIONES")) addHook(0x8008ebfcu); if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_SIN_EXPLOSIONES")) addHook(0x8008f114u);
+        if (envC("SF3O_MJ_DIAG_ESCENA")) for (std::uint32_t h : {0x8003993cu, 0x800399e4u, 0x80039ae4u, 0x80039ed0u, 0x800592a4u}) addHook(h);
+        if (const char* dfn = envC("SF3O_DIAG_FN")) { for (const char* q = dfn; q && *q; ) { addHook(std::uint32_t(std::strtoul(q, nullptr, 16))); q = std::strchr(q, ','); if (q) ++q; } }
+        if (envC("SF3N_DIAG_CONTACTOS") || g_modoNPuesto) addHook(0x8001e07cu);
+        if (g_marHooks) addHook(0x8008dc04u);
+        if (const char* dp = envC("SF3N_DIAG_PASOS")) {
+            static unsigned long long d0 = 0, d1 = 0; std::sscanf(dp, "%llu,%llu", &d0, &d1); static auto* cpuP = &cpu; static const std::uint64_t* fP = &fields;
+            sf3_rc_diag = [](std::uint32_t id, const sf3_ctx*) {
+                if (id < 9001u || *fP < d0 || *fP > d1) return;
+                std::uint32_t pe = 0, pp = 0, x = 0, y = 0, z = 0, p2 = 0, pp2 = 0, y2 = 0, x2 = 0; (void)cpuP->read32(0x80768020u, pe); if (pe) (void)cpuP->read32(pe + 0xcu, pp); if (pp) { (void)cpuP->read32(pp, x); (void)cpuP->read32(pp + 4u, y); (void)cpuP->read32(pp + 8u, z); }
+                (void)cpuP->read32(0x8012dd30u, p2); if (p2) (void)cpuP->read32(p2 + 0xcu, pp2); if (pp2) { (void)cpuP->read32(pp2, x2); (void)cpuP->read32(pp2 + 4u, y2); }
+                std::uint32_t ob = 0, hd = 0, h8 = 0, hc = 0, h10 = 0; int nc = 0; if (pe) (void)cpuP->read32(pe + 8u, ob); if (ob) (void)cpuP->read32(ob + 0x28u, hd); for (std::uint32_t nd = hd; nd && nc < 600; ++nc) if (!cpuP->read32(nd + 4u, nd)) break;
+                if (hd) { (void)cpuP->read32(hd + 8u, h8); (void)cpuP->read32(hd + 0xcu, hc); (void)cpuP->read32(hd + 0x10u, h10); }
+                LOG("PASO %u campo %llu E1 %d %d %d c%d cab %08x (%08x %08x %08x) | J2 %d %d\n", id - 9000u, (unsigned long long)*fP, std::int32_t(x), std::int32_t(y), std::int32_t(z), nc, hd, h8, hc, h10, std::int32_t(x2), std::int32_t(y2)); };
+        }
+        else if (const char* dd = envC("SF3N_DIAG_DISPARO"); dd && std::string(dd) == "c") sf3_rc_diag = [](std::uint32_t id, const sf3_ctx* c) {
+            static int n = 0; if (n++ >= 80) return; const std::uint32_t* r = reinterpret_cast<const std::uint32_t*>(c);
+            static const char* nom[5] = {"?", "balazo", "llega", "dano", "fuego"};
+            LOG("DISPARO(C) %s a0 %08x a1 %08x a2 %08x a3 %08x\n", nom[id < 5 ? id : 0], r[4], r[5], r[6], r[7]); };
+        else         if (const char* dd = envC("SF3N_DIAG_DISPARO")) { addHook(0x8004f2f8u); if (std::string(dd) != "fuego") { addHook(0x8008dc04u); addHook(0x8008ccc0u); } }
+        if (envC("SF3N_VISTAS_AISLADAS") || envC("SF3N_SOY_EXTRA") || envC("SF3N_VISTAS_EXTRA")) { addHook(0x80014584u); addHook(0x80014a84u); }
+        if (envC("SF3N_VISTAS_EXTRA")) { addHook(0x8001b10cu); addHook(0x8001bc50u); }
+        if (const char* df = envC("SF3N_DIF_FUNC")) addHook(std::uint32_t(std::strtoul(df, nullptr, 16)));
+        if (envC("SF3N_PRUEBA_TERCERO")) { addHook(0x8015f090u); addHook(0x8016a05cu); addHook(0x8016a3bcu); addHook(0x8016a828u); addHook(0x80022a28u); addHook(0x801692f4u); addHook(0x80147180u); addHook(0x80147130u); addHook(0x80151180u); addHook(0x80151130u); if (decomp_port::g_rc_mode == decomp_port::Mode::off) addHook(0x8004dde4u);     addHook(0x80019738u); }
+        if (const char* vp = envC("SF3N_VOLCAR_EN")) addHook(std::uint32_t(std::strtoul(vp, nullptr, 16)));
         addHook(0x80149cc4u);
         addHook(0x8014f268u);
         addHook(0x800582ecu);
+        addHook(0x8005e8b8u);
         for (std::uint32_t a2 : {0x80148b5cu, 0x80149c04u, 0x8014a124u, 0x8014bbecu, 0x8014beb0u}) addHook(a2);
         addHook(0x8014f0c8u); addHook(0x8014f25cu); addHook(0x80148fb0u); addHook(0x80148d88u); addHook(0x80148e18u); addHook(0x8014a15cu);
+        if (envC("SF3O_MINIJUEGO")) { addHook(0x8005a8e8u); addHook(0x8005b3dcu); }
         addHook(0x80066b8cu);
         addHook(0x800674ecu); addHook(0x8003f07cu);
         addHook(0x8014bc64u);
         addHook(0x80027ab8u);
+        for (const auto& k : kSaltosEscopeta) addHook(k.pc);
+        addHook(0x8005d914u); addHook(0x8003fb80u); addHook(0x80061748u); addHook(0x80060fccu); addHook(0x80060dc0u); addHook(0x80060d98u); addHook(0x80062f80u); addHook(0x80062fdcu); addHook(0x80063030u);
         addHook(0x800277acu);
         addHook(0x8007851cu);
         for (auto a : P.fx_rtpt) addHook(a);
         for (auto a : g_fx_overlay_rtps_all) addHook(a);
         addHook(g_fade_step);
         addHook(g_cam_dir);
+#ifdef SF3_MULTIJUGADOR
+        addHook(0x80031f2cu); addHook(0x80031f78u);
+#endif
         addHook(g_pause_wait);
         addHook(g_weapon_pick);
         addHook(g_radar_blip); addHook(g_radar_blip ? g_radar_blip + 8 : 0);
@@ -2373,20 +3888,1373 @@ int main(int argc, char** argv) {
         addHook(g_radar_fn);
         addHook(g_camupd_in);
         addHook(kDbgTrampRet); addHook(kDbgFrameEnd);
+        if (envC("SF3N_DIAG_GOLPES")) for (std::uint32_t h : {0x8008dc04u, 0x80066e58u, 0x8003f108u}) addHook(h);
+        for (const char* c = envC("SF3N_DIAG_LLAMADAS"); c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) addHook(std::uint32_t(std::strtoul(c, nullptr, 16)));
+        if (mapasSf2().ok()) { addHook(MapasVersus::kLee); addHook(MapasVersus::kPuesto); }
+#ifdef SF3_MULTIJUGADOR
+        addHook(kOnTrampRet); addHook(kAvTrampRet); addHook(kVxRet);
+        if (g_marHooks && !envC("SF3O_SIN_GANCHO_CABEZA")) addHook(0x8004a6b4u);
+        if (envC("SF3O_DIAG_SONIDOS")) { addHook(0x8008fa58u); addHook(0x80090408u); }
+        addHook(0x801509bcu); addHook(0x80150ba4u); addHook(kFrRet);
+        if (g_marHooks && !envC("SF3O_VISTA_CAMARA")) addHook(0x8008779cu);
+        if (g_marHooks && !envC("SF3O_FIJAR_SOLO_J2")) addHook(0x8004dde4u);
+        if (g_marHooks) { addHook(0x8004e408u); addHook(0x80044860u); addHook(0x8004f550u); addHook(0x8004f72cu); addHook(0x8004fa64u); if (!envC("SF3O_DIAG_TIRO")) addHook(0x8004f888u); if (!envC("SF3O_DIAG_FIJAR")) addHook(0x80040270u); if (envC("SF3O_DIAG_CICLO")) { addHook(0x8004ddf8u); addHook(0x8004ee4cu); }
+        if (envC("SF3O_DIAG_PUNT")) addHook(0x8004c498u);
+        if (g_marHooks) { addHook(0x8004d4f4u); addHook(0x800402a4u); addHook(0x8004c940u); addHook(0x8004c758u); }
+        if ((g_marHooks || envC("SF3O_MINIJUEGO")) && !envC("SF3O_SIN_BARRA_OBJETIVO")) { addHook(0x8005b214u); }
+        if (g_marHooks && !envC("SF3O_SIN_RADAR")) { addHook(0x8005dcb8u); addHook(0x8005ab54u); addHook(0x8005ad18u); }
+        if (g_marHooks && !envC("SF3O_DATOS_EXTRA_JUEGO")) { addHook(0x8003b654u); addHook(0x8008c43cu); addHook(0x8008dcacu); }
+        if (g_marHooks && !envC("SF3O_BLOQUE_MENOS1")) for (const auto& u : kMenos1) addHook(u[0]);
+        if (g_marHooks && !envC("SF3O_REVIVIR_JUEGO")) addHook(0x80146e68u);
+        if (g_marHooks && !envC("SF3O_SIN_GUARDA_EXTRAS")) { addHook(0x801515f4u); addHook(0x80146e68u); }
+        if (g_marHooks && !envC("SF3O_ROTULO_MITAD")) { addHook(0x80063fd0u); addHook(0x800640e4u); }
+        if (g_marHooks && !envC("SF3O_RECOGER_JUEGO")) { for (std::uint32_t h : {0x800af3e8u, 0x800ae9e0u, 0x80065400u, 0x800af470u, 0x800aeb70u, 0x80065420u}) addHook(h); addHook(kRcRet); }
+        if (envC("SF3O_DIAG_MANUAL")) for (std::uint32_t a : {0x8004b64cu, 0x8004ba78u, 0x8004ba90u, 0x8004baa8u, 0x8004bae0u, 0x8004bdbcu, 0x8004bd80u, 0x8004bd48u, 0x8004bef8u, 0x8004bf18u, 0x8004be3cu}) addHook(a);
+        if (envC("SF3O_DIAG_TIRO")) { addHook(0x8004f6d8u); addHook(0x8004f888u); addHook(0x8004fd4cu); addHook(0x8004f5f4u); addHook(0x8004f824u); addHook(0x8004f61cu); } }
+        if (envC("SF3O_MINIJUEGO")) addHook(0x80059fdcu);
+        if (envC("SF3O_MINIJUEGO")) addHook(0x80066e58u);
+        if (envC("SF3O_MINIJUEGO") && !envC("SF3O_MJ_CON_BARRAS")) addHook(0x80062740u);
+        if (envC("SF3O_MJ_DIAG_SANGRE")) for (std::uint32_t h : {0x8008bae0u, 0x8008db44u, 0x8008a1d0u, 0x80017200u, 0x8008dbb4u}) addHook(h);
+        if (envC("SF3O_MJ_DIAG_CUCHILLO")) for (std::uint32_t h : {0x80066ec8u, 0x8006724cu, 0x800674fcu, 0x80067184u}) addHook(h);
+        if (g_marHooks) addHook(0x8004d8a4u);
+        if (g_marHooks && envC("SF3O_DIAG_FIJAR")) { addHook(0x8004d8a4u); addHook(0x8004dd6cu); addHook(0x800502ccu); addHook(0x8004dcc0u); addHook(0x8004dd0cu); addHook(0x8004dd3cu); addHook(0x8008779cu); addHook(0x8008781cu); addHook(0x800878b8u); addHook(0x8004af9cu); addHook(0x8004afa4u); addHook(0x800402a4u); addHook(0x80040270u); addHook(0x800403e8u); addHook(0x80040430u); addHook(0x80040348u); }
+#endif
         addHook(kMenuLoopPc);
-        if (std::getenv("SF3N_LOGDANO")) addHook(0x8008bae0u);
+        addHook(0x8004f2f8u); addHook(0x8004b64cu); addHook(0x8003baa4u);
+        addHook(0x8003b3ccu);
+if (static const char* dv = envC("SF3N_PORT_VLC"); !dv || std::strcmp(dv, "no") != 0) addHook(0x800c4a08u);
+        if (envC("SF3N_LOGDANO")) addHook(0x8008bae0u);
+
+        if (decomp_port::g_rc_mode != decomp_port::Mode::off) {
+            using namespace decomp_port;
+            g_port_hook_bits = g_hook_bits;
+            rcVerifyCode();
+            rcClosure(g_hook_bits.data());
+            static const char* solo = envC("SF3N_RC_SOLO");
+            static const char* zona = envC("SF3N_RC_ZONA");
+            std::uint32_t zlo = 0, zhi = 0xffffffffu; if (zona) std::sscanf(zona, "%x-%x", &zlo, &zhi);
+            int n = 0;
+            for (int i = 0; i < sf3_rc_tabla_n; ++i) {
+                const sf3_rc& f = sf3_rc_tabla[i];
+                bool on = f.dir >= zlo && f.dir < zhi;
+                if (solo) { char b[16]; std::snprintf(b, sizeof b, "%08x", f.dir); on = std::strstr(solo, b) != nullptr; }
+                if (!sf3_rc_vale[i]) on = false;
+                g_rc_on[std::size_t(i)] = on;
+                if (on) {
+                    ++n;
+                    if (g_rc_mode == Mode::use) for (int q = 0; q < f.n_entradas; ++q) addHook(f.entradas[2 * q]);
+                    else addHook(f.dir);
+                }
+            }
+            static int lastN = -1; if (g_np.on) LOG("rc: rehechos los enganches en el campo de red %u: %d funciones\n", g_np.frame, n); if (n != lastN) { lastN = n; int c = 0; for (char v : g_rc_cerrada) c += v; int pq = 0; for (char v : g_rc_igual) pq += !v; LOG("rc: %d funciones traducidas enganchadas (%d cerradas de %d; %d con el codigo cambiado por el port)\n", n, c, sf3_rc_tabla_n, pq); }
+            for (const auto& pd : g_rc_pending) addHook(pd.ra);
+        }
+        if (decomp_port::g_mode != decomp_port::Mode::off) for (int i = 0; i < sf3_tabla_n; ++i) if (decomp_port::g_enabled[std::size_t(i)]) addHook(sf3_tabla[i].dir);
+        for (const auto& pd : decomp_port::g_pending) addHook(pd.ra);
+        if (hookBefore != g_hook_bits) { ++g_hook_gen; if (envC("SF3N_JIT_STATS")) LOG("enganches cambiados (%llu)\n", (unsigned long long)g_hook_gen); }
     };
     rebuildHooks();
 
-    const bool dbgEnv = std::getenv("SF3N_VOZLOG") || std::getenv("SF3N_PCTRACE") || std::getenv("SF3N_GTEPROF") || std::getenv("SF3N_GTESCAN") ||
-                        std::getenv("SF3N_ACTTRACE") || std::getenv("SF3N_OBJTRACE") || std::getenv("SF3N_CDCALLER") || std::getenv("SF3N_TEXTRET") ||
-                        std::getenv("SF3B_MOVTRACE") || std::getenv("SF3N_KILL") || std::getenv("SF3N_WATCH") || std::getenv("SF3N_FINDW");
-    const bool genericIdle = std::getenv("SF3N_NOIDLE") == nullptr && std::getenv("SF3N_NOIDLE2") == nullptr;
+    const bool dbgEnv = envC("SF3N_VOZLOG") || envC("SF3N_PCTRACE") || envC("SF3N_GTEPROF") || envC("SF3N_GTESCAN") ||
+                        envC("SF3N_ACTTRACE") || envC("SF3N_OBJTRACE") || envC("SF3N_CDCALLER") || envC("SF3N_TEXTRET") ||
+                        envC("SF3B_MOVTRACE") || envC("SF3N_KILL") || envC("SF3N_WATCH") || envC("SF3N_FINDW");
+    const bool genericIdle = envC("SF3N_NOIDLE") == nullptr && envC("SF3N_NOIDLE2") == nullptr;
+
+    static const bool fastLoop = !dbgEnv && envC("SF3N_BUCLE_VIEJO") == nullptr && envC("SF3N_LUZPC") == nullptr && envC("SF3N_ACCIONLOG") == nullptr;
+    static const bool hotStats = envC("SF3N_CALIENTES") != nullptr;
+    static const bool batchOn = fastLoop && !hotStats && envC("SF3N_SIN_LOTES") == nullptr;
+    static const bool pureOn = batchOn && envC("SF3N_SIN_PURAS") == nullptr;
+    static std::uint32_t prevPc = 0;
+
+    static std::uint32_t idleLastPc = 0;
+
+    static std::uint32_t idlePc = 0;
+    static std::uint32_t idleRegs[34];
+    static int idleCount = 0;
+    static std::uint64_t epochSeen = 0;
+
+    auto idleNeedsBody = [&](std::uint32_t pcNow) -> bool {
+        if (epochSeen != g_idle_epoch) return true;
+        const auto& st = cpu.state();
+        std::uint32_t regsNow[34];
+        std::memcpy(regsNow, st.gpr.data(), 32 * 4); regsNow[32] = st.hi; regsNow[33] = st.lo;
+        if (pcNow == idlePc && std::memcmp(regsNow + 1, idleRegs + 1, 33 * 4) == 0) return true;
+        idlePc = pcNow; std::memcpy(idleRegs, regsNow, sizeof idleRegs); idleCount = 0;
+        return false;
+    };
+    auto idleCheck = [&]() -> bool {
+        auto& lastPc = idleLastPc;
+        bool advanced = false;
+        if (epochSeen != g_idle_epoch) { epochSeen = g_idle_epoch; lastPc = idlePc = 0; idleCount = 0; }
+        const auto& st = cpu.state();
+        const auto pcNow = st.pc;
+        if (!g_congelado && genericIdle && pcNow < lastPc && lastPc - pcNow < 256 && bios.saved.empty() && !st.branch_delay_slot) {
+
+            std::uint32_t regsNow[34];
+            std::memcpy(regsNow, st.gpr.data(), 32 * 4); regsNow[32] = st.hi; regsNow[33] = st.lo;
+            if (pcNow == idlePc && std::memcmp(regsNow + 1, idleRegs + 1, 33 * 4) == 0) {
+                if (++idleCount >= 2) {
+                    const auto now = m.currentTick();
+                    const auto target = std::min(nextHblank, nextVblank);
+                    if (target > now) { m.advanceTicks(target - now); advanced = true; }
+                    ++g_idle_skips;
+                }
+            } else { idlePc = pcNow; std::memcpy(idleRegs, regsNow, sizeof idleRegs); idleCount = 0; }
+        }
+        lastPc = pcNow;
+        return advanced;
+    };
     auto emulate = [&] {
+
+    decomp_port::init();
+    sf3_ram = reinterpret_cast<std::uint8_t*>(const_cast<std::byte*>(cpu.ram().data()));
+    sf3_spad = reinterpret_cast<std::uint8_t*>(const_cast<std::byte*>(cpu.scratchpad().data()));
+    sf3_gte_estado = const_cast<sf::psx::GteState*>(&cpu.state().gte);
+    decomp_port::g_call = [&](std::uint32_t dir, const std::uint32_t* a, int n, std::uint32_t sp) { return bios.gameCall(dir, a, n, sp, decomp_port::g_mode == decomp_port::Mode::use); };
+    decomp_port::g_io_r = [&](std::uint32_t a, int n) -> std::uint32_t { if (n == 1) { std::uint8_t v = 0; (void)cpu.read8(a, v); return v; } if (n == 2) { std::uint16_t v = 0; (void)cpu.read16(a, v); return v; } std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+    decomp_port::g_io_w = [&](std::uint32_t a, std::uint32_t v, int n) { if (n == 1) (void)cpu.write8(a, std::uint8_t(v)); else if (n == 2) (void)cpu.write16(a, std::uint16_t(v)); else (void)cpu.write32(a, v); };
+
+    sf3_rc_anidar = decomp_port::g_rc_mode == decomp_port::Mode::use ? 0 : 1;
+    decomp_port::g_rc_lim = [&]() -> std::uint32_t {
+        const std::uint64_t k = m.ticksBeforeFlush();
+        std::uint64_t lim = k > 1 ? k - 1 : 0;
+        std::uint64_t linea = std::min(nextHblank, nextVblank);
+        if (const auto ack = pad.ackAt()) linea = std::min(linea, ack);
+        const std::uint64_t now = m.currentTick();
+        lim = std::min(lim, linea > now ? linea - now : 0);
+        return std::uint32_t(std::min<std::uint64_t>(lim, 0xfffffff0u));
+    };
+    decomp_port::g_emu = [&](sf3_ctx* c, std::uint32_t ret, std::uint32_t sp0) { if (c->pc >= 0x800f0000u && c->pc < 0x8010c000u) decomp_port::g_rc_psyq = true; bios.emuSeguir(c, ret, sp0, !decomp_port::g_rc_timeless); };
+    if (decomp_port::g_rc_mode != decomp_port::Mode::off) {
+        LOG("rc: %d funciones traducidas, modo %s\n", sf3_rc_tabla_n, decomp_port::g_rc_mode == decomp_port::Mode::check ? "comprobar" : "usar");
+        static FILE* rlog = g_log; std::atexit([] { decomp_port::rcSummary(rlog); });
+    }
+    if (decomp_port::g_mode != decomp_port::Mode::off) {
+        LOG("decomp: %d funciones decompiladas, modo %s\n", sf3_tabla_n, decomp_port::g_mode == decomp_port::Mode::check ? "comprobar" : "usar");
+        static FILE* dlog = g_log; std::atexit([] { decomp_port::summary(dlog); });
+    }
+
+    if (const char* cv = envC("SF3N_COBERTURA")) {
+        static std::vector<std::uint32_t> cov(2 * 0x80000u, 0u); static std::string covPath = cv;
+        sf::psx::g_cov = cov.data();
+        std::atexit([] { if (FILE* f = std::fopen(covPath.c_str(), "wb")) { std::fwrite(cov.data(), 4, cov.size(), f); std::fclose(f); } });
+    }
     while (fields < totalFields) {
+        g_diagVueltas.fetch_add(1, std::memory_order_relaxed); g_diagPaso = "inicio";
+        if (static bool vig = false; !vig && envC("SF3O_DIAG_LATIDO")) { vig = true; std::thread([&cpu] { std::uint64_t ult = 0; int quieto = 0; for (;;) { std::this_thread::sleep_for(std::chrono::seconds(1)); const auto v = g_diagVueltas.load(); if (v == ult) { if (++quieto == 4) LOG("VIGILANTE: el bucle no avanza (paso %s, pc %08x ra %08x)\n", (const char*)g_diagPaso, cpu.state().pc, cpu.state().gpr[31]); } else quieto = 0; ult = v; } }).detach(); }
+        if (static const bool lt = envC("SF3O_DIAG_LATIDO") != nullptr; lt) if (static std::uint64_t vueltas = 0; (++vueltas & 0xffffu) == 0u) {
+            static auto tl = std::chrono::steady_clock::now(); const auto ahora = std::chrono::steady_clock::now();
+            if (ahora - tl > std::chrono::seconds(4)) { tl = ahora; LOG("latido inicio: campo %llu congelado %d pc %08x vueltas %llu\n", (unsigned long long)fields, int(g_congelado), cpu.state().pc, (unsigned long long)vueltas); } }
+#ifdef SF3_MULTIJUGADOR
+
+        if (static const char* pg = envC("SF3N_PRUEBA_GOLPE"); pg && g_np.on && window) {
+            static int from = 0, every = 1, count = 0; static bool parsed = std::sscanf(pg, "%d:%d:%d", &from, &every, &count) == 3;
+            static std::uint32_t last = ~0u;
+            if (parsed && g_np.frame != last && int(g_np.frame) >= from && (int(g_np.frame) - from) % every == 0 && (int(g_np.frame) - from) / every < count) { last = g_np.frame; window->testHit(45); }
+        }
+#endif
+        if (sf::psx::g_cov) sf::psx::g_cov_fase = (window && window->inMission()) ? 1 : 0;
+
+        if (static const int tf = envC("SF3O_TRAZA") ? std::atoi(envC("SF3O_TRAZA")) : -1; tf >= 0 && g_np.on && (g_np.frame == std::uint32_t(tf) || g_np.frame + 1 == std::uint32_t(tf))) {
+            static FILE* tr = std::fopen("traza.txt", "w");
+            const auto& st = cpu.state(); std::uint64_t h = 1469598103934665603ull; for (int i = 0; i < 32; ++i) h = (h ^ st.gpr[std::size_t(i)]) * 1099511628211ull;
+            std::fprintf(tr, "%u %08x %llu %016llx\n", g_np.frame, st.pc, (unsigned long long)m.currentTick(), (unsigned long long)h);
+        }
+        if (static const bool perf = envC("SF3N_RC_PERFIL") != nullptr; perf) {
+            static std::map<std::uint32_t, std::uint64_t> h; static std::uint64_t q = 0;
+            if ((++q & 1023u) == 0) ++h[cpu.state().pc];
+            if ((q & ((1u << 22) - 1)) == 0) { std::vector<std::pair<std::uint64_t, std::uint32_t>> v; for (auto& [k, n] : h) v.push_back({n, k}); std::sort(v.rbegin(), v.rend()); for (std::size_t i = 0; i < v.size() && i < 12; ++i) LOG("PERFIL %08x %llu\n", v[i].second, (unsigned long long)v[i].first); }
+        }
         const bool pcHot = dbgEnv || hookPc(cpu.state().pc);
+        if (pcHot && cpu.state().pc == 0x8001e07cu) sf3_diag_sala(cpu.state().gpr[4]);
+        { static std::uint64_t pasosC = 0, avisos = 0;
+          if (!g_congelado) pasosC = 0;
+          else if ((++pasosC & 0x3ffffffu) == 0u && avisos++ < 20) LOG("PASADA LARGA: %llu pasos congelados, pc %08x ra %08x (descartar %d)\n", (unsigned long long)pasosC, cpu.state().pc, cpu.state().gpr[31], int(g_gpuDescartar)); }
+
+        if (pcHot) if (static const char* vp = envC("SF3N_VOLCAR_EN"); vp) {
+            static const std::uint32_t va = std::uint32_t(std::strtoul(vp, nullptr, 16)); static bool hecho = false;
+            if (!hecho && cpu.state().pc == va && (!envC("SF3N_VOLCAR_TRAS") || fields >= std::strtoull(envC("SF3N_VOLCAR_TRAS"), nullptr, 10))) {   hecho = true; char nm[64]; std::snprintf(nm, sizeof nm, "volcado_%08x.bin", va);
+                if (FILE* f = std::fopen(nm, "wb")) { const auto r = cpu.ram(); std::fwrite(r.data(), 1, r.size(), f); std::fclose(f); }
+                LOG("volcado de la RAM en %08x (ra %08x)\n", va, cpu.state().gpr[31]); }
+        }
+
+        if (pcHot) if (static const char* dd = envC("SF3N_DIF_DIBUJO"); dd) {
+            static std::vector<std::uint8_t> antes; static int fase = 0; static int veces = 0;
+            const auto ppc = cpu.state().pc;
+            if (fase == 0 && ppc == 0x800142f4u && fields >= std::strtoull(dd, nullptr, 0)) {
+                { const auto* rb = reinterpret_cast<const std::uint8_t*>(&cpu.ram()[0]); antes.assign(rb, rb + 0x200000); } fase = 1;
+            } else if (fase == 1 && ppc == 0x8002a8b8u) {
+                FILE* f = std::fopen("dif_dibujo.txt", veces ? "a" : "w");
+                if (f) {
+                    std::fprintf(f, "campo %llu\n", (unsigned long long)fields);
+                    const auto* r = reinterpret_cast<const std::uint8_t*>(&cpu.ram()[0]); std::uint32_t a = 0; std::size_t total = 0;
+                    while (a < 0x200000u) {
+                        if (r[a] == antes[a]) { ++a; continue; }
+                        std::uint32_t b = a, ult = a; while (b < 0x200000u && b - ult < 64) { if (r[b] != antes[b]) ult = b; ++b; }
+                        std::fprintf(f, "  %08x-%08x (%u bytes)\n", 0x80000000u + a, 0x80000000u + ult + 1, ult + 1 - a); total += ult + 1 - a; a = ult + 1;
+                    }
+                    std::fprintf(f, "  total %zu\n", total); std::fclose(f);
+                }
+                fase = ++veces < 3 ? 0 : 2;
+            }
+        }
+
+        if (static const char* dfn = envC("SF3N_DIF_FUNC"); dfn) {
+            static const std::uint32_t fa = std::uint32_t(std::strtoul(dfn, nullptr, 16));
+            static std::vector<std::uint8_t> antes; static std::uint32_t vuelta = 0; static int veces = 0;
+            const auto ppc = cpu.state().pc;
+            if (pcHot && ppc == fa && !vuelta && veces < 8) {
+                const auto* rb = reinterpret_cast<const std::uint8_t*>(&cpu.ram()[0]); antes.assign(rb, rb + 0x200000); vuelta = cpu.state().gpr[31];
+                LOG("DIF_FUNC: entra %08x (ra %08x) a0 %08x a1 %08x campo %llu\n", fa, vuelta, cpu.state().gpr[4], cpu.state().gpr[5], (unsigned long long)fields);
+                addHook(vuelta);
+            } else if (vuelta && ppc == vuelta) {
+                FILE* f = std::fopen("dif_func.txt", veces ? "a" : "w");
+                if (f) {
+                    std::fprintf(f, "llamada %d (campo %llu, v0 %08x)\n", veces, (unsigned long long)fields, cpu.state().gpr[2]);
+                    const auto* r = reinterpret_cast<const std::uint8_t*>(&cpu.ram()[0]); std::uint32_t a = 0;
+                    while (a < 0x200000u) {
+                        if (r[a] == antes[a]) { ++a; continue; }
+                        std::uint32_t b = a, ult = a; while (b < 0x200000u && b - ult < 16) { if (r[b] != antes[b]) ult = b; ++b; }
+                        std::fprintf(f, "  %08x-%08x (%u)\n", 0x80000000u + a, 0x80000000u + ult + 1, ult + 1 - a); a = ult + 1;
+                    }
+                    std::fclose(f);
+                }
+                vuelta = 0; ++veces;
+            }
+        }
+
+        if (pcHot) if (static const char* tfn = envC("SF3N_TRAZA_FUNC"); tfn) {
+            static std::uint32_t fa = 0; static unsigned long long desde = 0; static bool hecho = false;
+            if (!fa) std::sscanf(tfn, "%x:%llu:%d:%d", &fa, &desde, &sf::psx::g_traza_saltar, &sf::psx::g_traza_veces);
+            if (!hecho && fields >= desde) { hecho = true; sf::psx::g_traza_fa = fa; sf::psx::g_traza_f = std::fopen("traza_llamadas.txt", "w"); sf::psx::g_traza_armada = true; g_trazaLlamadas = 1; LOG("TRAZA: armada %08x en el campo %llu\n", fa, (unsigned long long)fields); }
+            if (g_trazaLlamadas > 0 && !sf::psx::g_traza_armada) g_trazaLlamadas = 0;
+        }
+
+        if (static const char* ve = envC("SF3N_VIGILAR_ESCRITURA"); ve) {
+            static bool puesto = false; static std::uint32_t lo = 0, hi = 0; static const sf::psx::R3000State* stp = nullptr; static FILE* f = nullptr; static int n = 0;
+            if (!puesto) { puesto = true; std::sscanf(ve, "%x-%x", &lo, &hi); lo &= 0x1fffffu; hi &= 0x1fffffu; stp = &cpu.state(); f = std::fopen("vigilar_escritura.txt", "w");
+                sf::psx::g_write_watch = [](std::uint32_t ph, int w) { if (ph >= lo && ph < hi && f && n++ < 200000) { std::fprintf(f, "%08x %08x %08x %d red %u on %d val %08x campo %llu\n", stp->pc, stp->gpr[31], ph | 0x80000000u, w, g_np.frame, int(g_np.on), sf::psx::g_write_watch_val, (unsigned long long)g_campoVigila); if (n < 20000 || (n & 1023) == 0) std::fflush(f); } };
+            }
+        }
+
+        if (static const char* vl = envC("SF3N_VIGILAR_LECTURA"); vl) {
+            static bool puesto = false; static std::map<std::pair<std::uint32_t, std::uint32_t>, std::pair<std::uint64_t, std::uint32_t>> m_;
+            static std::uint64_t nlec = 0;
+            if (!puesto) { puesto = true; std::uint32_t lo = 0, hi = 0; std::sscanf(vl, "%x-%x", &lo, &hi);
+                sf::psx::g_read_watch_lo = lo & 0x1fffffu; sf::psx::g_read_watch_hi = hi & 0x1fffffu;
+                sf::psx::g_read_watch = [](std::uint32_t a, std::uint32_t pc, std::uint32_t ra) { auto& e = m_[{pc, ra}]; ++e.first; e.second = a; if ((++nlec % 200) == 0) {
+                    if (FILE* f = std::fopen("vigilar_lectura.txt", "w")) { for (const auto& [k, v] : m_) std::fprintf(f, "pc %08x ra %08x  %llu lecturas (ultima %08x)\n", k.first, k.second, (unsigned long long)v.first, 0x80000000u + v.second); std::fclose(f); } } };
+            }
+        }
+
+        if (pcHot) if (static const bool ld = envC("SF3N_LEE_DIBUJO") != nullptr; ld) {
+            static std::vector<std::uint8_t> antes, marca(0x200000, 0);
+            static std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> lecturas;
+            static bool dentro = false; static std::uint64_t cuadros = 0;
+            static bool puesto = false;
+            if (!puesto) { puesto = true;
+                sf::psx::g_write_watch = [](std::uint32_t ph, int w) { for (int i = 0; i < w; ++i) marca[(ph + std::uint32_t(i)) & 0x1fffffu] = 0; };
+                sf::psx::g_read_watch = [](std::uint32_t a, std::uint32_t pc, std::uint32_t) { if (marca[a]) { marca[a] = 0; ++lecturas[{pc, a}]; } };
+                sf::psx::g_read_watch_lo = 0; sf::psx::g_read_watch_hi = 0x1ff000u;
+            }
+            const auto ppc = cpu.state().pc;
+            std::uint16_t mis = 0; (void)cpu.read16(0x8012e2c4u, mis);
+            if (ppc == 0x800142f4u && mis >= 0x1d) {
+                std::fill(marca.begin(), marca.end(), 0);
+                const auto* rb = reinterpret_cast<const std::uint8_t*>(&cpu.ram()[0]); antes.assign(rb, rb + 0x200000); dentro = true;
+                sf::psx::g_read_watch_hi = 0;
+            } else if (ppc == 0x8002a8b8u && dentro) {
+                const auto* r = reinterpret_cast<const std::uint8_t*>(&cpu.ram()[0]);
+                for (std::uint32_t a = 0; a < 0x1ff000u; ++a) if (r[a] != antes[a]) marca[a] = 1;
+                dentro = false; sf::psx::g_read_watch_hi = 0x1ff000u;
+                if ((++cuadros % 200) == 0) {
+                    std::map<std::uint32_t, std::pair<std::uint64_t, std::set<std::uint32_t>>> porPc;
+                    for (const auto& [k, v] : lecturas) { auto& e = porPc[k.first]; e.first += v; if (e.second.size() < 12) e.second.insert(k.second); }
+                    if (FILE* f = std::fopen("lee_dibujo.txt", "w")) {
+                        std::fprintf(f, "cuadros %llu\n", (unsigned long long)cuadros);
+                        for (const auto& [pc, e] : porPc) { std::fprintf(f, "pc %08x  %llu lecturas:", pc, (unsigned long long)e.first); for (auto a : e.second) std::fprintf(f, " %08x", 0x80000000u + a); std::fprintf(f, "\n"); }
+                        std::fclose(f);
+                    }
+                }
+            }
+        }
+
+        if (pcHot) if (static const bool va = envC("SF3N_VISTAS_AISLADAS") != nullptr; va) {
+            static std::vector<std::byte> ram0, spad0; static sf::psx::R3000State st0; static bool dentro = false; static std::uint64_t veces = 0;
+            const auto ppc = cpu.state().pc;
+            std::uint32_t w0 = 0; (void)cpu.read32(ppc, w0);
+            if (ppc == 0x80014584u && w0 == 0x3c158012u && !dentro && g_np.on) {
+                ram0.assign(cpu.ram().begin(), cpu.ram().end()); spad0.assign(cpu.scratchpad().begin(), cpu.scratchpad().end());
+                st0 = cpu.state();
+                auto s2 = cpu.state(); s2.cop0_cause &= ~(1u << 10); cpu.restoreCpuState(s2);
+                dentro = true; g_congelado = true;
+
+                if (envC("SF3N_VISTA_LOCAL")) {
+                    const bool soyJ2 = !g_np.host;
+                    (void)cpu.write32(soyJ2 ? 0x80123660u + 0x14u : 0x80123c00u + 0x14u, 0xffffffffu);
+                }
+            } else if (ppc == 0x80014a84u && dentro) {
+                (void)cpu.restoreRam(ram0); (void)cpu.restoreScratchpad(spad0);
+                auto s2 = cpu.state(); s2.gte = st0.gte; s2.cop0_cause = (s2.cop0_cause & ~(1u << 10)) | (st0.cop0_cause & (1u << 10)); cpu.restoreCpuState(s2);
+                dentro = false; g_congelado = false;
+                if (!veces++) LOG("VISTAS_AISLADAS: el dibujo de las vistas va aparte (tiempo congelado, RAM como estaba)\n");
+            }
+        }
+
+        if (pcHot) if (const char* se = g_envSoy; se) {
+            static std::vector<std::byte> ram0, spad0, ext0, io0; static sf::psx::R3000State st0, stFin; static sf::psx::PsxMachineState ms0; static std::uint32_t gdir = 0; static bool gfld = false;
+            static bool enPasada = false; static std::uint64_t veces = 0; static std::uint32_t yoUlt = 0;
+            static std::uint32_t idl[5]; static std::uint32_t idlR[34]; static int idlC = 0;
+            static bool abortPuesto = false;
+            if (!abortPuesto) { abortPuesto = true;
+                g_abortarPasada = [&cpu, &m, &gpu, &window]() -> bool {
+                    if (!enPasada) return false;
+                    static int n = 0; if (n++ < 10) LOG("SOY_EXTRA: la pasada fallo en %08x (ra %08x): se deja este cuadro\n", cpu.state().pc, cpu.state().gpr[31]);
+                    (void)cpu.restoreRam(ram0); (void)cpu.restoreScratchpad(spad0); (void)cpu.restoreExtraRam(ext0); (void)m.restoreState(ms0); (void)cpu.restoreMmio(io0); gpu.setDmaDir(gdir, gfld);
+                    cpu.restoreCpuState(stFin);
+                    prevPc = idl[0]; idleLastPc = idl[1]; idlePc = idl[2]; std::memcpy(idleRegs, idlR, sizeof idlR); idleCount = idlC;
+                    enPasada = false; g_congelado = false;
+#ifdef SF3B_SDL
+                    if (window) window->pass_capture_ = false;
+#endif
+                    return true; };
+            }
+            const auto ppc = cpu.state().pc;
+            std::uint32_t w0 = 0; (void)cpu.read32(ppc, w0);
+            if (ppc == 0x80014584u && w0 == 0x3c158012u && !enPasada && !g_congelado) { { std::uint32_t pi = 0; (void)cpu.read32(0x80142edcu, pi); (void)cpu.write32(SF3_PRIM_INI, pi); }
+                if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static std::uint64_t wFin = 0, n = 0; if (n++ % 300u == 1u) LOG("SOY diag: palabras a la GPU desde el final del bucle anterior hasta aqui: %llu\n", (unsigned long long)(gpu.gp0_words - wFin)); g_soyW0 = gpu.gp0_words; wFin = 0; (void)wFin; }
+            }
+            else if (ppc == 0x80014a84u && !enPasada && g_np.on && !g_congelado) {
+                st0 = inicioBucleVistas(cpu);
+                if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static std::uint64_t n = 0; if (n++ % 300u == 1u) LOG("SOY diag: palabras a la GPU en el bucle normal: %llu\n", (unsigned long long)(gpu.gp0_words - g_soyW0));
+                    if (n % 300u == 2u || n % 300u == 3u) { std::uint32_t pe = 0, gp = cpu.state().gpr[28], g26 = 0; (void)cpu.read32(0x80142edcu, pe); (void)cpu.read32(gp + 0x24u, g26);
+                        LOG("SOY diag: primitivas %08x..%08x gp=%08x gp+0x26=%u\n", [&]{ std::uint32_t v = 0; (void)cpu.read32(SF3_PRIM_INI, v); return v; }(), pe, gp, g26 >> 16);
+                        for (std::uint32_t k = 0; k < 12; ++k) { std::uint32_t o[5]; for (int j = 0; j < 5; ++j) (void)cpu.read32(0x80123270u + 0x14u * k + 4u * j, o[j]); LOG("  OT %u: %08x %08x %08x %08x %08x\n", k, o[0], o[1], o[2], o[3], o[4]); }
+                        for (std::uint32_t k = 0; k < 24; k += 5) { std::uint32_t o[5]; for (int j = 0; j < 5; ++j) (void)cpu.read32(0x80125c40u + 0x14u * k + 4u * j, o[j]); LOG("  OTp %u: %08x %08x %08x %08x %08x\n", k, o[0], o[1], o[2], o[3], o[4]); }
+                        for (std::uint32_t v = 0; v < 5; ++v) { std::uint32_t b9 = 0; (void)cpu.read32(0x80123660u + 0x1e0u * v + 8u, b9); LOG("  vista %u: +8=%08x\n", v, b9); } }
+                }
+
+                for (int g = 0; g < 8; ++g) {
+                    std::optional<std::uint64_t> t1 = m.dmaCompletionTick(sf::psx::DmaChannel::gpu), t2 = m.dmaCompletionTick(sf::psx::DmaChannel::otc);
+                    if (!t1 && !t2) break;
+                    const auto obj = std::min(t1.value_or(~0ull), t2.value_or(~0ull)), now = m.currentTick();
+                    m.advanceTicks(obj > now ? obj - now : 1u);
+                }
+                std::uint32_t nx = 0, nz = 0; (void)cpu.read32(0x80768000u, nx); (void)cpu.read32(0x80768038u, nz);
+                const std::uint32_t yo = soyExtra(se); yoUlt = yo;
+                if (yo >= 1 && yo <= nx && nz) {
+                    stFin = cpu.state();
+                    ram0.assign(cpu.ram().begin(), cpu.ram().end()); spad0.assign(cpu.scratchpad().begin(), cpu.scratchpad().end());
+                    ext0.assign(cpu.extraRam().begin(), cpu.extraRam().end()); ms0 = m.captureState(); io0.assign(cpu.mmio().begin(), cpu.mmio().end()); gdir = gpu.dmaDir(); gfld = gpu.fieldBit();
+                    idl[0] = prevPc; idl[1] = idleLastPc; idl[2] = idlePc; std::memcpy(idlR, idleRegs, sizeof idlR); idlC = idleCount;
+                    const char* pp = envC("SF3N_PASADA");
+                    if (!(pp && std::string(pp) == "igual")) {
+                        if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) {
+                            auto dump = [&](const char* q) { std::uint32_t p0 = 0, w[8] = {}; (void)cpu.read32(0x80123c00u, p0); for (int k = 0; k < 8; ++k) (void)cpu.read32(p0 + 4u * k, w[k]);
+                                std::uint32_t c[6] = {}; for (int k = 0; k < 6; ++k) (void)cpu.read32(0x80123c00u + 0x1cu + 4u * k, c[k]);
+                                std::uint32_t d0 = 0; (void)cpu.read32(0x80768040u + 4u, d0);
+                                LOG("SOY diag %s: vista2+0=%08x -> %08x %08x %08x %08x %08x %08x | +1c %08x %08x %08x %08x | zona1 %08x\n", q, p0, w[0], w[1], w[2], w[3], w[4], w[5], c[0], c[1], c[2], c[3], d0); };
+                            auto d68 = [&](const char* q) { std::uint32_t w[10]; for (int k = 0; k < 10; ++k) (void)cpu.read32(0x80123c00u + 0x68u + 4u * k, w[k]); std::uint32_t z[4]; for (int k = 0; k < 4; ++k) (void)cpu.read32(0x80768040u + 4u * k, z[k]);
+                                LOG("SOY diag %s +68: %08x %08x %08x %08x %08x %08x %08x %08x | zonas %08x %08x %08x %08x\n", q, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], z[0], z[1], z[2], z[3]); };
+                            dump("antes"); d68("antes");
+                        }
+
+                        static const bool usaCtx = envC("SF3N_SOY_CONTEXTO") != nullptr;
+                        if (usaCtx) sf3_modo_contexto(yo);
+                        else {
+                            auto r32s = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                            auto s16 = [&](std::uint32_t a) { const std::uint32_t v = r32s(a & ~3u); return std::int32_t(std::int16_t((a & 2u) ? (v >> 16) : (v & 0xffffu))); };
+                            const std::uint32_t p2 = r32s(0x8012dd30u), pe = r32s(0x80768020u + 4u * (yo - 1u));
+                            const std::uint32_t o2 = p2 ? r32s(p2 + 8u) : 0u, oe = pe ? r32s(pe + 8u) : 0u;
+                            const std::uint32_t k2 = o2 ? r32s(o2 + 0xcu) : 0u, ke = oe ? r32s(oe + 0xcu) : 0u;
+                            const std::uint32_t a2 = p2 ? r32s(p2 + 0xcu) : 0u, ae = pe ? r32s(pe + 0xcu) : 0u;
+                            const std::uint32_t cc = r32s(0x80123c00u);
+                            if (k2 && ke && a2 && ae && cc) {
+                                const double c2 = s16(k2) / 4096.0, sn2 = s16(k2 + 4u) / 4096.0, ce = s16(ke) / 4096.0, sne = s16(ke + 4u) / 4096.0;
+                                const double cd = ce * c2 + sne * sn2, sd = sne * c2 - ce * sn2;
+                                static const bool filas = envC("SF3N_SOY_CAM_FILAS") != nullptr;
+                                std::int32_t m[9]; for (int k = 0; k < 9; ++k) m[k] = s16(cc + 2u * std::uint32_t(k));
+                                std::int32_t n[9];
+                                if (!filas) for (int j = 0; j < 3; ++j) { const double x = m[j], z = m[6 + j]; n[j] = std::int32_t(sf3_lround(cd * x + sd * z)); n[3 + j] = m[3 + j]; n[6 + j] = std::int32_t(sf3_lround(-sd * x + cd * z)); }
+                                else for (int i = 0; i < 3; ++i) { const double x = m[3 * i], z = m[3 * i + 2]; n[3 * i] = std::int32_t(sf3_lround(cd * x + sd * z)); n[3 * i + 1] = m[3 * i + 1]; n[3 * i + 2] = std::int32_t(sf3_lround(-sd * x + cd * z)); }
+                                const double ex = double(std::int32_t(r32s(cc + 0x14u))) - double(std::int32_t(r32s(a2))), ey = double(std::int32_t(r32s(cc + 0x18u))) - double(std::int32_t(r32s(a2 + 4u))), ez = double(std::int32_t(r32s(cc + 0x1cu))) - double(std::int32_t(r32s(a2 + 8u)));
+                                const std::int32_t tx = std::int32_t(r32s(ae)) + std::int32_t(sf3_lround(cd * ex + sd * ez)), ty = std::int32_t(r32s(ae + 4u)) + std::int32_t(sf3_lround(ey)), tz = std::int32_t(r32s(ae + 8u)) + std::int32_t(sf3_lround(-sd * ex + cd * ez));
+                                for (int k = 0; k < 9; k += 2) { const std::uint32_t lo = std::uint32_t(n[k]) & 0xffffu, hi = k + 1 < 9 ? (std::uint32_t(n[k + 1]) & 0xffffu) : (r32s(cc + 0x10u) >> 16); (void)cpu.write32(cc + 2u * std::uint32_t(k), lo | (hi << 16)); }
+                                (void)cpu.write32(cc + 0x14u, std::uint32_t(tx)); (void)cpu.write32(cc + 0x18u, std::uint32_t(ty)); (void)cpu.write32(cc + 0x1cu, std::uint32_t(tz));
+#ifdef SF3B_SDL
+                                if (window) { window->pass_yaw_ = std::int32_t(sf3_lround(std::atan2(sne, ce) * 4096.0 / 6.283185307179586)); window->pass_pitch_ = std::int32_t(r32s(pe + 0x224u)); window->pass_yaw_ok_ = true; }
+                                if (window) { window->pass_target_[0] = std::int32_t(r32s(ae)); window->pass_target_[1] = std::int32_t(r32s(ae + 4u)) - (envC("SF3N_ESQUIVA_ALTO") ? std::atoi(envC("SF3N_ESQUIVA_ALTO")) : 0); window->pass_target_[2] = std::int32_t(r32s(ae + 8u)); window->pass_target_ok_ = true; }
+#endif
+                                if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) LOG("SOY diag camara: giro J2 %.3f,%.3f extra %.3f,%.3f -> ojo %d %d %d (J2 %d %d %d)\n", c2, sn2, ce, sne, tx, ty, tz, std::int32_t(r32s(cc + 0x14u)), 0, 0);
+                            }
+                        }
+
+                        if (static const bool sinHud = envC("SF3N_SOY_SIN_HUD") != nullptr; !sinHud) {
+                            std::uint32_t h2 = 0, pe = 0, be = 0, w0f = 0; (void)cpu.read32(0x80117470u, h2); (void)cpu.read32(0x80768020u + 4u * (yoUlt - 1u), pe);
+                            if (pe) (void)cpu.read32(pe + 0x20u, be);
+                            (void)cpu.read32(0x8005dc60u, w0f);
+                            if (h2 && be && w0f == 0x27bdffe0u) {
+                                static const std::uint32_t tamS = envC("SF3N_HUD_TAM") ? std::uint32_t(std::strtoul(envC("SF3N_HUD_TAM"), nullptr, 16)) : 0xd00u;
+
+                                static std::vector<std::uint32_t> sombra; static std::uint32_t sombraDe = 0;
+                                if (sombraDe == yoUlt && sombra.size() == tamS / 4u) for (std::uint32_t q = 0; q < tamS / 4u; ++q) {
+                                    std::uint32_t v = 0; (void)cpu.read32(h2 + 4u * q, v);
+
+                                    if (v != sombra[q]) (void)cpu.write32(h2 + 4u * q, sombra[q]); }
+
+                                {   static std::uint32_t ultModo = 0xffffffffu; std::uint32_t mJ2 = 0; std::memcpy(&mJ2, ram0.data() + ((h2 + 0x64u) & 0x1fffffu), 4);
+                                    if (!envC("SF3N_HUD_SIN_MODO") && mJ2 != ultModo) { std::uint32_t mE = 0; (void)cpu.read32(h2 + 0x64u, mE);
+                                        if (mE != mJ2) { (void)cpu.write32(h2 + 0x6cu, 1u); (void)cpu.write32(h2 + 0x68u, 0xeu); (void)cpu.write32(h2 + 0x64u, mJ2); (void)cpu.write32(h2 + 0x2c0u, 0xffffffffu);
+                                            if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) LOG("SOY diag HUD: modo del J2 %u (el del extra era %u): mismo modo al del extra\n", mJ2, mE); } }
+                                    ultModo = mJ2; }
+                                (void)cpu.write32(0x8011746cu, 0u); (void)cpu.write32(h2 + 0x20u, be);
+                                const std::uint32_t a0[1] = {0};
+                                const std::uint64_t wHud0 = gpu.gp0_words;
+                                bios.gameCall(0x8005dc60u, a0, 0, pilaJuego(cpu, 0x200u), false);
+                        if (static const int veces2 = envC("SF3N_HUD_VECES") ? std::atoi(envC("SF3N_HUD_VECES")) : 1; veces2 > 1) for (int v2 = 1; v2 < veces2; ++v2) { (void)cpu.write32(0x8011746cu, 0u); bios.gameCall(0x8005dc60u, a0, 0, pilaJuego(cpu, 0x200u), false); }
+                                if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) LOG("SOY diag HUD: la rutina del HUD mando %llu palabras a la GPU\n", (unsigned long long)(gpu.gp0_words - wHud0));
+                                static const std::uint32_t tam = envC("SF3N_HUD_TAM") ? std::uint32_t(std::strtoul(envC("SF3N_HUD_TAM"), nullptr, 16)) : 0xd00u;
+                                g_hudFoto.resize(tam / 4u);
+                                for (std::uint32_t q = 0; q < tam / 4u; ++q) (void)cpu.read32(h2 + 4u * q, g_hudFoto[q]);
+                                if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) { std::uint32_t dif = 0; for (std::uint32_t q = 0; q < tam / 4u; ++q) { std::uint32_t v = 0; std::memcpy(&v, ram0.data() + ((h2 & 0x1fffffu) + 4u * q), 4); if (v != g_hudFoto[q]) ++dif; }
+                                    { std::uint32_t b0 = 0, j2 = 0, j2b = 0, j2b0 = 0; (void)cpu.read32(be, b0); (void)cpu.read32(0x8012dd30u, j2); if (j2) (void)cpu.read32(j2 + 0x20u, j2b); if (j2b) (void)cpu.read32(j2b, j2b0);
+                                      LOG("SOY diag HUD: extra per %08x bloque %08x (+0 %08x) | J2 per %08x bloque %08x (+0 %08x)\n", pe, be, b0, j2, j2b, j2b0); }
+                                    LOG("SOY diag HUD: %u palabras distintas del HUD del J2 (hud %08x, bloque %08x)\n", dif, h2, be);
+                                    std::string sd; for (std::uint32_t q = 0; q < tam / 4u; ++q) { std::uint32_t v = 0; std::memcpy(&v, ram0.data() + ((h2 & 0x1fffffu) + 4u * q), 4); if (v != g_hudFoto[q]) { char t[48]; std::snprintf(t, sizeof t, " +%03x:%08x>%08x", 4u * q, v, g_hudFoto[q]); sd += t; } }
+                                    LOG("SOY diag HUD dif:%s\n", sd.c_str()); }
+                                g_hudDir = h2 & 0x1ffffcu;
+                                if (envC("SF3N_DIAG_HUD_PINTA")) for (std::uint32_t q = 0; q < tam / 4u; ++q) { std::uint32_t v = 0; (void)cpu.read32(h2 + 4u * q, v); if ((v & 0xffffffu) == 0xd0d0d0u) (void)cpu.write32(h2 + 4u * q, (v & 0xff000000u) | 0x0000ffu); }
+                                sombra = g_hudFoto; sombraDe = yoUlt;
+                            }
+                        }
+                        (void)cpu.write32(0x80123660u + 0x14u, 0xffffffffu);
+                        if (!envC("SF3N_SOY_SIN_OBJ")) {
+                            std::uint32_t per = 0, obj = 0; (void)cpu.read32(0x80768020u + 4u * (yo - 1u), per); if (per) (void)cpu.read32(per + 8u, obj); if (obj) (void)cpu.write32(0x80123c9cu, obj);
+                            (void)cpu.write32(0x80123cf4u, 0x80794000u + 0x2000u * (yo - 1u));
+                        }
+                    }
+
+                    if (std::uint32_t pi = 0; cpu.read32(SF3_PRIM_INI, pi) && pi && !envC("SF3N_PASADA_SIGUE_PRIM")) { (void)cpu.write32(0x80142edcu, pi); }
+                    if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) {
+                        auto pos = [&](std::uint32_t nodo, std::int32_t* o) { std::uint32_t a = 0, v = 0; o[0] = o[1] = o[2] = 0; if (!nodo || !cpu.read32(nodo + 0xcu, a) || !a) return; for (int k = 0; k < 3; ++k) { (void)cpu.read32(a + 4u * k, v); o[k] = std::int32_t(v); } };
+                        std::uint32_t nj2 = 0, ctx = 0, ne[6] = {}; (void)cpu.read32(0x8012dd30u, nj2); (void)cpu.read32(0x80768018u, ctx);
+                        std::int32_t pj[3], pe[6][3]; pos(nj2, pj);
+                        for (std::uint32_t q = 0; q < nx && q < 6; ++q) { (void)cpu.read32(0x80768020u + 4u * q, ne[q]); pos(ne[q], pe[q]); }
+                        LOG("SOY diag c%llu yo=%u ctx=%u J2(%d,%d,%d) E1(%d,%d,%d) E2(%d,%d,%d)\n", (unsigned long long)veces, yo, ctx, pj[0], pj[1], pj[2], pe[0][0], pe[0][1], pe[0][2], pe[1][0], pe[1][1], pe[1][2]);
+                    }
+                    if (!(pp && std::string(pp) == "vacia")) { auto s2 = st0; s2.cop0_cause &= ~(1u << 10); cpu.restoreCpuState(s2); }
+                    enPasada = true; g_congelado = true; g_soyW0 = gpu.gp0_words; g_soyF0 = gpu.display_flips;
+#ifdef SF3B_SDL
+                    if (window) { window->pass_view_mode_ = true; window->pass_capture_ = true; }
+#endif
+                }
+            }
+            if (cpu.state().pc == 0x80014a84u && enPasada) {
+                if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) LOG("SOY diag: la pasada mando %llu palabras a la GPU (cambios de pantalla %llu) descartar=%d\n", (unsigned long long)(gpu.gp0_words - g_soyW0), (unsigned long long)(gpu.display_flips - g_soyF0), int(g_gpuDescartar));
+
+                static const bool sinDib = envC("SF3N_SOY_GUARDA_RAM") == nullptr;
+
+                if (static const bool sinHud = envC("SF3N_SOY_SIN_HUD") != nullptr; !sinHud && g_hudDir) {
+                    std::uint32_t par = 0; (void)cpu.read32(0x8012195cu, par); par = (par >> 16) & 0xffffu;
+                    static const char* vh = envC("SF3N_HUD_VISTAS");
+                    const std::string vs = vh ? vh : "124";
+                    for (const char ch : vs) {
+                        const std::uint32_t slot = std::uint32_t(ch - '0'); if (slot > 4u) continue;
+                        std::uint32_t b9 = 0, tag = 0; (void)cpu.read32(0x80123660u + 0x1e0u * slot + 8u, b9); b9 = (b9 >> 8) & 0xffu;
+
+                        static const std::uint32_t parX = envC("SF3N_HUD_PAR_MISMA") ? 0u : 1u;
+                        const std::uint32_t idx = (par ^ parX) + 2u * b9;
+                        if (idx >= 10u || !cpu.read32(0x80123280u + 0x14u * idx, tag) || !tag) continue;
+
+                        std::vector<std::uint32_t> li; std::uint32_t ad = tag & 0x1ffffcu; bool ok = false;
+                        for (std::uint32_t nodo = 0; nodo < 65536u && li.size() < 0x40000u; ++nodo) {
+                            std::uint32_t h = 0; if (!cpu.read32(0x80000000u | ad, h)) break;
+                            li.push_back(h >> 24);
+                            for (std::uint32_t k = 0, nw = h >> 24; k < nw; ++k) { std::uint32_t w = 0; (void)cpu.read32(0x80000000u | ((ad + 4u * (k + 1u)) & 0x1ffffcu), w); li.push_back(w); }
+                            const std::uint32_t nx2 = h & 0xffffffu; if (nx2 & 0x800000u) { ok = true; break; } ad = nx2 & 0x1ffffcu;
+                        }
+                        if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) {
+
+                            auto r0 = [&](std::uint32_t a) { std::uint32_t v = 0; std::memcpy(&v, ram0.data() + (a & 0x1ffffcu), 4); return v; };
+                            std::vector<std::uint32_t> lj; std::uint32_t a2 = tag & 0x1ffffcu;
+                            for (std::uint32_t nodo = 0; nodo < 65536u && lj.size() < 0x40000u; ++nodo) { const std::uint32_t h = r0(a2); lj.push_back(h >> 24); for (std::uint32_t k = 0; k < (h >> 24); ++k) lj.push_back(r0(a2 + 4u * (k + 1u))); if (h & 0x800000u) break; a2 = h & 0x1ffffcu; }
+                            std::size_t dif = 0; for (std::size_t k = 0; k < li.size() && k < lj.size(); ++k) if (li[k] != lj[k]) ++dif;
+                            std::uint32_t f6 = 0; (void)cpu.read32(0x80123660u + 0x1e0u * slot + 4u, f6);
+                            LOG("SOY diag HUD: vista %u tabla %u etiqueta %08x, %zu palabras %s; antes de la pasada %zu palabras, %zu distintas; +4 %08x\n", slot, idx, tag, li.size(), ok ? "" : "(MAL)", lj.size(), dif, f6);
+                            std::uint32_t tg2 = 0; (void)cpu.read32(0x80123280u + 0x14u * (idx ^ 1u), tg2);
+                            auto anda = [&](std::uint32_t t0, bool ahora) { std::vector<std::uint32_t> l; std::uint32_t a4 = t0 & 0x1ffffcu;
+                                for (std::uint32_t nodo = 0; nodo < 65536u && l.size() < 0x40000u; ++nodo) { std::uint32_t h = 0; if (ahora) (void)cpu.read32(0x80000000u | a4, h); else h = r0(a4); l.push_back(h); for (std::uint32_t k = 0; k < (h >> 24); ++k) { std::uint32_t w = 0; if (ahora) (void)cpu.read32(0x80000000u | ((a4 + 4u * (k + 1u)) & 0x1ffffcu), w); else w = r0(a4 + 4u * (k + 1u)); l.push_back(w); } if (h & 0x800000u) break; a4 = h & 0x1ffffcu; } return l; };
+                            const auto la = anda(tg2, true), lb = anda(tg2, false); std::size_t d2 = 0; for (std::size_t k = 0; k < la.size() && k < lb.size(); ++k) if (la[k] != lb[k]) ++d2;
+                            LOG("SOY diag HUD:   la otra tabla %u etiqueta %08x: %zu palabras ahora, %zu antes, %zu distintas\n", idx ^ 1u, tg2, la.size(), lb.size(), d2); }
+                        if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u && slot == 1u) {
+                            std::uint32_t zs[4] = {0x150000u, 0x160000u, 0x170000u, 0x1f8000u}; std::string t;
+                            for (auto z : zs) { std::uint32_t d = 0; for (std::uint32_t a3 = z; a3 < z + 0x10000u; a3 += 4u) { std::uint32_t v = 0, w = 0; (void)cpu.read32(0x80000000u | a3, v); std::memcpy(&w, ram0.data() + a3, 4); if (v != w) ++d; } char b2[40]; std::snprintf(b2, sizeof b2, " %06x:%u", z, d); t += b2; }
+                            std::uint32_t hd = 0, hc = 0; for (std::uint32_t q = 0; q < 0xd00u; q += 4u) { std::uint32_t v = 0, w = 0; (void)cpu.read32(0x80000000u | (g_hudDir + q), v); std::memcpy(&w, ram0.data() + g_hudDir + q, 4); if (v != w) ++hd; if ((v & 0xffffffu) == 0xffu) ++hc; }
+                            LOG("SOY diag HUD: palabras cambiadas por la pasada:%s; HUD %u distintas, %u en rojo\n", t.c_str(), hd, hc); }
+                        if (ok) g_soyNodos[tag & 0x1ffffcu] = std::move(li);
+                    }
+                }
+                if (envC("SF3N_SOY_LISTA")) {
+                    g_soyLista.clear(); g_soyListaLista = false;
+                    std::uint32_t par = 0, b9 = 0, tag = 0; (void)cpu.read32(0x8012195cu, par); par = (par >> 16) & 0xffffu; (void)cpu.read32(0x80123c08u, b9); b9 = (b9 >> 8) & 0xffu;
+                    const std::uint32_t idx = par + 2u * b9;
+                    if (idx < 10u && cpu.read32(0x80123280u + 0x14u * idx, tag) && tag) {
+                        std::uint32_t ad = tag & 0x1ffffcu; bool ok = false;
+                        for (std::uint32_t nodo = 0; nodo < 65536u && g_soyLista.size() < 0x100000u; ++nodo) {
+                            std::uint32_t h = 0; if (!cpu.read32(0x80000000u | ad, h)) break;
+                            for (std::uint32_t k = 0, nw = h >> 24; k < nw; ++k) { std::uint32_t w = 0; (void)cpu.read32(0x80000000u | ((ad + 4u * (k + 1u)) & 0x1ffffcu), w); g_soyLista.push_back(w); }
+                            const std::uint32_t nx2 = h & 0xffffffu; if (nx2 & 0x800000u) { ok = true; break; } ad = nx2 & 0x1ffffcu;
+                        }
+                        if (ok) { g_soyListaDir = tag & 0x1ffffcu; g_soyListas[g_soyListaDir] = g_soyLista; }
+                        if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) {
+                            std::uint32_t c1[8], c2[8], p0 = 0; (void)cpu.read32(0x80123c00u, p0); for (int k = 0; k < 8; ++k) { (void)cpu.read32(0x80123c1cu + 4u * k, c1[k]); (void)cpu.read32(p0 + 4u * k, c2[k]); }
+                            LOG("SOY diag fin: vista2+1c %08x %08x %08x %08x %08x %08x %08x %08x | *(+0)=%08x: %08x %08x %08x\n", c1[0], c1[1], c1[2], c1[3], c1[4], c1[5], c1[6], c1[7], p0, c2[5], c2[6], c2[7]); }
+                        if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) LOG("SOY diag: lista de la vista 2 (tabla %u en %08x): %zu palabras %s, sustituidas %llu\n", idx, tag, g_soyLista.size(), ok ? "" : "(MAL)", (unsigned long long)g_soySustN);
+                    }
+                }
+                std::uint32_t finPas = 0, finNor = 0; (void)cpu.read32(0x80142edcu, finPas); std::memcpy(&finNor, ram0.data() + 0x142edcu, 4);
+                if (!sinDib) {
+                    const auto r = cpu.ram();
+                    for (const auto& [lo, hi] : zonasDibujo(cpu)) std::memcpy(ram0.data() + lo, r.data() + lo, hi - lo);
+                    const std::uint32_t fin = std::max(finPas, finNor); std::memcpy(ram0.data() + 0x142edcu, &fin, 4);
+                }
+                (void)cpu.restoreRam(ram0); (void)cpu.restoreScratchpad(spad0); (void)cpu.restoreExtraRam(ext0); (void)m.restoreState(ms0); (void)cpu.restoreMmio(io0); gpu.setDmaDir(gdir, gfld);
+                cpu.restoreCpuState(stFin);
+                if (!sinDib) {
+                    std::uint32_t par = 0, b9 = 0; (void)cpu.read32(0x8012195cu, par); par >>= 16; (void)cpu.read32(0x80123668u, b9); b9 = (b9 >> 8) & 0xffu;
+                    const std::uint32_t idx = (par & 0xffffu) + 2u * b9; std::uint32_t l = 0, o = 0;
+                    (void)cpu.read32(0x80123270u + 0x14u * idx, l); (void)cpu.read32(0x80123274u + 0x14u * idx, o);
+                    if (idx < 10u && l >= 1u && l <= 12u && o >= 0x80010000u && o < 0x80200000u) {
+                        const std::uint32_t n = 1u << l;
+                        (void)cpu.write32(o, 0x00ffffffu);
+                        for (std::uint32_t k = 1; k < n; ++k) (void)cpu.write32(o + 4u * k, (o + 4u * (k - 1u)) & 0xffffffu);
+                    }
+                    if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) LOG("SOY diag: primitivas de la pasada hasta %08x (normal %08x), tabla vaciada %u\n", finPas, finNor, idx);
+                }
+                prevPc = idl[0]; idleLastPc = idl[1]; idlePc = idl[2]; std::memcpy(idleRegs, idlR, sizeof idlR); idleCount = idlC;
+                enPasada = false; g_congelado = false;
+#ifdef SF3B_SDL
+                if (window) window->pass_capture_ = false;
+#endif
+                if (!veces++) LOG("SOY_EXTRA: la vista 2 se vuelve a dibujar desde la camara del extra %u (aparte, sin tocar la partida)\n", yoUlt);
+            }
+        }
+
+        if (pcHot) if (const bool ve = g_envVistas; ve) {
+            static std::vector<std::byte> spad0, io0; static sf::psx::R3000State st0, stFin; static sf::psx::PsxMachineState ms0; static std::uint32_t gdir = 0; static bool gfld = false;
+            static std::uint32_t enPasada = 0, nPas = 0, v1g = 0, obj2g = 0, res2g = 0; static std::uint8_t valeNormal[4096]; static bool valeGuardado = false; static std::uint32_t primV[5][2]; static std::uint32_t empezarDesde = 1; static std::uint64_t veces = 0;
+            static std::uint32_t idl[3]; static std::uint32_t idlR[34]; static int idlC = 0;
+            const std::uint32_t yo = soyExtra(envC("SF3N_SOY_EXTRA"));
+            const auto ppc = cpu.state().pc;
+            std::uint32_t w0 = 0; (void)cpu.read32(ppc, w0);
+            auto diagFis = [&](const char* donde) {
+                static const char* df = envC("SF3N_DIAG_FISICA"); if (!df) return; static unsigned long long d0 = 0, d1 = 0; static bool pa = false; if (!pa) { pa = true; std::sscanf(df, "%llu,%llu", &d0, &d1); }
+                if (fields < d0 || fields > d1) return;
+                auto info = [&](std::uint32_t per, int* nc, std::int32_t* y) { *nc = 0; *y = 0; std::uint32_t ob = 0, pp = 0, nd = 0, v = 0; if (!per) return; (void)cpu.read32(per + 8u, ob); (void)cpu.read32(per + 0xcu, pp); if (pp) { (void)cpu.read32(pp + 4u, v); *y = std::int32_t(v); } if (ob) { (void)cpu.read32(ob + 0x28u, nd); while (nd && *nc < 600) { ++*nc; if (!cpu.read32(nd + 4u, nd)) break; } } };
+                std::uint32_t pe = 0, p2 = 0, cu = 0, mf = 0; (void)cpu.read32(0x80768020u, pe); (void)cpu.read32(0x8012dd30u, p2); (void)cpu.read32(0x801220a0u, cu); (void)cpu.read32(0x80768100u, mf);
+                int ne = 0, n2 = 0; std::int32_t ye = 0, y2 = 0; info(pe, &ne, &ye); info(p2, &n2, &y2);
+                std::uint32_t ppe = 0, xe = 0, ze = 0; if (pe) (void)cpu.read32(pe + 0xcu, ppe); if (ppe) { (void)cpu.read32(ppe, xe); (void)cpu.read32(ppe + 8u, ze); }
+                LOG("FIS campo %llu %-10s E1 %d %d %d c %d | J2 y %d c %d | cuenta %d fis %u\n", (unsigned long long)fields, donde, std::int32_t(xe), ye, std::int32_t(ze), ne, y2, n2, std::int32_t(cu), mf); };
+            auto empezar = [&](std::uint32_t i) {
+                diagFis("antes_pas");
+
+                if (std::uint32_t pi = 0; cpu.read32(SF3_PRIM_INI, pi) && pi && !envC("SF3N_PASADA_SIGUE_PRIM")) { (void)cpu.write32(0x80142edcu, pi); }
+                if (i > 1u && !envC("SF3N_PASADA_SIGUE_SPAD")) {
+                    (void)cpu.restoreScratchpad(spad0);
+                    for (std::uint32_t v = 0; v < 5u; ++v) { (void)cpu.write32(0x80123660u + 0x1e0u * v + 0x1d8u, primV[v][0]); (void)cpu.write32(0x80123660u + 0x1e0u * v + 0x1dcu, primV[v][1]); }
+                }
+
+                std::uint32_t camJ2[8] = {}; std::uint32_t ccV = 0; (void)cpu.read32(0x80123c00u, ccV);
+                if (ccV) for (int k = 0; k < 8; ++k) (void)cpu.read32(ccV + 4u * std::uint32_t(k), camJ2[k]);
+                sf3_modo_contexto(i);
+                if (static const bool trasplante = envC("SF3N_VISTAS_CAMARA_PROPIA") == nullptr; trasplante && ccV) {
+                    auto r32s = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                    auto s16 = [&](std::uint32_t a) { const std::uint32_t v = r32s(a & ~3u); return std::int32_t(std::int16_t((a & 2u) ? (v >> 16) : (v & 0xffffu))); };
+                    auto j16 = [&](int k) { const std::uint32_t v = camJ2[k >> 1]; return std::int32_t(std::int16_t((k & 1) ? (v >> 16) : (v & 0xffffu))); };
+                    const std::uint32_t p2 = r32s(0x8012dd30u), pe = r32s(0x80768020u + 4u * (i - 1u));
+                    const std::uint32_t o2 = p2 ? r32s(p2 + 8u) : 0u, oe = pe ? r32s(pe + 8u) : 0u;
+                    const std::uint32_t k2 = o2 ? r32s(o2 + 0xcu) : 0u, ke = oe ? r32s(oe + 0xcu) : 0u;
+                    const std::uint32_t a2 = p2 ? r32s(p2 + 0xcu) : 0u, ae = pe ? r32s(pe + 0xcu) : 0u;
+                    const std::uint32_t cc = r32s(0x80123c00u);
+                    if (k2 && ke && a2 && ae && cc) {
+                        const double c2 = s16(k2) / 4096.0, sn2 = s16(k2 + 4u) / 4096.0, ce = s16(ke) / 4096.0, sne = s16(ke + 4u) / 4096.0;
+                        const double cd = ce * c2 + sne * sn2, sd = sne * c2 - ce * sn2;
+                        std::int32_t m[9]; for (int k = 0; k < 9; ++k) m[k] = j16(k);
+                        std::int32_t nm[9]; for (int j = 0; j < 3; ++j) { const double x = m[j], z = m[6 + j]; nm[j] = std::int32_t(sf3_lround(cd * x + sd * z)); nm[3 + j] = m[3 + j]; nm[6 + j] = std::int32_t(sf3_lround(-sd * x + cd * z)); }
+                        const double ex = double(std::int32_t(camJ2[5])) - double(std::int32_t(r32s(a2))), ey = double(std::int32_t(camJ2[6])) - double(std::int32_t(r32s(a2 + 4u))), ez = double(std::int32_t(camJ2[7])) - double(std::int32_t(r32s(a2 + 8u)));
+                        const std::int32_t tx = std::int32_t(r32s(ae)) + std::int32_t(sf3_lround(cd * ex + sd * ez)), ty = std::int32_t(r32s(ae + 4u)) + std::int32_t(sf3_lround(ey)), tz = std::int32_t(r32s(ae + 8u)) + std::int32_t(sf3_lround(-sd * ex + cd * ez));
+                        for (int k = 0; k < 9; k += 2) { const std::uint32_t lo = std::uint32_t(nm[k]) & 0xffffu, hi = k + 1 < 9 ? (std::uint32_t(nm[k + 1]) & 0xffffu) : (camJ2[4] >> 16); (void)cpu.write32(cc + 2u * std::uint32_t(k), lo | (hi << 16)); }
+                        (void)cpu.write32(cc + 0x14u, std::uint32_t(tx)); (void)cpu.write32(cc + 0x18u, std::uint32_t(ty)); (void)cpu.write32(cc + 0x1cu, std::uint32_t(tz));
+
+                        if (static const bool pasCamJ2 = envC("SF3N_PASADA_CAMARA_J2") != nullptr; !pasCamJ2) {
+                            static const double ang = (envC("SF3N_PASADA_ANG") ? std::atof(envC("SF3N_PASADA_ANG")) : 75.0) * 3.14159265358979 / 180.0;
+                            static const double alto = envC("SF3N_PASADA_ALTO") ? std::atof(envC("SF3N_PASADA_ALTO")) : 420.0;
+                            double R[9]; for (int k = 0; k < 9; ++k) R[k] = double(nm[k]);
+                            const double cs = std::cos(ang), sn = std::sin(ang);
+                            double Q[9]; for (int j = 0; j < 3; ++j) { Q[j] = R[j]; Q[3 + j] = cs * R[3 + j] - sn * R[6 + j]; Q[6 + j] = sn * R[3 + j] + cs * R[6 + j]; }
+                            const double fl = std::sqrt(Q[6] * Q[6] + Q[7] * Q[7] + Q[8] * Q[8]);
+                            if (fl > 1.0) {
+                                const double fw[3] = {Q[6] / fl, Q[7] / fl, Q[8] / fl};
+                                const double px = double(std::int32_t(r32s(ae))), py = double(std::int32_t(r32s(ae + 4u))), pz = double(std::int32_t(r32s(ae + 8u)));
+                                const std::int32_t ex2 = std::int32_t(sf3_lround(px - fw[0] * alto)), ey2 = std::int32_t(sf3_lround(py - fw[1] * alto)), ez2 = std::int32_t(sf3_lround(pz - fw[2] * alto));
+                                std::int32_t qm[9]; for (int k = 0; k < 9; ++k) qm[k] = std::int32_t(sf3_lround(Q[k]));
+                                for (int k = 0; k < 9; k += 2) { const std::uint32_t lo = std::uint32_t(qm[k]) & 0xffffu, hi = k + 1 < 9 ? (std::uint32_t(qm[k + 1]) & 0xffffu) : (camJ2[4] >> 16); (void)cpu.write32(cc + 2u * std::uint32_t(k), lo | (hi << 16)); }
+                                (void)cpu.write32(cc + 0x14u, std::uint32_t(ex2)); (void)cpu.write32(cc + 0x18u, std::uint32_t(ey2)); (void)cpu.write32(cc + 0x1cu, std::uint32_t(ez2));
+                                if (static int nl = 0; nl++ < 3) LOG("VISTAS_EXTRA: camara de la pasada hacia abajo: adelante %.2f %.2f %.2f, ojo %d %d %d (extra %.0f %.0f %.0f)\n", fw[0], fw[1], fw[2], ex2, ey2, ez2, px, py, pz);
+                            }
+                        }
+                    }
+                }
+                if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg) { static int n = 0; if ((n++ % 600) < 2) { std::uint32_t w[6] = {}; for (int k = 0; k < 6; ++k) (void)cpu.read32(0x801e87f0u + 4u * k, w[k]); LOG("VISTAS diag extra %u: 801e87f0 -> %08x %08x %08x %08x %08x %08x\n", i, w[0], w[1], w[2], w[3], w[4], w[5]); } }
+                (void)cpu.write32(0x80123660u + 0x14u, 0xffffffffu);
+
+                if (static const bool sinVaciar = envC("SF3N_PASADA_SIN_VACIAR") != nullptr; !sinVaciar) { std::uint32_t per = 0, obj = 0; (void)cpu.read32(0x80768020u + 4u * (i - 1u), per); if (per) (void)cpu.read32(per + 8u, obj); if (obj) (void)cpu.write32(obj + 0x28u, 0u); }
+                { std::uint32_t per = 0, obj = 0; (void)cpu.read32(0x80768020u + 4u * (i - 1u), per); if (per) (void)cpu.read32(per + 8u, obj); if (obj) (void)cpu.write32(0x80123c9cu, obj); (void)cpu.write32(0x80768114u, envC("SF3N_PASADA_SOLO_SUS_CONTACTOS") ? obj : 0u); }
+
+                if (!envC("SF3N_PASADA_RESERVA_J2")) (void)cpu.write32(0x80123cf4u, 0x80794000u + 0x2000u * (i - 1u));
+                auto s2 = st0; s2.cop0_cause &= ~(1u << 10); cpu.restoreCpuState(s2);
+                g_gpuDescartar = true; enPasada = i; g_congelado = true;
+                if (static int le = 0; le++ < 6) LOG("VISTAS_EXTRA: empieza la pasada del extra %u (campo %llu)\n", i, (unsigned long long)fields);
+
+                if (!valeGuardado && !envC("SF3N_PASADA_SIN_C")) { std::memcpy(valeNormal, sf3_rc_vale, sizeof valeNormal); static const char* vx = envC("SF3N_PASADA_VALE_NO"); static bool lv = false; if (!lv) { lv = true; for (int q = 0; q < sf3_rc_tabla_n && q < 4096; ++q) if (!sf3_rc_vale[q] && decomp_port::g_rc_igual.size() > std::size_t(q) && decomp_port::g_rc_igual[std::size_t(q)]) LOG("PASADA vale: %08x\n", sf3_rc_tabla[q].dir); }
+                    for (int q = 0; q < sf3_rc_tabla_n && q < 4096; ++q) if (vx && std::strstr(vx, [&]{ static char b[12]; std::snprintf(b, sizeof b, "%08x", sf3_rc_tabla[q].dir); return b; }())) continue; else if (sf3_rc_tabla[q].dir == 0x8001b10cu || sf3_rc_tabla[q].dir == 0x8001bc50u) continue;   else if ((decomp_port::g_rc_igual.size() > std::size_t(q) && decomp_port::g_rc_igual[std::size_t(q)]) || sf3_rc_tabla[q].dir == 0x8001e07cu) sf3_rc_vale[q] = 1;   valeGuardado = true; }
+            };
+            if (ppc == 0x80014584u && w0 == 0x3c158012u && !enPasada && !g_congelado) { std::uint32_t pi = 0; (void)cpu.read32(0x80142edcu, pi); (void)cpu.write32(SF3_PRIM_INI, pi);
+                if (static const int df = envC("SF3N_DIAG_FIS") ? std::atoi(envC("SF3N_DIAG_FIS")) : 0; df && g_np.on && g_np.frame >= std::uint32_t(df) && g_np.frame < std::uint32_t(df) + 600u) {
+
+                    auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                    std::string L; std::uint32_t pj[2] = {rr(0x8012dd30u), rr(0x80768020u)};
+                    for (int q = 0; q < 2; ++q) { const std::uint32_t per = pj[q]; if (per < 0x80000000u) continue; const std::uint32_t obj = rr(per + 8u), pp = rr(per + 0xcu), bl = rr(per + 0x20u), fz = bl ? rr(bl + 0x120u) : 0u;
+                        int ns = 0, nf = 0, no = 0; for (std::uint32_t nd = rr(obj + 0x28u), k = 0; nd >= 0x80000000u && nd < 0x807a0000u && k < 300; nd = rr(nd + 4u), ++k) { if (fz && nd >= fz && nd < fz + 0xbe0u) ++nf; else if (rr(nd + 0x1cu) == 3u || rr(nd + 0x1cu) == 4u) ++ns; else ++no; }
+                        char b[200]; std::snprintf(b, sizeof b, " [%s x %d y %d z %d sala %d fis %d otros %d usados %u v %08x]", q ? "E1" : "J2", std::int32_t(rr(pp)), std::int32_t(rr(pp + 4u)), std::int32_t(rr(pp + 8u)), ns, nf, no, fz ? rr(fz + 0xbe0u) : 0u, rr(per + 0x50u)); L += b; }
+                    LOG("FIS campo %u:%s\n", g_np.frame, L.c_str());
+                }
+
+                if (g_np.on && envC("SF3N_CONTACTOS_C")) { std::uint32_t nx = 0; (void)cpu.read32(0x80768000u, nx);
+                    for (std::uint32_t i = 0; i < nx && i < 6u; ++i) { std::uint32_t per = 0, obj = 0; (void)cpu.read32(0x80768020u + 4u * i, per); if (per >= 0x80000000u && per < 0x80200000u) (void)cpu.read32(per + 8u, obj); if (obj >= 0x80000000u && obj < 0x80200000u) (void)cpu.write32(obj + 0x28u, 0u); } }
+            }
+            else if (ppc == 0x80014a84u && !enPasada && g_np.on && !g_congelado) {
+                st0 = inicioBucleVistas(cpu);
+                std::uint32_t nx = 0, nz = 0, listo = 0; (void)cpu.read32(0x80768000u, nx); (void)cpu.read32(0x80768038u, nz); (void)cpu.read32(0x807680e0u, listo);
+                if (static int nd = 0; (nd++ % 600) == 0) LOG("VISTAS_EXTRA: fin del bucle de vistas: extras %u, zonas %u, listo %u\n", nx, nz, listo);
+
+                static const bool contactosPasada = envC("SF3N_CONTACTOS_C") == nullptr;
+                if (!contactosPasada && nx >= 1u && nx <= 6u) {
+                    int tot = 0;
+                    static std::uint32_t mapaVisto = 0; std::uint32_t mapaAhora = 0; (void)cpu.read32(0x8012d734u, mapaAhora);
+                    const auto& salasMapa = salasDelMapa(cpu, mapaAhora != mapaVisto); mapaVisto = mapaAhora;
+                    for (std::uint32_t i = 0; i < nx; ++i) {
+                        std::uint32_t per = 0, obj = 0, pp = 0, x = 0, y = 0, z = 0; (void)cpu.read32(0x80768020u + 4u * i, per);
+                        if (per < 0x80000000u || per >= 0x80200000u) continue;
+                        (void)cpu.read32(per + 8u, obj); (void)cpu.read32(per + 0xcu, pp);
+                        if (obj < 0x80000000u || obj >= 0x80200000u || pp < 0x80000000u || pp >= 0x80200000u) continue;
+                        (void)cpu.read32(pp, x); (void)cpu.read32(pp + 4u, y); (void)cpu.read32(pp + 8u, z);
+                        (void)cpu.write32(obj + 0x28u, 0u);
+                        tot += contactosC(cpu, obj, std::int32_t(x), std::int32_t(y), std::int32_t(z), salasMapa, i);
+                    }
+                    if (static int nl = 0; nl++ % 600 == 0) { LOG("CONTACTOS_C: %u extras, %d contactos (salas del mapa %zu)\n", nx, tot, salasMapa.size());
+                        auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                        std::uint32_t pj[8] = {rr(0x8012d79cu), rr(0x8012dd30u)}; for (std::uint32_t i = 0; i < nx && i < 6u; ++i) pj[2 + i] = rr(0x80768020u + 4u * i);
+                        for (std::uint32_t q = 0; q < 2u + nx && q < 8u; ++q) { const std::uint32_t bl = pj[q] ? rr(pj[q] + 0x20u) : 0u; const std::uint32_t fz = bl ? rr(bl + 0x120u) : 0u;
+                            LOG("  FISICA jugador %u: per %08x bloque %08x reserva %08x usados %u\n", q, pj[q], bl, fz, fz ? rr(fz + 0xbe0u) : 0u); } }
+                }
+                if (!contactosPasada) {   }
+                else if (nx >= 1u && nx <= 6u && nz && listo) {
+                    for (int g = 0; g < 8; ++g) {
+                        std::optional<std::uint64_t> t1 = m.dmaCompletionTick(sf::psx::DmaChannel::gpu), t2 = m.dmaCompletionTick(sf::psx::DmaChannel::otc);
+                        if (!t1 && !t2) break;
+                        const auto obj = std::min(t1.value_or(~0ull), t2.value_or(~0ull)), now = m.currentTick();
+                        m.advanceTicks(obj > now ? obj - now : 1u);
+                    }
+                    stFin = cpu.state();
+
+                    g_dibGuard.clear(); g_dibZonas.clear();
+                    if (!envC("SF3N_VISTAS_PISA_DIBUJO")) { g_dibZonas = zonasDibujo(cpu); const auto r = cpu.ram(); for (const auto& [lo, hi] : g_dibZonas) g_dibGuard.insert(g_dibGuard.end(), r.begin() + lo, r.begin() + hi); }
+                    spad0.assign(cpu.scratchpad().begin(), cpu.scratchpad().end());
+                    ms0 = m.captureState(); io0.assign(cpu.mmio().begin(), cpu.mmio().end()); gdir = gpu.dmaDir(); gfld = gpu.fieldBit();
+                    idl[0] = prevPc; idl[1] = idleLastPc; idl[2] = idlePc; std::memcpy(idlR, idleRegs, sizeof idlR); idlC = idleCount;
+                    (void)cpu.read32(0x80123660u + 0x14u, v1g);
+                    (void)cpu.read32(0x80123c9cu, obj2g); (void)cpu.read32(0x80123cf4u, res2g);
+                    (void)cpu.read32(0x80122224u, g_modo22224);
+                    if (envC("SF3N_VISTAS_DIF")) { static std::vector<std::uint32_t> g; g.resize(0x8000u / 4u); for (std::uint32_t k = 0; k < 0x8000u; k += 4) (void)cpu.read32(0x80120000u + k, g[k / 4u]); g_vdif = &g; }
+                    for (std::uint32_t v = 0; v < 5u; ++v) { (void)cpu.read32(0x80123660u + 0x1e0u * v + 0x1d8u, primV[v][0]); (void)cpu.read32(0x80123660u + 0x1e0u * v + 0x1dcu, primV[v][1]); }
+                    nPas = nx; if (const char* vn = envC("SF3N_VISTAS_N")) nPas = std::min(nx, std::uint32_t(std::atoi(vn)));
+                    if (const char* vd = envC("SF3N_VISTAS_DESDE")) { static int dd = std::atoi(vd); empezarDesde = std::uint32_t(dd); } else empezarDesde = 1u;
+                    empezar(empezarDesde);
+                }
+            }
+
+            if (enPasada && (ppc == 0x8001b10cu || ppc == 0x8001bc50u)) if (static const bool cu = envC("SF3N_PASADA_CUERPOS") != nullptr; !cu) {
+                bios.jump(cpu.state().gpr[31]); continue;
+            }
+            if (cpu.state().pc == 0x80014a84u && enPasada) {
+                if (enPasada < nPas) empezar(enPasada + 1u);
+                else {
+                    if (g_vdif) { static int ns = 0; if (ns++ == 200) { const auto sp = cpu.scratchpad(); for (std::size_t k = 0; k + 4 <= sp.size(); k += 4) { std::uint32_t a = 0, b = 0; std::memcpy(&a, spad0.data() + k, 4); std::memcpy(&b, sp.data() + k, 4); if (a != b && (a >> 24) == 0x80u) LOG("VISTAS_DIF spad %03zx: %08x -> %08x\n", k, a, b); } } }
+                    if (g_vdif) { static int nv = 0; if (nv++ == 200) for (std::uint32_t k = 0; k < 0x8000u; k += 4) { std::uint32_t v = 0; (void)cpu.read32(0x80120000u + k, v); if (v != (*g_vdif)[k / 4u]) LOG("VISTAS_DIF %08x: %08x -> %08x\n", 0x80120000u + k, (*g_vdif)[k / 4u], v); } }
+                    sf3_modo_contexto(0);
+                    (void)cpu.write32(0x80123660u + 0x14u, v1g);
+                    (void)cpu.write32(0x80123c9cu, obj2g);
+                    (void)cpu.write32(0x80123cf4u, res2g);
+                    (void)cpu.write32(0x80768114u, 0u);
+                    if (!envC("SF3N_VISTAS_SIN_22224")) (void)cpu.write32(0x80122224u, g_modo22224);
+                    if (!g_dibGuard.empty()) { std::vector<std::byte> tmp(cpu.ram().begin(), cpu.ram().end()); std::size_t q = 0; for (const auto& [lo, hi] : g_dibZonas) { std::memcpy(tmp.data() + lo, g_dibGuard.data() + q, hi - lo); q += hi - lo; } (void)cpu.restoreRam(tmp); g_dibGuard.clear(); }
+                    g_dibZonas.clear();
+                    (void)cpu.restoreScratchpad(spad0); (void)m.restoreState(ms0); (void)cpu.restoreMmio(io0); gpu.setDmaDir(gdir, gfld);
+                    cpu.restoreCpuState(stFin);
+                    prevPc = idl[0]; idleLastPc = idl[1]; idlePc = idl[2]; std::memcpy(idleRegs, idlR, sizeof idlR); idleCount = idlC;
+                    enPasada = 0; g_congelado = false; g_gpuDescartar = false;
+                    diagFis("tras_pas");
+                    if (static const bool dg = envC("SF3N_DIAG_SOY") != nullptr; dg && (veces % 300u) == 0u) LOG("VISTAS diag: palabras a la GPU %llu, cambios de pantalla %llu (desde el final de SOY)\n", (unsigned long long)(gpu.gp0_words - g_soyW0), (unsigned long long)(gpu.display_flips - g_soyF0));
+                    if (valeGuardado) { std::memcpy(sf3_rc_vale, valeNormal, sizeof valeNormal); valeGuardado = false; }
+                    if (!veces++) LOG("VISTAS_EXTRA: vistas de %u extra calculadas en este PC (se ensena la %u)\n", nPas, yo);
+                }
+            }
+        }
+
+        if (static const char* rv = envC("SF3N_RC_VIGILAR"); rv) {
+            static bool puesto = false; if (!puesto) { puesto = true; std::uint32_t lo = 0, hi = 0; std::sscanf(rv, "%x-%x", &lo, &hi);
+                static std::uint8_t* base = reinterpret_cast<std::uint8_t*>(const_cast<std::byte*>(cpu.ram().data()));
+                sf3_rc_vig_lo = base + (lo & 0x1fffffu); sf3_rc_vig_hi = base + (hi & 0x1fffffu);
+                sf3_rc_vig_fn = [](std::uint8_t* p, std::uint32_t v, void* desde) { static int n = 0; if (n++ < 200) LOG("RCVIG %08x <- %08x desde %+lld (sf3_rc_vig %p)\n", 0x80000000u + std::uint32_t(p - base), v, (long long)(reinterpret_cast<std::uintptr_t>(desde) - reinterpret_cast<std::uintptr_t>(&sf3_rc_vig)), reinterpret_cast<void*>(&sf3_rc_vig)); }; } }
+        if (static const bool dpc = envC("SF3N_DIAG_PCS") != nullptr; dpc) {
+            static unsigned long long ult = 0; if (fields >= ult + 100) { ult = fields; const auto& S0 = cpu.state(); LOG("PCS campo %llu pc %08x ra %08x sp %08x a0 %08x v0 %08x t0 %08x\n", (unsigned long long)fields, S0.pc, S0.gpr[31], S0.gpr[29], S0.gpr[4], S0.gpr[2], S0.gpr[8]);
+                if (envC("SF3N_DIAG_NODOS6")) { std::string t; std::uint32_t pers[4] = {0, 0, 0, 0}; (void)cpu.read32(0x8012d79cu, pers[0]); (void)cpu.read32(0x8012dd30u, pers[1]); (void)cpu.read32(0x80768020u, pers[2]); (void)cpu.read32(0x80768024u, pers[3]);
+                    for (auto pp : pers) { std::uint32_t ob = 0, l = 0, w8 = 0; if (pp) (void)cpu.read32(pp + 8u, ob); if (ob) { (void)cpu.read32(ob + 0x28u, l); (void)cpu.read32(ob + 0x8u, w8); } char b2[64]; std::snprintf(b2, sizeof b2, " per %08x obj %08x +28 %08x +8 %08x |", pp, ob, l, w8); t += b2; }
+                    std::uint32_t r[3] = {0, 0, 0}; (void)cpu.read32(0x80768000u, r[0]); (void)cpu.read32(0x807680e0u, r[1]); (void)cpu.read32(0x80768100u, r[2]);
+                    LOG("PCS objetos:%s NJ %u LISTO %u FISICA %u\n", t.c_str(), r[0], r[1], r[2]); }
+                if (envC("SF3N_DIAG_NODOS6")) { std::string t; for (std::uint32_t k = 0; k < 6; ++k) { std::uint32_t v = 0; (void)cpu.read32(0x8018ec94u + 0x30u * k, v); char b2[16]; std::snprintf(b2, sizeof b2, " %08x", v); t += b2; } LOG("PCS nodos+4:%s\n", t.c_str()); }
+                if (S0.pc >= 0x800bc054u && S0.pc < 0x800bc194u) { std::string t; std::uint32_t nd = S0.gpr[8]; for (int k = 0; k < 12 && nd; ++k) { std::uint32_t nx = 0, w10 = 0, w1c = 0; (void)cpu.read32(nd + 4u, nx); (void)cpu.read32(nd + 0x10u, w10); (void)cpu.read32(nd + 0x1cu, w1c); char b2[64]; std::snprintf(b2, sizeof b2, " %08x(+10 %08x n %d)", nd, w10, int(w1c)); t += b2; nd = nx; } LOG("PCS lista:%s\n", t.c_str()); } } }
+        if (static const bool dpo = envC("SF3N_DIAG_POS") != nullptr; dpo) {
+            static const unsigned long long cadap = std::max(1, std::atoi(envC("SF3N_DIAG_POS"))); static unsigned long long ultp = 0; if (fields >= ultp + (cadap > 1 ? cadap : 50)) { ultp = fields; std::string t; std::uint32_t pers[6] = {0, 0, 0, 0, 0, 0}; (void)cpu.read32(0x8012d79cu, pers[0]); (void)cpu.read32(0x8012dd30u, pers[1]); for (int k = 0; k < 4; ++k) (void)cpu.read32(0x80768020u + 4u * std::uint32_t(k), pers[2 + k]);
+                for (auto pq : pers) { if (!pq) continue; std::uint32_t pp = 0, x = 0, y = 0, z = 0, w0p = 0, ob = 0, nd = 0; int nc = 0; (void)cpu.read32(pq, w0p); (void)cpu.read32(pq + 0xcu, pp); (void)cpu.read32(pq + 8u, ob); if (ob) { (void)cpu.read32(ob + 0x28u, nd); while (nd && nc < 600) { ++nc; if (!cpu.read32(nd + 4u, nd)) break; } } if (pp) { (void)cpu.read32(pp, x); (void)cpu.read32(pp + 4u, y); (void)cpu.read32(pp + 8u, z); } std::uint32_t mf = 0, cu = 0, blq = 0, res = 0, bf8 = 0; (void)cpu.read32(0x80768100u, mf); (void)cpu.read32(0x801220a0u, cu); (void)cpu.read32(pq + 0x20u, blq); if (blq) { (void)cpu.read32(blq + 0x120u, res); (void)cpu.read32(blq + 0xf8u, bf8); } char b2[160]; std::snprintf(b2, sizeof b2, " [%08x %08x %d,%d,%d c%d f%u n%d bl %08x res %08x f8 %08x]", pq, w0p, std::int32_t(x), std::int32_t(y), std::int32_t(z), nc, mf, std::int32_t(cu), blq, res, bf8); t += b2; }
+                LOG("POS campo %llu red %u:%s\n", (unsigned long long)fields, g_np.frame, t.c_str());
+                if (static bool hecho = false; !hecho && envC("SF3N_DIAG_BLOQUES") && fields > 2000) { hecho = true;
+                    std::uint32_t bj2 = 0x8012dd30u, be = 0x80769000u;
+                    for (std::uint32_t o = 0; o < 0x594u; o += 4) { std::uint32_t a = 0, b = 0; (void)cpu.read32(bj2 + o, a); (void)cpu.read32(be + o, b);
+                        const bool pa = a >= 0x80000000u && a < 0x80800000u;
+                        if (pa && a == b && !(a >= bj2 && a < bj2 + 0x594u)) LOG("BLOQUE +%03x igual en J2 y extra: %08x\n", o, a);
+                        else if (pa && b >= 0x80000000u && b < 0x80800000u && a != b) LOG("BLOQUE +%03x J2 %08x extra %08x\n", o, a, b); } }
+            } }
+        if (pcHot && envC("SF3N_PRUEBA_TERCERO")) {
+            constexpr std::uint32_t MB = 0x80768000u;
+            const auto ppc = cpu.state().pc;
+            std::uint32_t w0 = 0; (void)cpu.read32(ppc, w0);
+            std::uint16_t mis = 0; (void)cpu.read16(0x8012e2c4u, mis);
+            if (ppc == 0x8015f090u && w0 == 0x3c028012u && mis >= 0x1d) {
+                std::uint32_t objs = 0, n = 0; (void)cpu.read32(0x80121bfcu, objs); (void)cpu.read32(0x801222b4u, n);
+                const std::uint32_t tabla = MB + 0x3400u;
+
+                std::uint32_t oJ1 = 14u, oJ2 = 15u;
+                { int vistos = 0; for (std::uint32_t q = 0; q < n && q < 40u; ++q) { std::uint32_t t = 0; (void)cpu.read32(objs + q * 76u, t); if (t == 2u) { if (vistos == 0) oJ1 = q; else if (vistos == 1) oJ2 = q; ++vistos; } } }
+                if (n > oJ2 && n < 36) {
+                    LOG("TERCERO: cargador: objetos en %08x (%u), primero tipo %08x\n", objs, n, [&] { std::uint32_t t = 0; (void)cpu.read32(objs, t); return t; }());
+                    if (envC("SF3N_DIAG_OBJETOS")) for (std::uint32_t q = 0; q < n; ++q) { std::uint32_t w[19]; for (int k = 0; k < 19; ++k) (void)cpu.read32(objs + q * 76u + 4u * std::uint32_t(k), w[k]);
+                        LOG("OBJETO %2u tipo %08x %08x %08x pos %d %d %d | %08x %08x %08x %08x %08x %08x\n", q, w[0], w[1], w[2], std::int32_t(w[6]), std::int32_t(w[7]), std::int32_t(w[8]), w[9], w[10], w[11], w[12], w[13], w[14]); }
+                    for (std::uint32_t k = 0; k < 0x200u; k += 4) (void)cpu.write32(MB + k, 0u);
+                    for (std::uint32_t k = 0; k < n * 76u; k += 4) { std::uint32_t v = 0; (void)cpu.read32(objs + k, v); (void)cpu.write32(tabla + k, v); }
+
+                    std::uint32_t K = 1; if (const char* ke = envC("SF3N_PRUEBA_EXTRAS")) K = std::uint32_t(std::max(1, std::min(4, std::atoi(ke))));
+                    static const int kPos[4][3] = { {5508, -245, -3900}, {4700, -245, -2000}, {5400, -245, -1300}, {4600, -245, -4100} };
+                    const char* tp = envC("SF3N_TERCERO_POS");
+
+                    std::vector<std::array<int, 3>> salidas;
+                    {   std::vector<std::array<int, 3>> cand, usados;
+                        auto pos = [&](std::uint32_t q) { std::array<int, 3> r{}; for (int k = 0; k < 3; ++k) { std::uint32_t v = 0; (void)cpu.read32(objs + q * 76u + 0x18u + 4u * std::uint32_t(k), v); r[std::size_t(k)] = std::int32_t(v); } return r; };
+
+                        const int yJ2 = pos(oJ2)[1]; static const bool todosPisos = envC("SF3N_SALIDAS_TODOS_PISOS") != nullptr;
+                        for (std::uint32_t q = 0; q < n; ++q) { std::uint32_t t = 0; (void)cpu.read32(objs + q * 76u, t); std::uint32_t mk = 0; (void)cpu.read32(objs + q * 76u + 0x38u, mk); if (t != 2u && (t == 7u || mk == 0x00020001u)) { const auto pq = pos(q);     if (todosPisos || std::abs(pq[1] - yJ2) <= 200) cand.push_back(pq); } }
+                        usados.push_back(pos(oJ1)); usados.push_back(pos(oJ2));
+                        while (salidas.size() < K && !cand.empty()) {
+                            std::size_t mejor = 0; double dm = -1;
+                            for (std::size_t c = 0; c < cand.size(); ++c) { double d = 1e18; for (const auto& u : usados) { const double dx = cand[c][0] - u[0], dy = cand[c][1] - u[1], dz = cand[c][2] - u[2]; d = std::min(d, dx * dx + dy * dy * 4.0 + dz * dz); }
+                                if (d > dm) { dm = d; mejor = c; } }
+                            salidas.push_back(cand[mejor]); usados.push_back(cand[mejor]); cand.erase(cand.begin() + std::ptrdiff_t(mejor)); }
+
+                        { static const int dxz[6][2] = {{250, 0}, {-250, 0}, {0, 250}, {0, -250}, {250, 250}, {-250, -250}}; const auto p15 = pos(oJ2);
+                            for (std::size_t e2 = 0; salidas.size() < K && e2 < 6; ++e2) salidas.push_back({p15[0] + dxz[e2][0], p15[1], p15[2] + dxz[e2][1]}); }
+                        if (!tp && !salidas.empty()) LOG("TERCERO: %zu puntos de salida de la arena para los extra\n", salidas.size()); }
+                    for (std::uint32_t e = 0; e < K; ++e) {
+                        const std::uint32_t ent = tabla + (n + e) * 76u;
+                        for (std::uint32_t k = 0; k < 76u; k += 4) { std::uint32_t v = 0; (void)cpu.read32(objs + oJ2 * 76u + k, v); (void)cpu.write32(ent + k, v); }
+                        int px = kPos[e][0], py = kPos[e][1], pz = kPos[e][2];
+                        if (!tp && e < salidas.size()) { px = salidas[e][0]; py = salidas[e][1]; pz = salidas[e][2]; }
+                        if (tp) { const char* q = tp; for (std::uint32_t z = 0; z < e && q; ++z) { q = std::strchr(q, ';'); if (q) ++q; } if (q) std::sscanf(q, "%d,%d,%d", &px, &py, &pz); }
+                        (void)cpu.write32(ent + 0x18u, std::uint32_t(px)); (void)cpu.write32(ent + 0x1cu, std::uint32_t(py)); (void)cpu.write32(ent + 0x20u, std::uint32_t(pz));
+                        if (e < 4u) { (void)cpu.write32(MB + 0x1c0u + 0x10u * e, std::uint32_t(px)); (void)cpu.write32(MB + 0x1c4u + 0x10u * e, std::uint32_t(py)); (void)cpu.write32(MB + 0x1c8u + 0x10u * e, std::uint32_t(pz)); (void)cpu.write32(MB + 0x1ccu + 0x10u * e, 1u); }
+                        (void)cpu.write32(ent + 0x34u, 0u);
+                        LOG("TERCERO: objeto %u anadido (copia del %u, el del J2) en %d,%d,%d\n", n + e, oJ2, px, py, pz);
+                    }
+                    { std::uint32_t y15 = 0; std::uint32_t oJ2b = 15u; { int v2 = 0; for (std::uint32_t q = 0; q < n && q < 40u; ++q) { std::uint32_t t = 0; (void)cpu.read32(objs + q * 76u, t); if (t == 2u && v2++ == 1) oJ2b = q; } } (void)cpu.read32(objs + oJ2b * 76u + 0x1cu, y15); (void)cpu.write32(MB + 0x1b0u, y15); (void)cpu.write32(MB + 0x1b4u, 1u); }
+                    (void)cpu.write32(0x80121bfcu, tabla); (void)cpu.write32(0x801222b4u, n + K);
+                    LOG("TERCERO: %u jugadores extra, lista de objetos en %08x\n", K, tabla);
+                }
+            }
+
+            if (ppc == 0x80019738u && w0 == 0x3c028012u && !envC("SF3N_SIN_LISTAS_GRANDES")) {
+                std::uint8_t b = 0; (void)cpu.read8(0x80123c0au, b);
+                if (b != 0x0bu) {
+                    (void)cpu.write8(0x80123c0au, 0x0bu);
+                    const std::uint32_t r = bios.gameCall(0x80019738u, nullptr, 0, cpu.state().gpr[29], false);
+                    (void)cpu.write8(0x80123c0au, b);
+                    auto st = cpu.state(); st.gpr[2] = r; cpu.restoreCpuState(st);
+                    bios.jump(st.gpr[31]);
+                    LOG("TERCERO: listas de primitivas de personajes todas de 0x400 (%u bytes)\n", r);
+                    continue;
+                }
+            }
+            auto esExtra = [&](std::uint32_t per) { std::uint32_t blq = 0; (void)cpu.read32(per + 0x20u, blq); return blq >= MB + 0x1000u && blq < MB + 0x3400u; };
+            if (ppc == 0x8016a05cu && w0 == 0x27bdff78u) {
+                std::uint32_t j1 = 0, j2 = 0; (void)cpu.read32(0x8012d79cu, j1); (void)cpu.read32(0x8012dd30u, j2);
+                const std::uint32_t per = cpu.state().gpr[4];
+                if (j1 && j2 && per != j1 && per != j2 && !envC("SF3N_TERCERO_SOLO_OBJETO")) {
+                    std::uint32_t ix = 0; (void)cpu.read32(MB + 0x110u, ix);
+                    if (ix >= 4u) ix = 3u;
+                    const std::uint32_t blq = MB + 0x1000u + 0x600u * ix;
+
+                    if (!envC("SF3N_SIN_OBJ_J2")) {
+                        std::uint32_t objs = 0, n = 0; (void)cpu.read32(0x80121bfcu, objs); (void)cpu.read32(0x801222b4u, n);
+                        std::uint32_t mio = 0, suyo = 0;
+                        for (std::uint32_t q = 0; q < n && q < 40u; ++q) { std::uint32_t pp = 0; (void)cpu.read32(objs + q * 76u + 0x34u, pp); if (pp == per) mio = objs + q * 76u; if (pp == j2) suyo = objs + q * 76u; }
+                        if (mio && suyo) {
+                            int cam = 0;
+                            for (std::uint32_t k = 0; k < 76u; k += 4) { if (k >= 0x18u && k < 0x24u) continue; if (k == 0x34u) continue;
+                                std::uint32_t a = 0, b = 0; (void)cpu.read32(mio + k, a); (void)cpu.read32(suyo + k, b); if (a != b) { (void)cpu.write32(mio + k, b); ++cam; } }
+                            LOG("TERCERO: objeto del mapa del extra %08x igualado al del J2 %08x (%d palabras)\n", mio, suyo, cam);
+                        } else LOG("TERCERO: objeto del mapa del extra no encontrado (mio %08x, J2 %08x)\n", mio, suyo);
+                    }
+                    for (std::uint32_t k = 0; k < 0x600u; k += 4) (void)cpu.write32(blq + k, 0u);
+                    (void)cpu.write32(blq, per); (void)cpu.write32(per + 0x20u, blq);
+                    (void)cpu.write32(MB + 0x20u + 4u * ix, per); (void)cpu.write32(MB + 0x110u, ix + 1u);
+                    (void)cpu.write32(MB, std::string(envC("SF3N_PRUEBA_TERCERO")) == "2" ? 0u : ix + 1u);
+                    LOG("TERCERO: personaje %08x iniciado como jugador %u (bloque %08x)\n", per, ix + 3u, blq);
+                    std::uint32_t f4 = 0; (void)cpu.read32(0x8012dd30u + 0xf4u, f4); (void)cpu.write32(MB + 0xe4u, f4);
+
+                    { std::uint16_t nv = 0; (void)cpu.read16(0x80121938u + 0xcu, nv); g_vistasAntes = nv; }
+                    g_j2Guardado.resize(0x594u + 0xc00u);
+                    for (std::uint32_t k = 0; k < 0x594u; ++k) { std::uint8_t v = 0; (void)cpu.read8(0x8012dd30u + k, v); g_j2Guardado[k] = v; }
+                    for (std::uint32_t k = 0; k < 0xc00u; ++k) { std::uint8_t v = 0; (void)cpu.read8(0x801309d4u + k, v); g_j2Guardado[0x594u + k] = v; }
+                }
+            }
+
+            if (ppc == 0x8016a3bcu && w0 == 0xac6200f8u && esExtra(cpu.state().gpr[18]) && !envC("SF3N_SIN_CTX")) {
+                const std::uint32_t cam = cpu.state().gpr[2];
+                std::uint32_t ixc = 0; { std::uint32_t nn = 0; (void)cpu.read32(MB + 0x110u, nn); for (std::uint32_t q = 0; q < nn && q < 4u; ++q) { std::uint32_t pq = 0; (void)cpu.read32(MB + 0x20u + 4u * q, pq); if (pq == cpu.state().gpr[18]) ixc = q; } }
+                std::uint32_t obj = 0, pa = 0, pb = 0, mod = 0; (void)cpu.read32(cam, obj); (void)cpu.read32(cam + 0x9cu, pa); (void)cpu.read32(cam + 0xa4u, pb); (void)cpu.read32(obj + 0xf4u, mod);
+                const std::uint32_t dir[5] = { obj, cam - 0x24u, pa, pb, mod }, tam[5] = { 0x1e0u, 0x24u + 0x1d44u, 0x118u, 0xb64u, 0x1c20u };
+                std::uint32_t off = 0; int nz = 0;
+                for (int k = 0; k < 5; ++k) {
+                    if (dir[k] < 0x80000000u || dir[k] + tam[k] > 0x80200000u) continue;
+                    if (k == 0 && !envC("SF3N_CTX_OBJ")) continue;
+                    if (k == 4 && !envC("SF3N_CTX_MODELO")) continue;
+                    if (const char* sz = envC("SF3N_CTX_SIN"); sz && std::strchr(sz, char('0' + k))) continue;
+                    (void)cpu.write32(MB + 0x40u + 4u * std::uint32_t(nz), dir[k]); (void)cpu.write32(MB + 0x60u + 4u * std::uint32_t(nz), tam[k]); ++nz;
+                    for (std::uint32_t q = 0; q < tam[k]; q += 4) { std::uint32_t v = 0; (void)cpu.read32(dir[k] + q, v); (void)cpu.write32(0x80770000u + off + q, v); }
+                    off += tam[k];
+                }
+                (void)cpu.write32(MB + 0x38u, std::uint32_t(nz)); (void)cpu.write32(MB + 0x18u, ixc + 1u);
+                { std::uint32_t r0 = 0; (void)cpu.read32(0x80770000u, r0); std::uint32_t d0 = 0; (void)cpu.read32(dir[0], d0); const auto ex = cpu.extraRam(); std::uint32_t e0 = 0; std::memcpy(&e0, ex.data() + 0x70000, 4);
+                  LOG("TERCERO: imagen 0: %08x (leida %08x, en extraRam %08x)\n", d0, r0, e0); }
+                LOG("TERCERO: contexto de camara del J2 (%d zonas, %u bytes: objeto %08x camara %08x reservas %08x %08x modelo %08x); cargado el del extra\n", nz, off, obj, cam, pa, pb, mod);
+            }
+            if (ppc == 0x8016a828u && w0 == 0x03e00008u) {
+                std::uint32_t c = 0; (void)cpu.read32(MB + 0x18u, c);
+                if (static int la = 0; la++ < 6) LOG("TERCERO: fin de jugador_iniciar (contexto %u)\n", c);
+                if (c && g_vistasAntes >= 0) {
+
+                    std::uint16_t nv = 0; (void)cpu.read16(0x80121938u + 0xcu, nv);
+                    if (!envC("SF3N_SIN_QUITAR_VISTA") && nv > g_vistasAntes) { (void)cpu.write16(0x80121938u + 0xcu, std::uint16_t(g_vistasAntes)); LOG("TERCERO: vista del extra quitada (%u -> %d)\n", nv, g_vistasAntes); }
+                    else LOG("TERCERO: vistas %u (antes %d)\n", nv, g_vistasAntes);
+                    g_vistasAntes = -1;
+                }
+                if (c) {
+                    sf3_modo_contexto(0);
+
+                    static constexpr std::uint8_t kPad[6] = {1, 2, 3, 5, 6, 7};
+                    const std::uint32_t i = c - 1u, blq = MB + 0x1000u + 0x600u * i, desc = MB + 0x200u + 0x40u * i;
+
+                    std::uint32_t nueva = 0, vieja = 0; (void)cpu.read32(0x8012dd30u + 0xf4u, nueva); (void)cpu.read32(MB + 0xe4u, vieja);
+                    if (nueva && vieja && nueva != vieja) { (void)cpu.write32(blq + 0xf4u, nueva); (void)cpu.write32(0x8012dd30u + 0xf4u, vieja); }
+                    std::uint32_t d0 = 0; (void)cpu.read32(blq + 0xf4u, d0);
+                    std::uint32_t dj2 = 0; (void)cpu.read32(0x8012dd30u + 0xf4u, dj2);
+                    LOG("TERCERO: estructura grande: extra %08x, J2 %08x (nueva %08x, vieja %08x)\n", d0, dj2, nueva, vieja);
+
+                    int cop = 0;
+                    if (!envC("SF3N_SIN_COPIA_BLOQUE"))
+                        for (std::uint32_t k = 4; k < 0x594u; k += 4) {
+                            std::uint32_t a = 0, b = 0; (void)cpu.read32(blq + k, a); (void)cpu.read32(0x8012dd30u + k, b);
+                            if (a == 0 && b != 0 && !(b >= 0x80000000u && b < 0x80800000u)) { (void)cpu.write32(blq + k, b); ++cop; }
+                        }
+                    LOG("TERCERO: %d palabras del bloque copiadas del J2\n", cop);
+                    (void)desc;
+                    if (d0 >= 0x80000000u && d0 < 0x80200000u && d0 != dj2) {
+
+                        (void)cpu.write8(d0, kPad[i]);
+
+                        std::uint32_t per = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per);
+                        (void)cpu.write32(d0 + 4u, per);
+                        std::uint32_t c00 = 0; (void)cpu.read32(d0 + 0x10u, c00);
+                        const std::uint32_t mio = 0x80790000u + 0xc00u * i;
+                        if (c00 >= 0x80000000u && c00 < 0x80200000u) { for (std::uint32_t k = 0; k < 0xc00u; k += 4) { std::uint32_t v = 0; (void)cpu.read32(c00 + k, v); (void)cpu.write32(mio + k, v); } (void)cpu.write32(d0 + 0x10u, mio); }
+                        if (g_j2Guardado.size() == 0x594u + 0xc00u) {
+                            std::uint32_t f4j2 = 0; (void)cpu.read32(0x8012dd30u + 0xf4u, f4j2);
+                            for (std::uint32_t k = 0; k < 0x594u; ++k) (void)cpu.write8(0x8012dd30u + k, g_j2Guardado[k]);
+                            for (std::uint32_t k = 0; k < 0xc00u; ++k) (void)cpu.write8(0x801309d4u + k, g_j2Guardado[0x594u + k]);
+                            (void)cpu.write32(0x8012dd30u + 0xf4u, f4j2);
+                            g_j2Guardado.clear();
+                            LOG("TERCERO: bloque y bloque c00 del J2 devueltos como estaban\n");
+                        }
+                        LOG("TERCERO: estructura del extra: dueno %08x, bloque c00 %08x (era %08x)\n", per, mio, c00);
+                        const std::uint32_t raw = MB + 0x80u + 0x10u * i;
+                        (void)cpu.write32(raw, 0xffff7300u); (void)cpu.write32(raw + 4u, 0x80808080u);
+                        LOG("TERCERO: extra %u con su mando %u (su estructura %08x, la del J2 %08x)\n", i + 1u, unsigned(kPad[i]), d0, dj2);
+                    }
+                }
+            }
+
+            if (static const bool dd = envC("SF3N_DIAG_DISPARO") != nullptr; dd && (ppc == 0x8004f2f8u || ppc == 0x8008dc04u || ppc == 0x8008ccc0u)) {
+                static int n = 0; const auto& g = cpu.state().gpr;
+                if (n++ < 60) { std::uint32_t a14 = 0, bl = 0; if (ppc == 0x8004f2f8u && g[4] && cpu.read32(g[4] + 0x14u, a14) && a14) (void)cpu.read32(a14, bl);
+                    LOG("DISPARO %s a0 %08x a1 %08x a2 %08x a3 %08x blanco %d ra %08x\n", ppc == 0x8004f2f8u ? "fuego" : ppc == 0x8008dc04u ? "balazo" : "llega", g[4], g[5], g[6], g[7], std::int16_t(bl & 0xffffu), g[31]); }
+            }
+            if (ppc == 0x8004dde4u && w0 == 0x84550002u && !envC("SF3N_SIN_BLANCO_CERCANO")) {
+                std::uint32_t nx = 0; (void)cpu.read32(MB, nx);
+                if (nx >= 1u && nx <= 6u) {
+                    const std::uint32_t yo = cpu.state().gpr[17];
+                    auto posDe = [&](std::uint32_t per, std::int32_t* o) { std::uint32_t a = 0, v = 0; if (!per || !cpu.read32(per + 0xcu, a) || !a) return false; for (int k = 0; k < 3; ++k) { (void)cpu.read32(a + 4u * std::uint32_t(k), v); o[k] = std::int32_t(v); } return true; };
+                    std::int32_t py[3]; std::uint32_t mejor = 0; double dmin = 1e30;
+                    if (posDe(yo, py)) {
+                        std::uint32_t cand[8] = {}; std::uint32_t nc = 0; (void)cpu.read32(0x8012d79cu, cand[nc++]); (void)cpu.read32(0x8012dd30u, cand[nc++]);
+                        for (std::uint32_t q = 0; q < nx; ++q) (void)cpu.read32(MB + 0x20u + 4u * q, cand[nc++]);
+                        for (std::uint32_t q = 0; q < nc; ++q) { std::int32_t pc3[3]; if (!cand[q] || cand[q] == yo || !posDe(cand[q], pc3)) continue;
+                            const double dx = pc3[0] - py[0], dy = pc3[1] - py[1], dz = pc3[2] - py[2], d = dx * dx + dy * dy + dz * dz; if (d < dmin) { dmin = d; mejor = cand[q]; } }
+                    }
+                    if (mejor && mejor != cpu.state().gpr[2]) { auto st = cpu.state(); st.gpr[2] = mejor; cpu.restoreCpuState(st);
+                        if (static int nb = 0; nb++ < 12 && envC("SF3N_DIAG_GOLPES")) LOG("BLANCO: %08x apunta a %08x (el juego decia el otro de J1/J2)\n", yo, mejor); }
+                }
+            }
+
+            if ((ppc == 0x80147130u || ppc == 0x80151130u) && envC("SF3N_DIAG_GOLPES")) LOG("MODO: arena 0x80147130 (muerte) a0 %08x ins %08x\n", cpu.state().gpr[4], w0);
+            if ((ppc == 0x80147180u || ppc == 0x80151180u) && w0 == 0x8e620020u) {
+                std::uint32_t nx = 0; (void)cpu.read32(MB, nx);
+                if (nx) { const std::uint32_t muerto = cpu.state().gpr[19]; std::uint32_t w = 0, ua = 0; (void)cpu.read32(muerto, w);
+                    if ((w >> 16) < 256u) (void)cpu.read32(0x80768400u + 4u * (w >> 16), ua);
+                    const std::uint32_t asesino = ua ? personajeDeIndice(cpu, ua - 1u) : 0u;
+                    if (asesino && asesino != muerto && asesino != cpu.state().gpr[21]) { auto st = cpu.state(); st.gpr[21] = asesino; cpu.restoreCpuState(st); }
+                    LOG("MODO: muere %08x; la baja es para %08x\n", muerto, asesino ? asesino : cpu.state().gpr[21]); }
+            }
+            if (ppc == 0x801692f4u && w0 == 0x0805a4ccu && !envC("SF3N_SIN_EQUIPO")) {
+                std::uint32_t nx = 0; (void)cpu.read32(MB, nx);
+                for (std::uint32_t i = 0; i < nx && i < 6u; ++i) {
+                    std::uint32_t per = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per);
+                    if (!per) continue;
+                    std::uint32_t nz = 0; (void)cpu.read32(MB + 0x38u, nz);
+                    if (nz) sf3_modo_contexto(i + 1u);
+                    const std::uint32_t a[1] = { per };
+                    bios.gameCall(0x80041da0u, a, 1, pilaJuego(cpu, 0x100u), false);
+                    if (nz) sf3_modo_contexto(0);
+                    LOG("TERCERO: equipo inicial del extra %u (personaje %08x)\n", i + 1u, per);
+                    if (const char* pb = envC("SF3N_PRUEBA_BLINDAJE_EXTRA")) {
+                        std::uint32_t d = 0, v = 0; if (cpu.read32(per + 0x18u, d) && d && cpu.read32(d + 8u, v)) (void)cpu.write32(d + 8u, (v & 0xffff0000u) | (std::uint32_t(std::atoi(pb)) & 0xffffu));
+                    }
+                    if (const char* pv = envC("SF3N_PRUEBA_VIDA_EXTRA")) {
+                        std::uint32_t d = 0, v = 0; if (cpu.read32(per + 0x18u, d) && d && cpu.read32(d + 4u, v)) (void)cpu.write32(d + 4u, (v & 0xffffu) | (std::uint32_t(std::atoi(pv)) << 16));
+                    }
+                }
+            }
+
+            if (ppc == 0x80022a28u && w0 == 0x00001021u) {
+                (void)cpu.write32(MB + 0x108u, (envC("SF3N_VISTAS_EXTRA") ? 1u : 0u) | (envC("SF3N_CAMARA_EXTRA") ? 0u : 2u)); (void)cpu.write32(MB + 0x120u, envC("SF3N_SIN_BLANCO_CERCANO") ? 1u : 0u);
+                (void)cpu.write32(MB + 0x16cu, (envC("SF3N_FISICA_VISTA_J2") ? 1u : 0u) | (envC("SF3N_FISICA_CONTACTOS_EXTRA") ? 2u : 0u));
+                if (const char* fm = envC("SF3N_FISICA_EXTRA")) (void)cpu.write32(MB + 0x104u, std::uint32_t(std::atoi(fm)) | 8u);
+                std::uint32_t nx = 0; (void)cpu.read32(MB, nx);
+                static constexpr std::uint8_t kPad[6] = {1, 2, 3, 5, 6, 7};
+                for (std::uint32_t i = 0; i < nx && i < 6u; ++i) {
+                    const std::uint32_t raw = MB + 0x80u + 0x10u * i;
+                    if ((g_np.on || (window && window->on_rep_play_.load() && window->modoMarionetas())) && int(i) < g_nPadExtra) {
+                        const auto& pe = g_padExtra[i];
+                        (void)cpu.write32(raw, 0x7300u | (std::uint32_t(std::uint16_t(~pe.buttons)) << 16));
+                        (void)cpu.write32(raw + 4u, std::uint32_t(pe.sticks[0]) | (std::uint32_t(pe.sticks[1]) << 8) | (std::uint32_t(pe.sticks[2]) << 16) | (std::uint32_t(pe.sticks[3]) << 24));
+                    }
+                    else if (const char* pe = envC("SF3N_PRUEBA_PAD_EXTRA"); pe) {
+                        if (std::string(pe) == "arriba") { (void)cpu.write32(raw, 0xffef7300u); (void)cpu.write32(raw + 4u, 0x00808080u); }
+                        else if (std::string(pe) == "dispara") {
+                            std::uint32_t cu = 0; (void)cpu.read32(MB + 0x10cu, cu); if (i == 0) (void)cpu.write32(MB + 0x10cu, cu + 1u);
+                            (void)cpu.write32(raw, ((cu / 10u) & 1u) ? 0x77ff7300u : 0xf7ff7300u); (void)cpu.write32(raw + 4u, 0x80808080u);
+                        }
+                        else if (std::string(pe) == "vueltas") {
+                            std::uint32_t cu = 0; (void)cpu.read32(MB + 0x10cu, cu); if (i == 0) (void)cpu.write32(MB + 0x10cu, cu + 1u);
+                            static constexpr std::uint32_t kB[4] = {0xffef7300u, 0xff7f7300u, 0xffbf7300u, 0xffdf7300u};
+                            (void)cpu.write32(raw, kB[(cu / 40u + i) & 3u]); (void)cpu.write32(raw + 4u, 0x80808080u);
+                        }
+                        else for (std::uint32_t k = 0; k < 8u; k += 4) { std::uint32_t v = 0; (void)cpu.read32(0x8012624eu + k, v); (void)cpu.write32(raw + k, v); }
+                    }
+
+                    {
+
+                        std::uint32_t per = 0, bl = 0, mk = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per);
+                        const std::uint32_t mio = 0x8076e000u + 0x44u * i;
+                        if (per && cpu.read32(per + 0x20u, bl) && bl && cpu.read32(bl + 0x564u, mk) && mk && mk != mio) {
+                            std::uint32_t bl2 = 0, m2 = 0; (void)cpu.read32(0x8012dd30u + 0x20u, bl2); if (bl2) (void)cpu.read32(bl2 + 0x564u, m2);
+                            for (std::uint32_t q = 0; q < 0x44u; q += 4) { std::uint32_t v = 0; if (m2) (void)cpu.read32(m2 + q, v); (void)cpu.write32(mio + q, v); }
+                            (void)cpu.write32(mio + 0x14u, 0u); (void)cpu.write32(bl + 0x564u, mio);
+                            LOG("MODO: marcador propio del extra %u en %08x (era %08x)\n", i + 1u, mio, mk);
+                        }
+                    }
+                    if (static const bool sinRe = envC("SF3N_SIN_REAPARECER") != nullptr; !sinRe) {
+                        std::uint32_t per = 0, d = 0, v = 0, ins = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per);
+                        if (per && cpu.read32(per + 0x18u, d) && d && cpu.read32(d + 4u, v) && cpu.read32(0x80146e68u, ins) && ins == 0x27bdffe8u) {
+                            std::int16_t vida = std::int16_t(v >> 16);
+
+                            if (static const bool sinRed = envC("SF3N_SIN_RED_CAIDAS") != nullptr; !sinRed && vida > 0) {
+                                std::uint32_t pp = 0, ob = 0, ref = 0, hay = 0; (void)cpu.read32(MB + 0x1b0u, ref); (void)cpu.read32(MB + 0x1b4u, hay); (void)cpu.read32(per + 8u, ob);
+                                const std::uint32_t seg = 0x8076d000u + 0x10u * i;
+                                if (hay && cpu.read32(per + 0xcu, pp) && pp && ob) {
+                                    if (const char* em = envC("SF3N_PRUEBA_EMPUJA"); em && i == 0u && fields >= std::strtoull(em, nullptr, 10) && !g_empujado) { g_empujado = true; (void)cpu.write32(pp + 8u, std::uint32_t(-4700)); LOG("PRUEBA: extra 1 fuera del borde\n"); }
+                                    std::uint32_t xv = 0, yv = 0, zv = 0; (void)cpu.read32(pp, xv); (void)cpu.read32(pp + 4u, yv); (void)cpu.read32(pp + 8u, zv);
+                                    std::uint32_t okv = 0; (void)cpu.read32(seg + 0xcu, okv);
+
+                                    const std::uint32_t seg2 = 0x8076d100u + 0x10u * i;
+                                    std::uint32_t py0 = 0, quieto = 0, caida = 0, ini = 0; (void)cpu.read32(seg2, py0); (void)cpu.read32(seg2 + 4u, quieto); (void)cpu.read32(seg2 + 8u, caida); (void)cpu.read32(seg2 + 0xcu, ini);
+                                    const std::int32_t dyf = ini ? std::int32_t(yv) - std::int32_t(py0) : 0;
+                                    if (std::abs(dyf) <= 3) ++quieto; else quieto = 0;
+                                    if (dyf >= -3) caida = 0; else caida += std::uint32_t(-dyf);
+                                    (void)cpu.write32(seg2, yv); (void)cpu.write32(seg2 + 4u, quieto); (void)cpu.write32(seg2 + 8u, caida); (void)cpu.write32(seg2 + 0xcu, 1u);
+                                    (void)ref;
+                                    if (quieto >= 8u) { (void)cpu.write32(seg, xv); (void)cpu.write32(seg + 4u, yv); (void)cpu.write32(seg + 8u, zv); (void)cpu.write32(seg + 0xcu, 1u); }
+                                    if (caida > 1500u && okv) {
+                                        (void)cpu.write32(seg2 + 8u, 0u); (void)cpu.write32(seg2 + 4u, 0u);
+                                        std::uint32_t sx = 0, sy = 0, sz = 0; (void)cpu.read32(seg, sx); (void)cpu.read32(seg + 4u, sy); (void)cpu.read32(seg + 8u, sz);
+                                        std::int32_t nx2 = std::int32_t(sx), nz2 = std::int32_t(sz);
+                                        std::uint32_t hx = 0, hz = 0, hh = 0; (void)cpu.read32(MB + 0x1c0u + 0x10u * i, hx); (void)cpu.read32(MB + 0x1c8u + 0x10u * i, hz); (void)cpu.read32(MB + 0x1ccu + 0x10u * i, hh);
+                                        if (hh) { const double ddx = double(std::int32_t(hx)) - nx2, ddz = double(std::int32_t(hz)) - nz2, dd = std::sqrt(ddx * ddx + ddz * ddz); if (dd > 1.0) { const double f = std::min(1.0, 100.0 / dd); nx2 += std::int32_t(sf3_lround(ddx * f)); nz2 += std::int32_t(sf3_lround(ddz * f)); } }
+                                        auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(nx2)); (void)cpu.write32(a + 4u, sy); (void)cpu.write32(a + 8u, std::uint32_t(nz2)); };
+                                        pon3(pp); pon3(pp + 0x40u); pon3(pp - 0x18u); pon3(ob - 0x54u); pon3(ob - 0x24u);
+                                        for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pp + vo + k, 0u);
+                                        LOG("MODO: el extra %u se caia (y %d): vuelve a %d %d %d\n", i + 1u, std::int32_t(yv), nx2, std::int32_t(sy), nz2);
+                                    }
+                                }
+                            }
+
+                            if (static const bool sinCaida = envC("SF3N_CAIDA") == nullptr; !sinCaida && vida > 0) {
+                                std::uint32_t pp = 0, yv = 0, ref = 0, hay = 0; (void)cpu.read32(MB + 0x1b0u, ref); (void)cpu.read32(MB + 0x1b4u, hay);
+                                if (hay && cpu.read32(per + 0xcu, pp) && pp && cpu.read32(pp + 4u, yv) && std::abs(std::int64_t(std::int32_t(yv)) - std::int64_t(std::int32_t(ref))) > 2500) {
+                                    (void)cpu.write32(d + 4u, v & 0xffffu); vida = 0; LOG("MODO: el extra %u se cae fuera (y %d): muere\n", i + 1u, std::int32_t(yv)); }
+                            }
+                            std::uint32_t cnt = 0; (void)cpu.read32(MB + 0x140u + 4u * i, cnt);
+                            if (static const bool dm = envC("SF3N_DIAG_MUERTE") != nullptr; dm) { static std::uint64_t ul[6] = {}; if (fields >= ul[i] + 100) { ul[i] = fields; std::uint32_t pp = 0, yv = 0; (void)cpu.read32(per + 0xcu, pp); if (pp) (void)cpu.read32(pp + 4u, yv); LOG("MUERTE diag extra %u: vida %d cuenta %u y %d (campo %llu)\n", i + 1u, int(vida), cnt, std::int32_t(yv), (unsigned long long)fields); } }
+                            if (vida <= 0) {
+                                ++cnt;
+                                if (cnt == 1u) {
+                                    std::uint32_t w0p = 0, ua = 0; (void)cpu.read32(per, w0p); const std::uint32_t vi = w0p >> 16;
+                                    if (vi < 256u) (void)cpu.read32(0x80768400u + 4u * vi, ua);
+                                    const std::uint32_t asesino = ua ? personajeDeIndice(cpu, ua - 1u) : 0u;
+                                    std::uint32_t bajas = 0;
+                                    if (asesino && asesino != per) { std::uint32_t bl = 0, mk = 0; if (cpu.read32(asesino + 0x20u, bl) && bl && cpu.read32(bl + 0x564u, mk) && mk) { (void)cpu.read32(mk + 0x14u, bajas); (void)cpu.write32(mk + 0x14u, ++bajas); } }
+                                    LOG("MODO: el extra %u ha muerto (le dio %08x, que lleva %u bajas)\n", i + 1u, asesino, bajas);
+                                }
+                                static const std::uint32_t espera = envC("SF3N_REAPARECER") ? std::uint32_t(std::atoi(envC("SF3N_REAPARECER"))) : 100u;
+                                if (cnt >= espera) {
+                                    std::uint32_t nz = 0; (void)cpu.read32(MB + 0x38u, nz);
+                                    if (nz) sf3_modo_contexto(i + 1u);
+                                    const std::uint32_t a1[1] = { per };
+                                    bios.gameCall(0x80146e68u, a1, 1, pilaJuego(cpu, 0x100u), false);
+                                    if (nz) sf3_modo_contexto(0);
+
+                                    {   std::uint32_t pp = 0, yv = 0, ref = 0, hay = 0, sx = 0, sy = 0, sz = 0, sh = 0; (void)cpu.read32(MB + 0x1b0u, ref); (void)cpu.read32(MB + 0x1b4u, hay);
+                                        (void)cpu.read32(MB + 0x1c0u + 0x10u * i, sx); (void)cpu.read32(MB + 0x1c4u + 0x10u * i, sy); (void)cpu.read32(MB + 0x1c8u + 0x10u * i, sz); (void)cpu.read32(MB + 0x1ccu + 0x10u * i, sh);
+                                        if (hay && sh && cpu.read32(per + 0xcu, pp) && pp && cpu.read32(pp + 4u, yv) && std::abs(std::int64_t(std::int32_t(yv)) - std::int64_t(std::int32_t(ref))) > 2500) {
+                                            (void)cpu.write32(pp, sx); (void)cpu.write32(pp + 4u, sy); (void)cpu.write32(pp + 8u, sz); LOG("MODO: el extra %u vuelve a su salida\n", i + 1u); } }
+                                    cnt = 0; LOG("MODO: el extra %u reaparece\n", i + 1u);
+                                }
+                            } else cnt = 0;
+                            (void)cpu.write32(MB + 0x140u + 4u * i, cnt);
+                        }
+                    }
+                    if (static const bool dgb = envC("SF3N_DIAG_GOLPES") != nullptr; dgb && i == 0) {
+                        static std::uint32_t nb = 0;
+                        if ((nb++ % 120u) == 0u) {
+                            std::uint32_t ps[6] = {}; (void)cpu.read32(0x8012d79cu, ps[0]); (void)cpu.read32(0x8012dd30u, ps[1]); for (std::uint32_t q = 0; q < 4; ++q) (void)cpu.read32(MB + 0x20u + 4u * q, ps[2 + q]);
+                            int bl[6], b4[6]; for (int q = 0; q < 6; ++q) { bl[q] = b4[q] = -99; std::uint32_t a14 = 0, v = 0, v4 = 0; if (ps[q] && cpu.read32(ps[q] + 0x14u, a14) && a14 && cpu.read32(a14, v)) { bl[q] = std::int16_t(v & 0xffffu); (void)cpu.read32(a14 + 0x44u, v4); b4[q] = std::int16_t(v4 & 0xffffu); } }
+                            int vi[6], bk[6]; for (int q = 0; q < 6; ++q) { vi[q] = bk[q] = -99; std::uint32_t d = 0, v = 0; if (ps[q] && cpu.read32(ps[q] + 0x18u, d) && d && cpu.read32(d + 4u, v)) { vi[q] = std::int16_t(v >> 16); (void)cpu.read32(d + 8u, v); bk[q] = std::int16_t(v & 0xffffu); } }
+                            std::uint32_t kb[6] = {}; for (int q = 0; q < 6; ++q) { std::uint32_t blq = 0, mk = 0; if (ps[q] && cpu.read32(ps[q] + 0x20u, blq) && blq && cpu.read32(blq + 0x564u, mk) && mk) (void)cpu.read32(mk + 0x14u, kb[q]); }
+                            LOG("BLANCOS: J1 %d/%d J2 %d/%d E1 %d/%d E2 %d/%d (fijado/el disparo daria) | vida/blindaje J1 %d/%d J2 %d/%d E1 %d/%d E2 %d/%d | bajas %u %u %u %u\n", bl[0], b4[0], bl[1], b4[1], bl[2], b4[2], bl[3], b4[3], vi[0], bk[0], vi[1], bk[1], vi[2], bk[2], vi[3], bk[3], kb[0], kb[1], kb[2], kb[3]);
+                        }
+                    }
+                    if (static const bool dgg = envC("SF3N_DIAG_GOLPES") != nullptr; dgg && i == 0) {
+                        static std::uint32_t visto[16][3] = {};
+                        for (std::uint32_t q = 0; q < 16; ++q) {
+                            const std::uint32_t g = 0x80138654u + 0x20u * q; std::uint32_t w10 = 0, w18 = 0, w1c = 0; (void)cpu.read32(g + 0x10u, w10); (void)cpu.read32(g + 0x18u, w18); (void)cpu.read32(g + 0x1cu, w1c);
+                            const bool vivo = (w1c & 0xffu) != 0u;
+                            if (vivo && (visto[q][0] != w10 || visto[q][1] != w18 || !visto[q][2])) {
+                                std::uint32_t ix[8] = {}; std::uint32_t pj = 0; (void)cpu.read32(0x8012d79cu, pj); if (pj) { (void)cpu.read32(pj, ix[0]); } (void)cpu.read32(0x8012dd30u, pj); if (pj) (void)cpu.read32(pj, ix[1]);
+                                for (std::uint32_t q2 = 0; q2 < 4; ++q2) { std::uint32_t pe2 = 0; (void)cpu.read32(MB + 0x20u + 4u * q2, pe2); if (pe2) (void)cpu.read32(pe2, ix[2 + q2]); }
+                                LOG("GOLPE: herido %d atacante %d dano %u (cuenta %u) | indices J1 %d J2 %d E1 %d E2 %d\n", std::int16_t(w10 & 0xffffu), std::int16_t(w10 >> 16), w18, w1c & 0xffu, std::int16_t(ix[0] >> 16), std::int16_t(ix[1] >> 16), std::int16_t(ix[2] >> 16), std::int16_t(ix[3] >> 16));
+                            }
+                            visto[q][0] = w10; visto[q][1] = w18; visto[q][2] = vivo ? 1u : 0u;
+                        }
+                    }
+                    const std::uint32_t k = kPad[i];
+                    const std::uint32_t a[3] = { 0x8012604cu + 0x3cu * k, raw, ((k >= 4u) ? 0x10u : 0u) | (k & 3u) };
+                    bios.gameCall(0x8002203cu, a, 3, (cpu.state().gpr[29] - 0x100u) & ~7u, false);
+                }
+            }
+
+            if (ppc == 0x800142f4u) {
+                std::uint32_t nx = 0, nz = 0, listo = 0, cx = 0, dosj = 0; (void)cpu.read32(MB, nx); (void)cpu.read32(MB + 0x38u, nz); (void)cpu.read32(MB + 0xe0u, listo); (void)cpu.read32(MB + 0x18u, cx); (void)cpu.read32(0x80122374u, dosj);
+                if (nx && nz && !listo && cx == 0 && (dosj & 0xff) && mis >= 0x1d) {
+                    std::uint32_t cam = 0; (void)cpu.read32(0x8012dd30u + 0xf8u, cam);
+                    for (std::uint32_t i = 0; i < nx && i < 6u; ++i) {
+                        std::uint32_t off = 0;
+                        for (std::uint32_t z = 0; z < nz; ++z) { std::uint32_t d = 0, t = 0; (void)cpu.read32(MB + 0x40u + 4u * z, d); (void)cpu.read32(MB + 0x60u + 4u * z, t);
+                            for (std::uint32_t q = 0; q < t; q += 4) { std::uint32_t v = 0; (void)cpu.read32(d + q, v); (void)cpu.write32(0x80770000u + 0x4800u * (i + 1u) + off + q, v); }
+                            off += t; }
+                        std::uint32_t per = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per);
+                        sf3_modo_contexto(i + 1u);
+                        const std::uint32_t a[3] = { cam, 1u, per };
+                        bios.gameCall(0x80036328u, a, 3, pilaJuego(cpu, 0x200u), false);
+
+                        if (!envC("SF3N_SIN_REMAPEO") && per) {
+                            const std::uint32_t b2 = 0x8012dd30u; std::uint32_t p2 = 0, a2 = 0, o2 = 0, be = 0, ae = 0, oe = 0;
+                            (void)cpu.read32(b2, p2); if (p2) { (void)cpu.read32(p2 + 0xcu, a2); (void)cpu.read32(p2 + 8u, o2); }
+                            (void)cpu.read32(per + 0x20u, be); (void)cpu.read32(per + 0xcu, ae); (void)cpu.read32(per + 8u, oe);
+                            const std::uint32_t de[4] = { p2, a2, o2, b2 }, a_[4] = { per, ae, oe, be };
+                            int cambios = 0;
+                            for (std::uint32_t z = 0; z < nz; ++z) { std::uint32_t d = 0, t = 0; (void)cpu.read32(MB + 0x40u + 4u * z, d); (void)cpu.read32(MB + 0x60u + 4u * z, t);
+                                for (std::uint32_t q = 0; q + 4u <= t; q += 4) { std::uint32_t v = 0; (void)cpu.read32(d + q, v); if (!v) continue;
+                                    for (int k = 0; k < 4; ++k) if (de[k] && a_[k] && v == de[k]) { (void)cpu.write32(d + q, a_[k]); ++cambios; break; } } }
+                            { std::uint32_t na = 0, ba = 0; (void)cpu.read32(cam + 0xa0u, na); (void)cpu.read32(cam + 0xa4u, ba);
+                              LOG("TERCERO: camara %08x: %u objetivos en %08x\n", cam, na, ba);
+                              for (std::uint32_t q = 0; q < 0x40u && ba; q += 4) { std::uint32_t v = 0; (void)cpu.read32(ba + q, v); if (v >= 0x80000000u && v < 0x80800000u) LOG("  objetivo+%02x = %08x\n", q, v); }
+                              for (std::uint32_t q = 0x100u; q < 0x400u; q += 4) { std::uint32_t v = 0; (void)cpu.read32(cam + q, v); if (v >= 0x80100000u && v < 0x80800000u) LOG("  camara+%03x = %08x\n", q, v); } }
+                            LOG("TERCERO: camara del extra %u: %d punteros del J2 cambiados por los suyos (personaje %08x->%08x actor %08x->%08x objeto %08x->%08x bloque %08x->%08x)\n", i + 1u, cambios, p2, per, a2, ae, o2, oe, b2, be);
+                        }
+                        sf3_modo_contexto(0);
+                    }
+
+                    if (!envC("SF3N_SIN_BANDERAS")) for (std::uint32_t i = 0; i < nx && i < 6u; ++i) {
+                        std::uint32_t per = 0, ae = 0, aj = 0, pj = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per); (void)cpu.read32(per + 0xcu, ae);
+                        (void)cpu.read32(0x8012dd30u, pj); (void)cpu.read32(pj + 0xcu, aj);
+                        std::uint32_t fe = 0, fj = 0; (void)cpu.read32(ae + 0x104u, fe); (void)cpu.read32(aj + 0x104u, fj);
+                        (void)cpu.write32(ae + 0x104u, fe | (fj & 0x0000ff00u));
+                        std::uint32_t g = 0; (void)cpu.read32(aj + 0x154u, g); (void)cpu.write32(ae + 0x154u, g);
+                        LOG("TERCERO: actor del extra %08x: banderas %08x -> %08x (J2 %08x), +154 %08x\n", ae, fe, fe | (fj & 0xff00u), fj, g);
+                    }
+
+                    for (std::uint32_t i = 0; i < nx && i < 6u; ++i) {
+                        const std::uint32_t mio = 0x80790000u + 0xc00u * i;
+                        for (std::uint32_t k = 0; k < 0xc00u; k += 4) { std::uint32_t v = 0; (void)cpu.read32(0x801309d4u + k, v); (void)cpu.write32(mio + k, v); }
+                    }
+                    (void)cpu.write32(MB + 0xecu, envC("SF3N_SIN_ESJ2") ? 1u : 0u);
+                    (void)cpu.write32(MB + 0xe0u, 1u);
+                    LOG("TERCERO: camaras de los extra rehechas desde la del J2 (%u)\n", nx);
+                }
+            }
+
+            if (ppc == 0x800142f4u && !envC("SF3N_SIN_MANEJO")) {
+                std::uint32_t nx = 0; (void)cpu.read32(MB, nx);
+                std::uint32_t pj = 0, aj = 0, fj = 0; (void)cpu.read32(0x8012dd30u, pj); (void)cpu.read32(pj + 0xcu, aj); (void)cpu.read32(aj + 0x104u, fj);
+                if (fj & 0x400u) for (std::uint32_t i = 0; i < nx && i < 6u; ++i) {
+                    std::uint32_t per = 0, ae = 0, fe = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per); (void)cpu.read32(per + 0xcu, ae); (void)cpu.read32(ae + 0x104u, fe);
+                    if (!(fe & 0x400u)) { const std::uint32_t nf = (fe & 0x00f0f3ffu) | (fj & 0xff0f0c00u); (void)cpu.write32(ae + 0x104u, nf);
+                        if (static int l = 0; l++ < 4) LOG("TERCERO: actor del extra %u manejado por jugador: +0x104 %08x -> %08x (J2 %08x)\n", i + 1u, fe, nf, fj); }
+                }
+            }
+            if (ppc == 0x800142f4u && envC("SF3N_PRUEBA_154")) {
+                std::uint32_t nx = 0; (void)cpu.read32(MB, nx);
+                std::uint32_t pj = 0, aj = 0, vj = 0; (void)cpu.read32(0x8012dd30u, pj); (void)cpu.read32(pj + 0xcu, aj); (void)cpu.read32(aj + 0x154u, vj);
+                for (std::uint32_t i = 0; i < nx && i < 6u; ++i) { std::uint32_t per = 0, ae = 0, ve = 0; (void)cpu.read32(MB + 0x20u + 4u * i, per); (void)cpu.read32(per + 0xcu, ae); (void)cpu.read32(ae + 0x154u, ve);
+                    if (!ve && vj) { (void)cpu.write32(ae + 0x154u, vj); if (static int l = 0; l++ < 3) LOG("TERCERO: actor extra +0x154 = %08x\n", vj); } }
+            }
+            if (ppc == 0x800142f4u) {
+                if (static int dh = 0; (++dh % 300) == 0 || dh < 6) { std::uint32_t v = 0; (void)cpu.read32(MB, v); LOG("TERCERO: dibuja_mundo %d veces (nx %u, campo %llu)\n", dh, v, (unsigned long long)fields); }
+                std::uint32_t nx = 0, nz = 0, cu = 0, dosj = 0; (void)cpu.read32(MB, nx); (void)cpu.read32(MB + 0x38u, nz); (void)cpu.read32(MB + 0x14u, cu); (void)cpu.read32(0x80122374u, dosj);
+                std::uint32_t h = 0;
+                if (nx >= 1u && nx <= 6u && nz && dosj && mis >= 0x1d && !envC("SF3N_SIN_TURNO")) { h = cu % (nx + 1u); (void)cpu.write32(MB + 0x14u, cu + 1u); sf3_modo_contexto(h); }
+                (void)cpu.write32(MB + 0x1cu, h);
+                if (static int dl = 0; nx && (dl++ % 300) == 0) { std::uint32_t r0 = 0, cx = 0; (void)cpu.read32(0x80770000u, r0); (void)cpu.read32(MB + 0x18u, cx); std::uint32_t ll = 0; (void)cpu.read32(MB + 0xe8u, ll); LOG("TERCERO: cuadro %u ctx %u imagen0[0] %08x dosj %u mis %u nz %u llamadas %u\n", cu, cx, r0, dosj, unsigned(mis), nz, ll); }
+            }
+            if (ppc == 0x8002a8b8u) sf3_modo_contexto(0);
+        }
+
+        if (decomp_port::g_rc_mode != decomp_port::Mode::off) { if ((fields >> 6) != g_rcVerBloque) { g_rcVerBloque = fields >> 6; if (decomp_port::rcVerifyCode()) rebuildHooks(); } }
+
+        static const bool rcCong = !envC("SF3N_RC_CONGELADO") || std::atoi(envC("SF3N_RC_CONGELADO")) != 0;
+        if (pcHot && (!g_congelado || rcCong) && decomp_port::g_rc_mode != decomp_port::Mode::off && !decomp_port::g_in_c && !cpu.state().branch_delay_slot) {
+            using namespace decomp_port;
+            const auto dpc = cpu.state().pc;
+            const std::size_t rsz = cpu.ram().size() + R3000Runtime::extra_ram_size;
+            auto toCtx = [](const sf::psx::R3000State& st, sf3_ctx& c) { for (int i = 0; i < 32; ++i) c.r[i] = st.gpr[std::size_t(i)]; c.hi = st.hi; c.lo = st.lo; c.pc = st.pc;
+
+                if (st.load_delay.valid && st.load_delay.reg) c.r[st.load_delay.reg] = st.load_delay.value;
+                c.n = 0; c.lim = 0xfffffff0u; };
+            std::uint32_t emask = 0;
+            const int ri = g_rc_mode == Mode::use ? rcEntry(dpc, &emask) : rcIndex(dpc);
+            if (ri >= 0 && g_rc_mode != Mode::use) emask = sf3_rc_tabla[ri].lee0;
+            static const bool rcAlways = envC("SF3N_RC_SIEMPRE") != nullptr;
+            bool mine = ri >= 0 && (g_rc_on[std::size_t(ri)] || (g_congelado && g_gpuDescartar && ((g_rc_igual.size() > std::size_t(ri) && g_rc_igual[std::size_t(ri)]) || dpc == 0x8001e07cu))) && (rcAlways || (window && window->inMission()));
+
+            if (mine) { const auto& ld = cpu.state().load_delay; if (ld.valid && ld.reg && ((emask >> ld.reg) & 1u)) { mine = false; ++g_rc_stats[std::size_t(ri)].skipped; } }
+            if (g_rc_mode == Mode::check && !g_rc_pending.empty() && !mine && !g_own.count(dpc)) { bool isRet = false; for (const auto& q : g_rc_pending) if (q.ra == dpc) { isRet = true; break; } if (!isRet) ++g_port_hits; }
+            if (g_rc_mode == Mode::check && !g_rc_pending.empty() && dpc == g_rc_pending.back().ra && cpu.state().gpr[29] == g_rc_pending.back().sp) {
+                RcPending pd = std::move(g_rc_pending.back()); g_rc_pending.pop_back();
+                const sf3_rc& F = sf3_rc_tabla[pd.idx]; auto& S = g_rc_stats[std::size_t(pd.idx)];
+                if (pd.irq != bios.irq_count || pd.hits != g_port_hits) ++S.skipped;
+                else {
+                    const auto after = cpu.state();
+                    std::vector<std::uint8_t> ram1(sf3_ram, sf3_ram + rsz);
+                    std::vector<std::byte> spad1(cpu.scratchpad().begin(), cpu.scratchpad().end());
+                    std::memcpy(sf3_ram, pd.ram0.data(), rsz); (void)cpu.restoreScratchpad(pd.spad0);
+                    cpu.restoreCpuState(pd.st0);
+                    sf3_ctx c; toCtx(pd.st0, c);
+                    g_in_c = true; g_rc_timeless = true; g_rc_psyq = false;
+                    if (F.fn(&c)) g_emu(&c, pd.ra, pd.sp);
+                    g_in_c = false; g_rc_timeless = false;
+                    int nd = 0; std::uint32_t first[6] = {};
+                    for (std::size_t i = 0; i < rsz; ++i) if (sf3_ram[i] != ram1[i]) { if (nd < 6) first[nd] = std::uint32_t(i); ++nd; }
+                    const bool sp_ok = std::memcmp(cpu.scratchpad().data(), spad1.data(), spad1.size()) == 0;
+                    sf3_ctx ca; toCtx(after, ca);
+                    int rbad = -1; for (int i = 1; i < 32; ++i) if (i != 26 && i != 27 && c.r[i] != ca.r[i]) { rbad = i; break; }
+                    if (rbad < 0 && (c.hi != after.hi || c.lo != after.lo)) rbad = 32;
+                    if (rbad < 0 && (cpu.state().gte.data != after.gte.data || cpu.state().gte.control != after.gte.control)) rbad = 33;
+
+                    if (g_rc_psyq) { ++S.skipped; nd = 0; rbad = -1; }
+                    else ++S.checked;
+                    if (g_rc_psyq) {}
+                    else if (nd == 0 && sp_ok && rbad < 0) ++S.ok;
+                    else {
+                        ++S.bad;
+                        if (S.bad <= 3) {
+                            LOG("rc: %s (%08x) DISTINTA (llamada %llu, campo %llu): %d bytes de RAM%s%s\n", F.nombre, F.dir, (unsigned long long)S.calls, (unsigned long long)fields, nd, sp_ok ? "" : ", scratchpad", rbad < 0 ? "" : ", registros");
+                            for (int q = 0; q < nd && q < 6; ++q) LOG("rc:    %08x original %02x C %02x (antes %02x)\n", 0x80000000u + first[q], ram1[first[q]], sf3_ram[first[q]], pd.ram0[first[q]]);
+                            if (rbad >= 0 && rbad < 32) LOG("rc:    registro %d original %08x C %08x\n", rbad, ca.r[rbad], c.r[rbad]);
+                        }
+                    }
+                    std::memcpy(sf3_ram, ram1.data(), rsz); (void)cpu.restoreScratchpad(spad1); cpu.restoreCpuState(after);
+                }
+            }
+            if (mine) {
+                auto& S = g_rc_stats[std::size_t(ri)]; ++S.calls;
+                const sf3_rc& F = sf3_rc_tabla[ri];
+
+                if (g_rc_mode == Mode::use && genericIdle && !g_congelado && !cpu.interruptPending()) {
+                    static std::uint32_t ipc = 0, iregs[34]; static int icnt = 0; static std::uint64_t iep = ~0ull;
+                    if (iep != g_idle_epoch) { iep = g_idle_epoch; ipc = 0; icnt = 0; }
+                    const auto& sx = cpu.state(); std::uint32_t nowr[34];
+                    std::memcpy(nowr, sx.gpr.data(), 32 * 4); nowr[32] = sx.hi; nowr[33] = sx.lo;
+                    if (sx.load_delay.valid && sx.load_delay.reg) nowr[sx.load_delay.reg] = sx.load_delay.value;
+                    if (dpc == ipc && std::memcmp(nowr + 1, iregs + 1, 33 * 4) == 0) {
+                        if (++icnt >= 2) {
+                            const auto now = m.currentTick(); const auto target = std::min(nextHblank, nextVblank);
+                            if (target > now) { m.advanceTicks(target - now); ++g_idle_skips; }
+                        }
+                    } else { ipc = dpc; std::memcpy(iregs, nowr, sizeof iregs); icnt = 0; }
+                }
+                if (g_rc_mode == Mode::use && !cpu.interruptPending()) {
+                    auto& S = const_cast<sf::psx::R3000State&>(cpu.state());
+                    sf3_ctx c; std::memcpy(c.r, S.gpr.data(), 32 * 4); c.hi = S.hi; c.lo = S.lo; c.pc = S.pc; c.n = 0;
+                    if (S.load_delay.valid && S.load_delay.reg) c.r[S.load_delay.reg] = S.load_delay.value;
+                    c.lim = g_congelado ? 0x40000000u : g_rc_lim();
+                    g_in_c = true; const bool tl0 = g_rc_timeless; if (g_congelado) g_rc_timeless = true;
+                    (void)F.fn(&c);
+
+                    if (g_mode == Mode::off) for (int guard = 0; guard < 1000000; ++guard) {
+                        const std::uint32_t np = c.pc;
+                        if (c.n >= c.lim) break;
+                        { const auto k = (np & 0x1ffffcu) >> 2; if ((g_port_hook_bits[k >> 6] >> (k & 63u)) & 1u) break; }
+                        std::uint32_t m2 = 0; const int r2 = rcEntry(np, &m2);
+                        if (r2 < 0 || !g_rc_on[std::size_t(r2)]) break;
+                        const std::uint32_t n0 = c.n;
+                        ++g_rc_stats[std::size_t(r2)].calls; ++g_rc_chain;
+                        (void)sf3_rc_tabla[r2].fn(&c);
+                        if (c.n == n0 && c.pc == np) break;
+                    }
+                    g_in_c = false; g_rc_timeless = tl0;
+                    if (c.n != 0 || c.pc != dpc) {
+                        if (g_congelado) (void)m.completePendingDmaChannels((1u << 2) | (1u << 6)); else m.addCpuTicksNoFlush(c.n);
+                        g_rc_instr += c.n;
+                        std::memcpy(S.gpr.data() + 1, c.r + 1, 31 * 4); S.hi = c.hi; S.lo = c.lo;
+                        S.pc = c.pc; S.next_pc = c.pc + 4; S.branch_delay_slot = false; S.branch_pc = 0; S.load_delay = {}; S.next_load_delay = {};
+                        continue;
+                    }
+                }
+                if ((S.calls <= std::uint64_t(g_rc_muestra) || (S.calls & 63u) == 0) && g_rc_pending.size() < 48) {
+                    RcPending pd; pd.idx = ri; pd.st0 = cpu.state(); pd.ra = pd.st0.gpr[31]; pd.sp = pd.st0.gpr[29]; pd.irq = bios.irq_count; pd.hits = g_port_hits;
+                    pd.ram0.assign(sf3_ram, sf3_ram + rsz); pd.spad0.assign(cpu.scratchpad().begin(), cpu.scratchpad().end());
+                    addHook(pd.ra);
+                    g_rc_pending.push_back(std::move(pd));
+                }
+            }
+        }
+
+        if (pcHot && decomp_port::g_mode != decomp_port::Mode::off && !decomp_port::g_in_c && !cpu.state().branch_delay_slot) {
+            using namespace decomp_port;
+            const auto dpc = cpu.state().pc;
+            const std::size_t rsz = cpu.ram().size();
+
+            if (g_mode == Mode::check && !g_pending.empty() && !g_own.count(dpc)) ++g_port_hits;
+            if (g_mode == Mode::check && !g_pending.empty() && dpc == g_pending.back().ra && cpu.state().gpr[29] == g_pending.back().sp) {
+                Pending pd = std::move(g_pending.back()); g_pending.pop_back();
+                const auto& F = sf3_tabla[pd.idx]; auto& S = g_stats[std::size_t(pd.idx)];
+                if (pd.irq != bios.irq_count || pd.hits != g_port_hits) ++S.skipped;
+                else {
+                    const auto after = cpu.state();
+                    std::vector<std::uint8_t> ram1(sf3_ram, sf3_ram + rsz);
+                    std::vector<std::byte> spad1(cpu.scratchpad().begin(), cpu.scratchpad().end());
+                    std::memcpy(sf3_ram, pd.ram0.data(), rsz); (void)cpu.restoreScratchpad(pd.spad0);
+                    { auto s0 = after; s0.gpr[29] = pd.sp; cpu.restoreCpuState(s0); }
+                    g_sp = pd.sp; g_in_c = true;
+                    const std::uint32_t v = F.fn(pd.args);
+                    g_in_c = false;
+
+                    const bool spadStack = (pd.sp >> 12) == 0x1f800u;
+                    const std::uint32_t skLo = spadStack ? 0u : (pd.sp - 0x4000u) & 0x1fffffu, skHi = spadStack ? 0u : pd.sp & 0x1fffffu;
+                    int nd = 0; std::uint32_t first[6] = {};
+                    for (std::size_t i = 0; i < rsz; ++i) if (sf3_ram[i] != ram1[i] && !(i >= skLo && i < skHi)) { if (nd < 6) first[nd] = std::uint32_t(i); ++nd; }
+                    const std::size_t spFrom = spadStack ? std::min<std::size_t>(pd.sp & 0x3ffu, spad1.size()) : 0u;
+                    const bool sp_ok = std::memcmp(cpu.scratchpad().data() + spFrom, spad1.data() + spFrom, spad1.size() - spFrom) == 0;
+                    const std::uint32_t v0o = (after.load_delay.valid && after.load_delay.reg == 2) ? after.load_delay.value : after.gpr[2];
+                    const bool v_ok = !F.devuelve || v == v0o;
+                    ++S.calls;
+                    if (nd == 0 && sp_ok && v_ok) ++S.ok;
+                    else {
+                        ++S.bad;
+                        if (S.bad <= 8) {
+                            LOG("decomp: %s DISTINTA (llamada %llu, campo %llu): %d bytes de RAM%s%s; args %08x %08x %08x %08x %08x %08x %08x %08x\n", F.nombre, (unsigned long long)S.calls, (unsigned long long)fields, nd, sp_ok ? "" : ", scratchpad", v_ok ? "" : ", valor devuelto", pd.args[0], pd.args[1], pd.args[2], pd.args[3], pd.args[4], pd.args[5], pd.args[6], pd.args[7]);
+                            for (int q = 0; q < nd && q < 6; ++q) LOG("decomp:    %08x original %02x C %02x (antes %02x)\n", 0x80000000u + first[q], ram1[first[q]], sf3_ram[first[q]], pd.ram0[first[q]]);
+                            if (!sp_ok) { int q = 0; for (std::size_t i = 0; i < spad1.size() && q < 8; ++i) if (cpu.scratchpad()[i] != spad1[i]) { LOG("decomp:    scratchpad +%03zx original %02x C %02x (antes %02x)\n", i, unsigned(spad1[i]), unsigned(cpu.scratchpad()[i]), unsigned(pd.spad0[i])); ++q; } LOG("decomp:    sp %08x ra %08x\n", pd.sp, pd.ra); }
+                            if (!v_ok) LOG("decomp:    devuelve original %08x C %08x\n", v0o, v);
+                        }
+                    }
+                    std::memcpy(sf3_ram, ram1.data(), rsz); (void)cpu.restoreScratchpad(spad1); cpu.restoreCpuState(after);
+                }
+            }
+            if (const int di = find(dpc); di >= 0) {
+                const auto& F = sf3_tabla[di]; auto st0 = cpu.state();
+                if (st0.load_delay.valid && st0.load_delay.reg) st0.gpr[st0.load_delay.reg] = st0.load_delay.value;
+                Pending pd; pd.idx = di; pd.ra = st0.gpr[31]; pd.sp = st0.gpr[29]; pd.irq = bios.irq_count; pd.hits = g_port_hits;
+                for (int q = 0; q < 16; ++q) { pd.args[q] = 0; if (q < 4) pd.args[q] = st0.gpr[std::size_t(4 + q)]; else if (q < F.n_args) (void)cpu.read32(pd.sp + 0x10u + 4u * std::uint32_t(q - 4), pd.args[q]); }
+                if (g_mode == Mode::use) {
+                    g_sp = pd.sp; g_in_c = true;
+                    const std::uint32_t v = F.fn(pd.args);
+                    g_in_c = false;
+                    auto s1 = cpu.state(); if (F.devuelve) s1.gpr[2] = v;
+                    s1.pc = pd.ra; s1.next_pc = pd.ra + 4; s1.branch_delay_slot = false; s1.branch_pc = 0; s1.load_delay = {}; s1.next_load_delay = {};
+                    cpu.restoreCpuState(s1);
+                    ++g_stats[std::size_t(di)].calls;
+                    continue;
+                }
+                pd.ram0.assign(sf3_ram, sf3_ram + rsz); pd.spad0.assign(cpu.scratchpad().begin(), cpu.scratchpad().end());
+                addHook(pd.ra); g_own.insert(pd.ra);
+                g_pending.push_back(std::move(pd));
+            }
+        }
+        if (static const bool sl = envC("SF3N_LENTASLOG") != nullptr; sl) {
+            static std::map<std::uint32_t, std::uint64_t> h; static std::uint64_t n = 0;
+            ++h[cpu.state().pc];
+            if (++n == 3000000) { std::vector<std::pair<std::uint64_t, std::uint32_t>> v; for (auto& [a, c] : h) v.push_back({c, a}); std::sort(v.rbegin(), v.rend()); for (std::size_t k = 0; k < v.size() && k < 60; ++k) LOG("LENTA %08x x%llu\n", v[k].second, (unsigned long long)v[k].first); }
+        }
         {
-            static std::uint32_t prevPc = 0;
             const auto pc = cpu.state().pc;
             auto region = [](std::uint32_t a) { return a >= 0x801467d8u && a < 0x8014c1d0u ? 1 : a >= 0x801507d8u && a < 0x80158f10u ? 2 : 0; };
             if (((pc ^ 0x80100000u) >> 20) == 0 && region(pc) && region(pc) != region(prevPc)) {
@@ -2395,7 +5263,7 @@ int main(int argc, char** argv) {
             }
             prevPc = pc;
         }
-        if (pcHot && cpu.state().pc == 0x8008bae0u) {
+        if (pcHot && cpu.state().pc == 0x8008bae0u && envC("SF3N_LOGDANO")) {
             const auto& st = cpu.state(); std::uint32_t sk[4] = {};
             for (int k = 0; k < 4; ++k) (void)cpu.read32(st.gpr[29] + 0x10 + 4 * std::uint32_t(k), sk[k]);
             std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1); std::uint16_t idx1 = 0; (void)cpu.read16(p1 + 2, idx1);
@@ -2414,7 +5282,7 @@ int main(int argc, char** argv) {
                 LOG("tarjeta: pantalla %u del menu rehecha\n", id);
             } else LOG("tarjeta: no se pudo rehacer la pantalla (codigo %08x %08x %08x)\n", w0, w1, w2);
         }
-        if (cpu.state().pc == 0x8002cd20u && std::getenv("SF3B_MOVTRACE")) {
+        if (cpu.state().pc == 0x8002cd20u && envC("SF3B_MOVTRACE")) {
             std::uint32_t st = 0, idx = 0, gp = cpu.state().gpr[28]; (void)cpu.read32(gp + 0x258, st); (void)cpu.read32(0x8012a9f8u, idx);
             std::uint32_t sp = cpu.state().gpr[29], r0=0,r1=0,r2=0; (void)cpu.read32(sp+0x14,r0);(void)cpu.read32(sp+0x1c,r1);(void)cpu.read32(sp+0x24,r2);
             LOG("pelicula pedida: ra=%08x estado=%u idx=%08x pila %08x %08x %08x\n", cpu.state().gpr[31], st, idx, r0, r1, r2);
@@ -2422,24 +5290,24 @@ int main(int argc, char** argv) {
         if (cpu.state().pc == 0x8002ce14u) {
             static int ml = 0; if (ml++ < 20) LOG("pelicula: devuelve v0=%d (t=%.1fs)\n", int(cpu.state().gpr[2]), double(fields) / 50.0);
         }
-        if (g_pause_wait && cpu.state().pc == g_pause_wait && std::getenv("SF3N_FUNDIDO_LENTO") == nullptr) {
+        if (g_pause_wait && cpu.state().pc == g_pause_wait && envC("SF3N_FUNDIDO_LENTO") == nullptr) {
 
             const auto gp = cpu.state().gpr[28];
             std::uint32_t i0 = 0, i1 = 0; (void)cpu.read32(g_pause_wait, i0); (void)cpu.read32(g_pause_wait + 4, i1);
             const auto cnt = gp + std::uint32_t(std::int32_t(std::int16_t(i0 & 0xffffu))), flag = gp + std::uint32_t(std::int32_t(std::int16_t(i1 & 0xffffu)));
             std::uint16_t c = 0; std::uint8_t f = 0; (void)cpu.read16(cnt, c); (void)cpu.read8(flag, f);
-            static const int esperaPausa = std::getenv("SF3N_ESPERA_PAUSA") ? std::atoi(std::getenv("SF3N_ESPERA_PAUSA")) : 0x1e;
+            static const int esperaPausa = envC("SF3N_ESPERA_PAUSA") ? std::atoi(envC("SF3N_ESPERA_PAUSA")) : 0x1e;
             if (!f && std::int16_t(c) < esperaPausa) (void)cpu.write16(cnt, std::uint16_t(esperaPausa));
         }
         if (g_fade_step && cpu.state().pc == g_fade_step) {
 
-            static const bool lento = std::getenv("SF3N_FUNDIDO_LENTO") != nullptr;
+            static const bool lento = envC("SF3N_FUNDIDO_LENTO") != nullptr;
             const auto& g = cpu.state().gpr;
             std::uint32_t c = 0;
             std::uint32_t prev = 0; (void)cpu.read32(g[31] - 4, prev);
 
             std::uint32_t gstate = 0; (void)cpu.read32(g[28] + 0x250u, gstate);
-            if (static const bool flog = std::getenv("SF3N_FUNDIDO_LOG") != nullptr; flog) { std::uint32_t cc = 0; (void)cpu.read32(g[5], cc); static const double desde = std::atof(std::getenv("SF3N_FUNDIDO_LOG")); static std::map<std::uint32_t, int> nfl; if (double(fields) / 50.0 >= desde && nfl[g[31]]++ < 200) LOG("FUNDIDO t=%.2f ra=%08x dir=%u c=%d prev=%08x estado %u\n", double(fields) / 50.0, g[31], g[4] & 0xffu, int(cc), prev, gstate); }
+            if (static const bool flog = envC("SF3N_FUNDIDO_LOG") != nullptr; flog) { std::uint32_t cc = 0; (void)cpu.read32(g[5], cc); static const double desde = std::atof(envC("SF3N_FUNDIDO_LOG")); static std::map<std::uint32_t, int> nfl; if (double(fields) / 50.0 >= desde && nfl[g[31]]++ < 200) LOG("FUNDIDO t=%.2f ra=%08x dir=%u c=%d prev=%08x estado %u\n", double(fields) / 50.0, g[31], g[4] & 0xffu, int(cc), prev, gstate); }
             static std::uint64_t lastPause = 0;
             if (gstate == 9u || gstate == 7u) lastPause = fields;
             const bool dark = (prev & 0xfc1fffffu) == 0x24050054u;
@@ -2447,11 +5315,45 @@ int main(int argc, char** argv) {
                 const auto v = std::int32_t(c);
                 if (gstate == 9u) {
                     if ((g[4] & 0xffu) && v < 11 && dark) (void)cpu.write32(g[5], 11u);
-                    else if (static const int fin = std::getenv("SF3N_FUNDIDO_FIN") ? std::atoi(std::getenv("SF3N_FUNDIDO_FIN")) : 1; !(g[4] & 0xffu) && v > fin) (void)cpu.write32(g[5], std::uint32_t(fin));
+                    else if (static const int fin = envC("SF3N_FUNDIDO_FIN") ? std::atoi(envC("SF3N_FUNDIDO_FIN")) : 1; !(g[4] & 0xffu) && v > fin) (void)cpu.write32(g[5], std::uint32_t(fin));
                 } else if (dark && !(g[4] & 0xffu) && v > 0 && lastPause && fields - lastPause < 100) {
                     (void)cpu.write32(g[5], 0u);
                 }
             }
+        }
+        if (cpu.state().pc == 0x800c4a08u) {
+            static const char* dv = envC("SF3N_PORT_VLC");
+            static const bool comprobar = dv && std::strcmp(dv, "comprobar") == 0;
+            static PortVlc vlc, previo; static bool hayPrevio = false;
+            static std::uint64_t nOk = 0, nNo = 0, nIgual = 0, nDistinto = 0;
+            auto rd = [&](std::uint32_t a, std::uint32_t& v) { return cpu.read32(a, v); };
+            if (comprobar && hayPrevio) {
+                hayPrevio = false; bool igual = true; std::size_t pd = 0, nd = 0; std::uint16_t hj = 0;
+                for (std::size_t i = 0; i < previo.out.size(); ++i) { std::uint16_t h = 0; (void)cpu.read16(previo.out_addr + 2u * std::uint32_t(i), h); if (h != previo.out[i]) { if (igual) { pd = i; hj = h; } igual = false; ++nd; } }
+                ++(igual ? nIgual : nDistinto);
+                if (!igual && nDistinto <= 4) LOG("port video: distinto en %08x: primera media palabra distinta %zu (juego %04x, C %04x), %zu distintas; a0 llamada %08x; esta llamada a0 %08x a1 %08x\n", previo.out_addr, pd, hj, previo.out[pd], nd, previo.a0, cpu.state().gpr[4], cpu.state().gpr[5]);
+                if (!igual || (nIgual % 100) == 1) LOG("port video: comprobar: %llu cuadros iguales, %llu distintos (ultimo %s, %zu medias palabras)\n", (unsigned long long)nIgual, (unsigned long long)nDistinto, igual ? "igual" : "DISTINTO", previo.out.size());
+            }
+            std::uint32_t w0 = 0, w1 = 0; (void)cpu.read32(0x800c4a08u, w0); (void)cpu.read32(0x800c4b48u, w1);
+            const auto& g = cpu.state().gpr;
+            if (w0 == 0x23bdfffcu && w1 == 0xa4a80000u && vlc.run(g[4], g[5], rd, reinterpret_cast<const std::uint8_t*>(cpu.scratchpad().data()), cpu.scratchpad().size())) {
+                ++nOk;
+                if (comprobar) { previo = vlc; hayPrevio = true; }
+                else {
+                    for (std::size_t i = 0; i < vlc.out.size(); ++i) (void)cpu.write16(vlc.out_addr + 2u * std::uint32_t(i), vlc.out[i]);
+                    auto s = cpu.state();
+                    const std::uint32_t ra = s.gpr[31];
+                    (void)cpu.write32(s.gpr[29] - 4u, ra);
+                    s.gpr[1] = vlc.at; s.gpr[2] = 0; s.gpr[3] = vlc.v1; s.gpr[4] = vlc.a0; s.gpr[5] = vlc.a1; s.gpr[6] = vlc.a2; s.gpr[7] = vlc.a3;
+                    s.gpr[8] = vlc.t0; s.gpr[9] = vlc.t1; s.gpr[10] = vlc.t2; s.gpr[11] = vlc.t3; s.gpr[12] = vlc.t4; s.gpr[13] = vlc.t5; s.gpr[14] = vlc.t6; s.gpr[15] = vlc.t7;
+                    s.gpr[24] = vlc.t8; s.gpr[25] = vlc.t9;
+                    if (vlc.gte_used) { s.gte.data[30] = vlc.gte30; s.gte.data[31] = std::uint32_t(std::countl_zero(vlc.gte30 ^ ((vlc.gte30 & 0x80000000u) ? 0xffffffffu : 0u))); }
+                    s.pc = ra; s.next_pc = ra + 4u; s.branch_delay_slot = false; s.branch_pc = 0;
+                    cpu.restoreCpuState(s);
+                    if (nOk == 1 || (nOk % 500) == 0) LOG("port video: %llu cuadros descomprimidos en C (%llu con el del juego)\n", (unsigned long long)nOk, (unsigned long long)nNo);
+                    continue;
+                }
+            } else if (++nNo <= 5) LOG("port video: cuadro con el codigo del juego (%s)\n", (w0 == 0x23bdfffcu && w1 == 0xa4a80000u) ? vlc.why : "codigo distinto");
         }
         if (const std::uint32_t mp = 0x80147660u; cpu.state().pc == mp) {
             std::uint32_t insn = 0; (void)cpu.read32(mp, insn);
@@ -2462,12 +5364,17 @@ int main(int argc, char** argv) {
                 g_movie_logo = g[7] == 0 && g[5] > g[4] && g[5] - g[4] < 1200u;
                 LOG("pelicula: lba %u..%u %dx%d ra %08x pila %08x %08x %08x %08x (t=%.1fs)%s\n", g[4], g[5], int(g[6]), int(g[7]), g[31], sa[0], sa[1], sa[2], sa[3], double(fields) / 50.0,
                     movieSkip ? " -> omitida (nativa)" : "");
+#ifdef SF3_MULTIJUGADOR
+
+                const bool skipThis = movieSkip || g_movie_skippable;
+#else
                 const bool skipThis = movieSkip;
-                if (skipThis) { if (!movieSkip) LOG("pelicula: omitida (sf3_online)\n"); g_movie_skippable = false; bios.setReg(2, movieSkipResult); bios.jump(g[31]); continue; }
+#endif
+                if (skipThis) { if (!movieSkip) LOG("pelicula: omitida (multijugador)\n"); g_movie_skippable = false; bios.setReg(2, movieSkipResult); bios.jump(g[31]); continue; }
             }
         }
 
-        if (const auto pc0 = cpu.state().pc; pc0 == (0x801068c4u) && CdRomController::commands_written == 1 && CdRomController::commands_executed >= 1 && fields < 50 * 20 && std::getenv("SF3N_ESPERA_CD") == nullptr) {
+        if (const auto pc0 = cpu.state().pc; pc0 == (0x801068c4u) && CdRomController::commands_written == 1 && CdRomController::commands_executed >= 1 && fields < 50 * 20 && envC("SF3N_ESPERA_CD") == nullptr) {
             const std::uint32_t counter = 0x8014622cu;
             std::uint32_t v = 0;
             (void)cpu.read32(counter, v);
@@ -2477,8 +5384,28 @@ int main(int argc, char** argv) {
             }
         }
         }
-        if (const auto rpc = cpu.state().pc; (rpc & 0xfff00000u) == 0x80100000u && (!extraRoster().mgItems.empty() || !extraRoster().mpItems.empty())) (void)extraRoster().onPc(cpu, rpc);
+        if (const auto rpc = cpu.state().pc; (rpc & 0xfff00000u) == 0x80100000u && mapasVersus().onPc(cpu, rpc)) {}
+        else if ((rpc & 0xfff00000u) == 0x80100000u && (!extraRoster().mgItems.empty() || !extraRoster().mpItems.empty())) { const bool hit = extraRoster().onPc(cpu, rpc); if (hit && g_np.on && envC("SF3O_ENTRADAS_LOG")) LOG("ROSTER enganche pc %08x campo red %u\n", rpc, g_np.frame); }
         if (pcHot) {
+
+#ifdef SF3_MULTIJUGADOR
+        const bool poseSuya = !window || window->vs_pose_.load();
+#else
+        const bool poseSuya = true;
+#endif
+        if (poseSuya && cpu.state().pc == 0x8003b3ccu) {
+            std::uint8_t dos = 0; std::uint32_t per = 0;
+            if (cpu.read8(0x80122374u, dos) && dos && cpu.read32(cpu.state().gpr[16] + 0x20u, per) && per != 0x8012d79cu) cpu.setRegister(2, 0);
+        }
+
+        if (const auto pl = cpu.state().pc; (pl == 0x8004f2f8u || pl == 0x8004b64cu) && window) { std::uint32_t j1 = 0, b = 0, ar = 0; (void)cpu.read32(0x8012d79cu, j1);
+            if (j1 && cpu.state().gpr[4] == j1 && cpu.read32(j1 + 0x20u, b) && cpu.read32(b + 0xe4u, ar) && ar == 25u && lanzaPuesto(*window) && !armasEnLinea()) {
+                if (envC("SF3N_LLAMALOG")) LOG("LLAMA disparo %08x campo %llu (anterior hace %llu)\n", pl, (unsigned long long)fields, (unsigned long long)(fields - g_lanzaTira));
+                g_lanzaTira = fields;
+                if (std::uint32_t T = 0, bl = 0; pl == 0x8004f2f8u && cpu.read32(j1 + 0x14u, T) && cpu.read32(T, bl) && std::int16_t(bl & 0xffffu) < 0) { std::uint16_t id = 0; (void)cpu.read16(j1 + 2u, id); const std::uint32_t q[2] = {id, 0x2bu}; bios.gameCall(0x80043dc4u, q, 2, pilaJuego(cpu, 0x200u), false); }
+                if (std::uint32_t T = 0; pl == 0x8004f2f8u && cpu.read32(j1 + 0x14u, T)) { std::uint16_t cr = 0xffffu, id = 0; (void)cpu.read16(T + 0x44u, cr); (void)cpu.read16(j1 + 2u, id);
+                    if (std::int16_t(cr) >= 0) { const std::uint32_t q[5] = {id, id, cr, 150u, 0x892u}; bios.gameCall(0x8008dc04u, q, 5, pilaJuego(cpu, 0x200u), false); } }
+                auto st = cpu.state(); st.gpr[2] = 0; st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st); } }
         if (cpu.state().pc == g_prof->cd_search_file) {
             const auto fp = cpu.state().gpr[4];
             auto name = bios.str(cpu.state().gpr[5]);
@@ -2487,7 +5414,14 @@ int main(int argc, char** argv) {
             if (auto semi = path.find(';'); semi != std::string::npos) path = path.substr(0, semi);
             for (auto& c : path) if (c == '\\') c = '/';
             std::uint32_t result = 0;
+            if (g_mjArena2 >= 10 && path.rfind("FOG2/ARENA", 0) == 0 && path.size() >= 16 && std::atoi(path.c_str() + 10) >= 1 && std::atoi(path.c_str() + 10) <= 10) {
+                char nb[40]; std::snprintf(nb, sizeof nb, g_mjArena2 >= 20 ? "FOG2/ARENA%02d%s" : "FOG2/MJ_ARENA%02d%s", g_mjArena2 + 1, path.c_str() + 12); static int n = 0; if (n++ < 8) LOG("multijugador: %s -> %s (mapa de 2 jugadores)\n", path.c_str(), nb);
+                path = nb; char nn[48]; std::snprintf(nn, sizeof nn, "\\FOG2\\ARENA%02d%s", g_mjArena2 + 1, name.size() > 12 ? name.c_str() + 13 : ""); name = nn; }
+            else if (const int s2 = mapasVersus().sf2(); s2 && g_mjArena2 < 0 && path == "FOG2/ARENA11.FOG") {
+                char nb[24]; std::snprintf(nb, sizeof nb, "FOG2/ARENA%02d.FOG", s2 + 20); virtualDisc().cambia(nb, mapasSf2().fog(s2, "ARENA11")); LOG("2 jugadores: %s -> %s (mapa de SF2)\n", path.c_str(), nb); path = nb; name = std::string("\\FOG2\\") + (nb + 5) + ";1"; }
             if (const auto* rd = extraRoster().mpRedirect(path)) { static int n = 0; if (n++ < 8) LOG("2 jugadores: %s -> %s (traje del minijuego)\n", path.c_str(), rd->c_str()); path = *rd; }
+            if (window) { std::string q = path; while (!q.empty() && q[0] == '/') q.erase(0, 1);
+                if (q.rfind("MPLAYER/", 0) == 0 && q.size() > 12 && q.substr(q.size() - 4) == ".HOG") { window->noteMpCargado("MP" + q.substr(8, q.size() - 12) + ".HMD"); LOG("multijugador: modelo del multijugador cargado: MP%s.HMD\n", q.substr(8, q.size() - 12).c_str()); } }
             try {
                 std::uint32_t vlba = 0, vsize = 0;
                 if (const auto* vf = virtualDisc().find(path)) { vlba = vf->lba; vsize = std::uint32_t(vf->data.size()); }
@@ -2508,7 +5442,7 @@ int main(int argc, char** argv) {
             if (seen[name]++ < 2) LOG("CdSearchFile \"%s\" -> %s (t=%.1fs)\n", name.c_str(), result ? "ok" : "NO", double(fields) / 50.0);
 #ifdef SF3B_SDL
             if (result && (name.find("\\FOG") != std::string::npos)) { g_textos.clearHud(cpu); currentFog = name; }
-            if (window && result) window->onMissionFile(name);
+            if (window && result) window->onMissionFile(name, path);
 #endif
             bios.setReg(2, result);
             bios.jump(cpu.state().gpr[31]);
@@ -2516,17 +5450,19 @@ int main(int argc, char** argv) {
         }
         }
 #ifdef SF3B_SDL
-        if (window && pcHot) {
+        if (window && pcHot && !g_gpuDescartar) {
             const auto hpc = cpu.state().pc;
             const auto& P = *g_prof;
-            if (hpc == TextosEs::kPrint) g_textos.onPrint(cpu);
+            if (g_congelado) {}
+            else if (hpc == TextosEs::kPrint) g_textos.onPrint(cpu);
             else if (hpc == 0x800a86b4u) g_textos.onInitPrims(cpu);
             else if (hpc == TextosEs::kUpdate) g_textos.onUpdate(cpu);
             else if (hpc == g_textos.retWatch()) g_textos.onReturn(cpu);
             if (hpc == P.world_room) { window->onWorldRoom(cpu.state(), cpu.ram()); gpu.room_seen_flip_ = gpu.display_flips; }
-            else if (hpc == P.room_section) window->onRoomSection(cpu.state(), cpu.scratchpad(), cpu.ram());
+            else if (hpc == P.room_section) { window->onRoomSection(cpu.state(), cpu.scratchpad(), cpu.ram());
+                if (static const bool ds = envC("SF3N_DIAG_SALAS") != nullptr; ds) { static std::uint64_t enP = 0, fuera = 0, ult = 0; (window->pass_capture_ ? enP : fuera)++; if (fields >= ult + 300) { ult = fields; LOG("SALAS: trozos en la pasada %llu, fuera %llu (300 campos)\n", (unsigned long long)enP, (unsigned long long)fuera); enP = fuera = 0; } } }
             else if (hpc == P.actor_rtpt || hpc == P.actor_rtpt_x) window->onActorPart(cpu.state());
-            if (hpc == 0x800199d0u && std::getenv("SF3N_SIN_MODELO_RECORDADO") == nullptr) {
+            if (hpc == 0x800199d0u && envC("SF3N_SIN_MODELO_RECORDADO") == nullptr) {
 
                 static std::unordered_map<std::uint32_t, std::uint32_t> lastModel;
                 std::uint32_t ins = 0; (void)cpu.read32(0x800199d0u, ins);
@@ -2543,7 +5479,7 @@ int main(int argc, char** argv) {
             if (hpc == P.actor_begin || hpc == P.actor_begin_x) {
 
                 const std::uint32_t a0 = cpu.state().gpr[4];
-                if ((a0 < 0x80010000u || a0 >= 0x80200000u) && std::getenv("SF3N_SIN_GUARDA_MODELO") == nullptr) {
+                if ((a0 < 0x80010000u || a0 >= 0x80200000u) && envC("SF3N_SIN_GUARDA_MODELO") == nullptr) {
                     static int nlog = 0;
                     if (nlog++ < 5) LOG("personaje sin modelo (a0 %08x, ra %08x, t=%.2f): no se dibuja\n", a0, cpu.state().gpr[31], double(fields) / 50.0);
                     auto st = cpu.state();
@@ -2556,41 +5492,32 @@ int main(int argc, char** argv) {
             else if (hpc == P.vis_check) {
 
                 std::uint32_t insn = 0; (void)cpu.read32(hpc, insn);
-                const double f = window->wideFactor();
+
+                const double f = g_np.on ? 1.75 : window->wideFactor();
                 if (insn == 0x48800000u && f > 1.01) {
                     const auto a1 = cpu.state().gpr[5];
-                    if (a1 > 0 && a1 < 1024) cpu.setRegister(5, std::uint32_t(std::lround(double(a1) * f * 1.15)));
-                    if (static int vl = std::getenv("SF3N_VISLOG") ? 30 : 0; vl > 0) { --vl; LOG("VIS a1 %u -> %u (f %.2f)\n", a1, cpu.state().gpr[5], f); }
+                    if (a1 > 0 && a1 < 1024) cpu.setRegister(5, std::uint32_t(sf3_lround(double(a1) * f * 1.15)));
+                    if (static int vl = envC("SF3N_VISLOG") ? 30 : 0; vl > 0) { --vl; LOG("VIS a1 %u -> %u (f %.2f)\n", a1, cpu.state().gpr[5], f); }
                 }
             }
         }
 #endif
 
-        {
-            static std::uint32_t lastPc = 0, idlePc = 0;
-            static std::uint64_t idleHash = 0;
-            static int idleCount = 0;
-            static std::uint64_t epochSeen = 0;
-            if (epochSeen != g_idle_epoch) { epochSeen = g_idle_epoch; lastPc = idlePc = 0; idleHash = 0; idleCount = 0; }
-            const auto& st = cpu.state();
-            const auto pcNow = st.pc;
-            if (genericIdle && pcNow < lastPc && lastPc - pcNow < 256 && bios.saved.empty() && !st.branch_delay_slot) {
-                std::uint64_t h = 1469598103934665603ull;
-                for (int k = 1; k < 32; ++k) { h ^= st.gpr[std::size_t(k)]; h *= 1099511628211ull; }
-                h ^= st.hi; h *= 1099511628211ull; h ^= st.lo; h *= 1099511628211ull;
-                if (pcNow == idlePc && h == idleHash) {
-                    if (++idleCount >= 2) {
-                        const auto now = m.currentTick();
-                        const auto target = std::min(nextHblank, nextVblank);
-                        if (target > now) m.advanceTicks(target - now);
-                        ++g_idle_skips;
-                    }
-                } else { idlePc = pcNow; idleHash = h; idleCount = 0; }
-            }
-            lastPc = pcNow;
-        }
+        (void)idleCheck();
 
-        if (pcHot && cpu.state().pc == 0x800582ecu && !std::getenv("SF3N_HUECOS_VIEJO")) {
+        if (pcHot && cpu.state().pc == 0x8005e8b8u) {
+            std::uint32_t code = 0; (void)cpu.read32(0x8005e8b8u, code);
+            if (code == 0x27bdffb8u) {
+                auto& e = nat::carrEntry();
+                const std::uint32_t hud = cpu.state().gpr[4];
+                std::uint32_t w = 0;
+                (void)cpu.read32(0x8012d79cu + 0xe4u, w); e.cur = int(w & 0xff);
+                (void)cpu.read32(0x8012d79cu + 0x3cu, e.mask[0]); (void)cpu.read32(0x8012d79cu + 0x40u, e.mask[1]);
+                for (int k = 0; k < 7; ++k) { (void)cpu.read32(hud + 0xa2cu + 0xfcu + 12u * std::uint32_t(k), w); e.x[k] = int(std::int16_t(w & 0xffff)); if (k == 0) e.y = int(std::int16_t(w >> 16)); }
+                e.ok = (hud & 0xffe00000u) == 0x80000000u; ++e.seq;
+            }
+        }
+        if (pcHot && cpu.state().pc == 0x800582ecu && !envC("SF3N_HUECOS_VIEJO")) {
             std::uint32_t code = 0; (void)cpu.read32(0x800582ecu, code);
             if (code == 0x27bdffe0u) {
                 if (std::int32_t(cpu.state().gpr[4]) <= 0) { cpu.setRegister(4, 1); static int nlog = 0; if (nlog++ < 8) LOG("v195: reserva de huecos con cuenta 0 -> 1\n"); }
@@ -2611,22 +5538,21 @@ int main(int argc, char** argv) {
             std::uint16_t cw = 0; (void)cpu.read16(0x8012D880u, cw);
             auto ti = window->weapon_sounds_.by_weapon.find(int(cw));
             if ((cw == 23 || cw == 29) && ti != window->weapon_sounds_.by_weapon.end() && ti->second.wav) taserW = int(cw);
-            if (static const bool bl1 = std::getenv("SF3N_BANCOLOG") != nullptr; bl1) { static int n = 0; if (n++ < 20) LOG("banco: llamada del taser en %08x, arma en la mano %d, a1 %d%s\n", pcS, int(cw), int(cpu.state().gpr[5]), taserW ? " -> WAV" : ""); }
+            if (static const bool bl1 = envC("SF3N_BANCOLOG") != nullptr; bl1) { static int n = 0; if (n++ < 20) LOG("banco: llamada del taser en %08x, arma en la mano %d, a1 %d%s\n", pcS, int(cw), int(cpu.state().gpr[5]), taserW ? " -> WAV" : ""); }
         }
-        if (pcHot && (pcS == 0x80066b8cu || taserW) && window && window->weapon_sounds_.ok) {
-            std::uint32_t code = 0; (void)cpu.read32(pcS, code);
-            const auto& g = cpu.state().gpr;
-            const int w = taserW ? taserW : int(g[17]);
+
+        auto sonidoArmaBanco = [&](int w, bool codeOk, std::uint32_t g_4, std::uint32_t g_5, int taserW) -> int {
+            if (!window || !window->weapon_sounds_.ok || ((w == 35 && !nat::superG1Puesta()) || (w == 36 && !nat::revolverPuesto()))) return -1;
             auto it = window->weapon_sounds_.by_weapon.find(w);
             std::uint32_t np = 0; (void)cpu.read32(0x80132b70u + 36u * std::uint32_t(w), np);
             std::string gname;
             for (int i = 0; i < 16 && np; ++i) { std::uint8_t c = 0; if (!cpu.read8(np + std::uint32_t(i), c) || !c) break; gname += char(c); }
-            if (static const bool bl0 = std::getenv("SF3N_BANCOLOG") != nullptr; bl0) { static std::map<std::pair<int, int>, int> seen; if (seen[{w, int(g[5])}]++ < 3) LOG("banco: llamada de disparo arma %d (%s) banco %d programa %d\n", w, gname.c_str(), int(g[4]), int(g[5])); }
+            if (static const bool bl0 = envC("SF3N_BANCOLOG") != nullptr; bl0) { static std::map<std::pair<int, int>, int> seen; if (seen[{w, int(g_5)}]++ < 3) LOG("banco: llamada de disparo arma %d (%s) banco %d programa %d\n", w, gname.c_str(), int(g_4), int(g_5)); }
 
             std::uint8_t tableProg = 0xff; if (w >= 1 && w <= 39) (void)cpu.read8(0x80132b70u + 36u * std::uint32_t(w) + 0x12u, tableProg);
             const bool isWav = it != window->weapon_sounds_.by_weapon.end() && it->second.wav;
-            if (code == 0x0c023e96u && g[4] == 1 && it != window->weapon_sounds_.by_weapon.end() && (taserW ? int(g[5]) == 17 : isWav ? int(g[5]) == int(tableProg) : int(g[5]) == it->second.program) &&
-                g_weapon_tone_addr.count(w) && !gname.empty() && (isWav || std::getenv("SF3N_SONIDO_BANCO_SIEMPRE") || !window->missionHasOwnModel(gname))) {
+            if (codeOk && g_4 == 1 && it != window->weapon_sounds_.by_weapon.end() && (taserW ? int(g_5) == 17 : isWav ? int(g_5) == int(tableProg) : int(g_5) == it->second.program) &&
+                g_weapon_tone_addr.count(w) && !gname.empty() && (isWav || envC("SF3N_SONIDO_BANCO_SIEMPRE") || !window->missionHasOwnModel(gname))) {
                 std::uint32_t hdr = 0, magic = 0; (void)cpu.read32(0x8013887cu, hdr); (void)cpu.read32(hdr, magic);
                 if (magic == 0x4b4e4253u) {
 
@@ -2674,15 +5600,24 @@ int main(int argc, char** argv) {
                     }
                     std::map<int, int> progOf, groupOf; if (pw >= 0) { progOf[w] = pw; groupOf[w] = gi; }
                     if (progOf.count(w)) {
-                        static const bool bl = std::getenv("SF3N_BANCOLOG") != nullptr;
-                        if (bl) LOG("banco: disparo arma %d (%s) programa %d -> %d (grupo %d, %zu tonos, de %s)\n", w, gname.c_str(), int(g[5]), progOf[w], groupOf[w], it->second.tones.size(), it->second.source.c_str());
-                        bios.setReg(5, std::uint32_t(progOf[w]));
+                        static const bool bl = envC("SF3N_BANCOLOG") != nullptr;
+                        if (bl) LOG("banco: disparo arma %d (%s) programa %d -> %d (grupo %d, %zu tonos, de %s)\n", w, gname.c_str(), int(g_5), progOf[w], groupOf[w], it->second.tones.size(), it->second.source.c_str());
+                        return int(progOf[w]);
                     }
                 }
             }
+            return -1;
+        };
+        if (pcHot && (pcS == 0x80066b8cu || taserW) && window && window->weapon_sounds_.ok) {
+            std::uint32_t code = 0; (void)cpu.read32(pcS, code);
+            const auto& g = cpu.state().gpr;
+            const int w = taserW ? taserW : int(g[17]);
+            if (w == 25 && !taserW && code == 0x0c023e96u && lanzaPuesto(*window)) { bios.jump(pcS + 8u); continue; }
+            const int np2 = sonidoArmaBanco(w, code == 0x0c023e96u, std::uint32_t(g[4]), std::uint32_t(g[5]), taserW);
+            if (np2 >= 0) bios.setReg(5, std::uint32_t(np2));
         }
 
-        static const bool sinPaginas = std::getenv("SF3N_SIN_PAGINAS") != nullptr;
+        static const bool sinPaginas = envC("SF3N_SIN_PAGINAS") != nullptr;
         if (pcHot && !sinPaginas && (cpu.state().pc == 0x8014f0c8u || cpu.state().pc == 0x8014f25cu || cpu.state().pc == 0x80148fb0u ||
                       cpu.state().pc == 0x80148d88u || cpu.state().pc == 0x80148e18u || cpu.state().pc == 0x8014a15cu)) {
             static int listStart = 0, pageTarget = -1;
@@ -2707,7 +5642,7 @@ int main(int argc, char** argv) {
         }
 
         if (pcHot && (cpu.state().pc == 0x80148b5cu || cpu.state().pc == 0x80149c04u || cpu.state().pc == 0x8014a124u ||
-                      cpu.state().pc == 0x8014bbecu || cpu.state().pc == 0x8014beb0u) && !std::getenv("SF3N_SIN_REUBICAR")) {
+                      cpu.state().pc == 0x8014bbecu || cpu.state().pc == 0x8014beb0u) && !envC("SF3N_SIN_REUBICAR")) {
             static constexpr std::uint32_t kRecs = 0x8076f800u, kRecsN = 40u;
             const auto pc = cpu.state().pc;
             std::uint32_t code = 0; (void)cpu.read32(pc, code);
@@ -2722,33 +5657,17 @@ int main(int argc, char** argv) {
         }
 
         if (pcHot && cpu.state().pc == 0x8014f268u) {
-            struct WName { std::uint32_t id; const char* gmd; const char* en[4]; const char* es[4]; };
-            static const WName kNames[] = {
-                {25, "FLAMETRK.GMD", {"Flame Thrower", "Flame Thrower taken", "Flame Thrower ammo taken", "Flame Thrower ammo maxed"}, {"Lanzallamas", "Lanzallamas recogido", "Lanzallamas: munición recogida", "Lanzallamas: máx. munición"}},
-                {26, "CHNGUN.GMD", {"Gatling Gun", "Gatling Gun taken", "Gatling Gun ammo taken", "Gatling Gun ammo maxed"}, {"Ametralladora Gatling", "Ametralladora Gatling recogida", "Gatling: munición recogida", "Gatling: máx. munición"}},
-                {29, "TASERH.GMD", {"Hand Taser", "Hand Taser taken", "Hand Taser ammo taken", "Hand Taser ammo maxed"}, {"Táser de mano", "Táser de mano recogido", "Táser de mano: carga recogida", "Táser de mano: máx. carga"}},
-                {37, "STRYKER.GMD", {"Shotgun Stryker", "Shotgun Stryker taken", "Shotgun Stryker ammo taken", "Shotgun Stryker ammo maxed"}, {"Escopeta Stryker", "Escopeta Stryker recogida", "Stryker: munición recogida", "Stryker: máx. munición"}},
-            };
             std::uint32_t code = 0; (void)cpu.read32(0x8014f268u, code);
             auto rstr = [&](std::uint32_t a, std::size_t n) { std::string t; for (std::size_t i = 0; i < n && a; ++i) { std::uint8_t c = 0; if (!cpu.read8(a + std::uint32_t(i), c) || !c) break; t += char(c); } return t; };
-            for (std::size_t wi = 0; wi < std::size(kNames) && code == 0x8e22fffcu; ++wi) {
-                const auto& W = kNames[wi];
+            for (std::size_t wi = 0; wi < std::size(kNombresArma) && code == 0x8e22fffcu; ++wi) {
+                const auto& W = kNombresArma[wi];
                 if (cpu.state().gpr[17] != 0x8014f6d4u + 12u * (W.id - 1u) + 8u) continue;
                 std::uint32_t np = 0, grp = 0; (void)cpu.read32(0x80132b70u + 36u * W.id, np); (void)cpu.read32(0x8014f6d4u + 12u * (W.id - 1u) + 4u, grp);
                 if (rstr(np, 16) != W.gmd || grp < 0x80000000u || grp >= 0x80200000u) continue;
-                const bool es = g_idioma == "es";
                 bool dots = true;
                 for (std::uint32_t k = 0; k < 4; ++k) { std::uint32_t sp = 0; (void)cpu.read32(grp + 4u * k, sp); const auto t = rstr(sp, 48); if (t != "." && t != W.en[k] && t != W.es[k]) dots = false; }
                 if (!dots) continue;
-                std::uint32_t at = 0x8076f000u + 0x100u * std::uint32_t(wi);
-                for (std::uint32_t k = 0; k < 4; ++k) {
-                    std::string t = es ? W.es[k] : W.en[k];
-
-                    std::string l1; for (std::size_t i = 0; i < t.size(); ++i) { const unsigned char c = (unsigned char)t[i]; if (c == 0xc3 && i + 1 < t.size()) { l1 += char((unsigned char)t[i + 1] + 0x40); ++i; } else l1 += char(c); }
-                    for (std::size_t i = 0; i <= l1.size(); ++i) (void)cpu.write8(at + std::uint32_t(i), i < l1.size() ? std::uint8_t(l1[i]) : 0);
-                    (void)cpu.write32(grp + 4u * k, at);
-                    at += std::uint32_t(l1.size() + 1 + 3) & ~3u;
-                }
+                escribeNombresArma(cpu, wi, grp);
                 static int logged = 0; if (logged++ < 8) LOG("armas: textos de %s en el grupo %08x\n", W.gmd, grp);
             }
         }
@@ -2785,7 +5704,7 @@ int main(int argc, char** argv) {
                         gpu.menu_clut_ = {p.cx, p.cy, p.cw, p.ch, &p.clut};
                         gpu.menu_pic_ = {p.x, p.y, p.w, p.h, &p.pix};
                         if (draw || int(id) != lastId) gpu.showMenuPic();
-                        static const bool bl = std::getenv("SF3N_BANCOLOG") != nullptr;
+                        static const bool bl = envC("SF3N_BANCOLOG") != nullptr;
                         if (bl && int(id) != lastId) LOG("banco: foto en pantalla id %d %s\n", int(id), nm.c_str());
                     }
                     lastId = int(id);
@@ -2811,34 +5730,49 @@ int main(int argc, char** argv) {
                     std::uint32_t base = 0; (void)cpu.read32(0x80122700u, base);
                     (void)cpu.write32(g[6], (vf->lba - base) * 2048u);
                     (void)cpu.write32(g[7], std::uint32_t(vf->data.size()));
-                    static const bool bl = std::getenv("SF3N_BANCOLOG") != nullptr;
+                    static const bool bl = envC("SF3N_BANCOLOG") != nullptr;
                     if (bl) LOG("banco: foto %s -> lba %u (base %u, %zu bytes)\n", nm, vf->lba, base, vf->data.size());
                     bios.setReg(2, 1); bios.jump(g[31]); continue;
                 }
             }
         }
+
+        if (pcHot) { const std::uint32_t pcA = cpu.state().pc;
+            for (const auto& k : kSaltosEscopeta) if (pcA == k.pc && cpu.state().gpr[std::size_t(k.arma)] == k.id && (k.id != 35u || nat::superG1Puesta())) { std::uint32_t op = 0; (void)cpu.read32(pcA, op); if (op == k.op) bios.setReg(k.num, k.id);
+                else { static int n = 0; if (n++ < 4) LOG("armas: salto %08x distinto (%08x)\n", pcA, op); } break; }
+            if (pcA == 0x8005d914u && (cpu.state().gpr[3] == 37u || (cpu.state().gpr[3] == 36u && nat::revolverPuesto()) || (cpu.state().gpr[3] == 35u && nat::superG1Puesta()))) bios.setReg(3, 3u);
+            if ((pcA == 0x80062f80u || pcA == 0x80062fdcu || pcA == 0x80063030u) && nat::superG1Puesta()) { std::uint8_t c = 0; (void)cpu.read8(0x8012D880u, c); if (c == 35u) bios.setReg(2, 0x04000400u); }
+            if ((pcA == 0x80060fccu || pcA == 0x80060dc0u || pcA == 0x80060d98u) && nat::superG1Puesta()) {
+                std::uint8_t c = 0; (void)cpu.read8(0x8012D880u, c); if (c == 35u) {
+                    if (pcA == 0x80060d98u) bios.setReg(4, cpu.state().gpr[4] + 5u);
+                    else if (pcA == 0x80060dc0u) { bios.setReg(5, 0x20u); bios.setReg(6, 0xa0u); }
+                    else { bios.setReg(5, 0x503028u); bios.setReg(6, 0xe77e6bu); bios.setReg(2, 0xd0d0d0u); } } }
+            if (pcA == 0x80061748u) { std::uint32_t b = 0, c = 0; (void)cpu.read32(cpu.state().gpr[29] + 0x20u, b); if (b > 0x80010c60u && b < 0x80200000u) { g_miraNoct = b - 0xc60u; (void)cpu.read32(0x8012D880u, c); if ((c & 0xffu) == 35u && nat::superG1Puesta()) apagaMiraNocturna(cpu, g_miraNoct); } }
+            if (pcA == 0x8003baa4u && cpu.state().gpr[3] == 25u) bios.setReg(3, 0u);
+            if (pcA == 0x8003fb80u && cpu.state().gpr[17] == 36u && nat::revolverPuesto()) bios.setReg(2, 0xffffu); }
+        if (pcHot && cpu.state().pc == 0x800277acu) { const bool l = armasEnLinea(); const auto p = l || !window ? ArmasPide{} : armasPide(cpu, *window); armasNuevas(cpu, l || p.q35, l || p.q36, l); }
         if (pcHot && window && window->weapon_bank_.ok && cpu.state().pc == 0x800277acu) {
             const auto& g = cpu.state().gpr;
             char nm[24]{};
             for (int i = 0; i < 23; ++i) { std::uint8_t c = 0; if (!cpu.read8(g[5] + std::uint32_t(i), c) || !c) break; nm[i] = char(c); }
-            if (static const bool tl = std::getenv("SF3N_BUSCALOG") != nullptr; tl) LOG("BUSCA t=%.2f %s hog %08x ra %08x\n", double(fields) / 50.0, nm, g[4], g[31]);
+            if (static const bool tl = envC("SF3N_BUSCALOG") != nullptr; tl) LOG("BUSCA t=%.2f %s hog %08x ra %08x\n", double(fields) / 50.0, nm, g[4], g[31]);
             if (auto it = window->weapon_bank_.by_name.find(nm); it != window->weapon_bank_.by_name.end() && g[6]) {
                 const auto addr = window->weapon_bank_.models[it->second].addr;
                 (void)cpu.write32(g[6], addr);
-                static const bool bl = std::getenv("SF3N_BANCOLOG") != nullptr;
+                static const bool bl = envC("SF3N_BANCOLOG") != nullptr;
                 if (bl) LOG("banco: %s -> %08x (ra %08x)\n", nm, addr, g[31]);
                 bios.setReg(2, 0); bios.jump(g[31]); continue;
             }
         }
         if (pcHot && bios.saved.empty()) {
-            static const bool idleSkip = std::getenv("SF3N_NOIDLE") == nullptr;
+            static const bool idleSkip = envC("SF3N_NOIDLE") == nullptr;
             const auto ipc = cpu.state().pc;
             std::uint32_t expect = 0;
             if (ipc == g_prof->idle_frame_limiter && ipc) expect = 0x3c04f200u;
             else if (ipc == g_prof->vsync_wait) expect = 0x8fa20010u;
             else if (ipc == (0x80147048u)) expect = 0x02602021u;
             std::uint32_t w = 0;
-            if (idleSkip && expect && cpu.read32(ipc, w) && w == expect) {
+            if (!g_congelado && idleSkip && expect && cpu.read32(ipc, w) && w == expect) {
                 const auto now = m.currentTick();
                 const auto target = std::min(nextHblank, nextVblank);
                 if (target > now) {
@@ -2859,18 +5793,18 @@ int main(int argc, char** argv) {
             }
         }
         if (dbgEnv) {
-        static const bool debugHooks = std::getenv("SF3N_KILL") || std::getenv("SF3N_WATCH") || std::getenv("SF3N_FINDW");
+        static const bool debugHooks = envC("SF3N_KILL") || envC("SF3N_WATCH") || envC("SF3N_FINDW");
         if (debugHooks) {
         {
             static const std::vector<std::uint32_t> kill = [] {
                 std::vector<std::uint32_t> v;
-                if (const char* e = std::getenv("SF3N_KILL")) { std::string str(e); std::size_t p = 0; while (p < str.size()) { auto q = str.find(',', p); if (q == std::string::npos) q = str.size(); v.push_back(std::uint32_t(std::stoul(str.substr(p, q - p), nullptr, 16))); p = q + 1; } }
+                if (const char* e = envC("SF3N_KILL")) { std::string str(e); std::size_t p = 0; while (p < str.size()) { auto q = str.find(',', p); if (q == std::string::npos) q = str.size(); v.push_back(std::uint32_t(std::stoul(str.substr(p, q - p), nullptr, 16))); p = q + 1; } }
                 return v;
             }();
             if (!kill.empty() && std::find(kill.begin(), kill.end(), cpu.state().pc) != kill.end()) { bios.setReg(2, 0); bios.jump(cpu.state().gpr[31]); continue; }
         }
         {
-            static const std::vector<std::uint32_t> watch = [] { std::vector<std::uint32_t> v; if (const char* e = std::getenv("SF3N_WATCH")) { std::string t(e); std::size_t p = 0; while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size(); v.push_back(std::uint32_t(std::stoul(t.substr(p, q - p), nullptr, 16))); p = q + 1; } }
+            static const std::vector<std::uint32_t> watch = [] { std::vector<std::uint32_t> v; if (const char* e = envC("SF3N_WATCH")) { std::string t(e); std::size_t p = 0; while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size(); v.push_back(std::uint32_t(std::stoul(t.substr(p, q - p), nullptr, 16))); p = q + 1; } }
                 if (v.size() == 2 && v[1] < 0x10000) { const auto b = v[0], n = v[1]; v.clear(); for (std::uint32_t k = 0; k < n; ++k) v.push_back(b + 4 * k); }
                 return v; }();
             static std::vector<std::uint32_t> last(watch.size(), 0xdeadbeef);
@@ -2878,19 +5812,19 @@ int main(int argc, char** argv) {
             static std::map<std::pair<std::uint32_t, std::uint32_t>, int> seenw;
             for (std::size_t i = 0; i < watch.size(); ++i) {
                 std::uint32_t v{}; (void)cpu.read32(watch[i], v);
-                static const std::uint32_t wval = std::getenv("SF3N_WATCHVAL") ? std::uint32_t(std::stoul(std::getenv("SF3N_WATCHVAL"), nullptr, 16)) : 0;
+                static const std::uint32_t wval = envC("SF3N_WATCHVAL") ? std::uint32_t(std::stoul(envC("SF3N_WATCHVAL"), nullptr, 16)) : 0;
                 if (v != last[i] && wval && v != wval) { last[i] = v; continue; }
                 if (v != last[i]) { if (last[i] != 0xdeadbeef && seenw[{watch[i], prevPcW}]++ < 4) LOG("WATCH %08x: %08x -> %08x en pc=%08x ra=%08x (t=%.2fs)\n", watch[i], last[i], v, prevPcW, cpu.state().gpr[31], double(fields) / 50.0); last[i] = v; }
             }
             prevPcW = cpu.state().pc;
-            if (static const char* const e = std::getenv("SF3N_FINDW"); e && fields == std::uint64_t(std::atof(std::getenv("SF3N_FINDT")) * 50)) {
+            if (static const char* const e = envC("SF3N_FINDW"); e && fields == std::uint64_t(std::atof(envC("SF3N_FINDT")) * 50)) {
                 static bool done = false;
                 if (!done) { done = true; const auto want = std::uint32_t(std::stoul(e, nullptr, 16)); auto ram = cpu.ram(); int n = 0;
                     for (std::size_t a = 0; a + 4 <= ram.size() && n < 40; a += 4) { std::uint32_t v; std::memcpy(&v, ram.data() + a, 4); if (v == want) { std::uint32_t nx = 0; std::memcpy(&nx, ram.data() + a + 4, 4); LOG("FINDW %08x en %08zx (sig %08x)\n", want, a | 0x80000000u, nx); ++n; } } }
             }
         }
         }
-        if (static const bool vl2 = std::getenv("SF3N_VOZLOG") != nullptr; vl2 && (cpu.state().pc == 0x800909d8u || cpu.state().pc == 0x80042138u || cpu.state().pc == 0x80049298u || cpu.state().pc == 0x800b53b8u || cpu.state().pc == 0x800b5bf4u)) {
+        if (static const bool vl2 = envC("SF3N_VOZLOG") != nullptr; vl2 && (cpu.state().pc == 0x800909d8u || cpu.state().pc == 0x80042138u || cpu.state().pc == 0x80049298u || cpu.state().pc == 0x800b53b8u || cpu.state().pc == 0x800b5bf4u)) {
             const auto& g = cpu.state().gpr;
             std::uint32_t lst = 0, act = 0; std::uint32_t gpw = 0;
             (void)cpu.read32(g[28] + 0xe28, act); if (act) (void)cpu.read32(act + 0xc, lst);
@@ -2898,13 +5832,13 @@ int main(int argc, char** argv) {
             (void)gpw;
             LOG("VOZCOLA pc %08x a0 %x a1 %08x ra %08x s3 %08x act %08x lista %08x [%u %u %u %u %u %u %u %u]\n", cpu.state().pc, g[4], g[5], g[31], g[19], act, lst, L[0], L[1], L[2], L[3], L[4], L[5], L[6], L[7]);
         }
-        if (static const bool vl = std::getenv("SF3N_VOZLOG") != nullptr; vl && cpu.state().pc == (0x80090408u)) {
+        if (static const bool vl = envC("SF3N_VOZLOG") != nullptr; vl && cpu.state().pc == (0x80090408u)) {
             const auto& g = cpu.state().gpr;
             LOG("VOZ campo %llu id %u a1 %08x a2 %08x a3 %08x ra %08x s0-s7 %08x %08x %08x %08x %08x %08x %08x %08x llamadas:", (unsigned long long)fields, g[4], g[5], g[6], g[7], g[31], g[16], g[17], g[18], g[19], g[20], g[21], g[22], g[23]);
             for (std::uint32_t k = 1024 - 24; k < 1024; ++k) { const auto i = (sf::psx::g_dbg_ncall + k) & 1023u; LOG(" %08x(%x)", sf::psx::g_dbg_calls[i], sf::psx::g_dbg_args[i]); }
             LOG("\n");
         }
-        if (static const std::uint32_t pcTrace = std::getenv("SF3N_PCTRACE") ? std::uint32_t(std::stoul(std::getenv("SF3N_PCTRACE"), nullptr, 16)) : 0; pcTrace && cpu.state().pc == pcTrace && double(fields) / 50.0 >= (std::getenv("SF3N_PCTRACE_DESDE") ? std::atof(std::getenv("SF3N_PCTRACE_DESDE")) : 0.0)) {
+        if (static const std::uint32_t pcTrace = envC("SF3N_PCTRACE") ? std::uint32_t(std::stoul(envC("SF3N_PCTRACE"), nullptr, 16)) : 0; pcTrace && cpu.state().pc == pcTrace && double(fields) / 50.0 >= (envC("SF3N_PCTRACE_DESDE") ? std::atof(envC("SF3N_PCTRACE_DESDE")) : 0.0)) {
             static int n = 0;
             if (n++ < 2000) {
                 const auto& g = cpu.state().gpr;
@@ -2921,7 +5855,55 @@ int main(int argc, char** argv) {
 #ifdef SF3B_SDL
         }
 
-        if (window && pcHot && g_radar_cone && cpu.state().pc == g_radar_cone) {
+        if (pcHot && envC("SF3O_MJ_DIAG_CUCHILLO") && (cpu.state().pc == 0x80066e58u || cpu.state().pc == 0x80066ec8u || cpu.state().pc == 0x8006724cu || cpu.state().pc == 0x800674fcu || cpu.state().pc == 0x80067184u)) {
+            static int nd = 0; const auto& g = cpu.state().gpr; std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+            if (nd < 300 && (g[4] == p1 || g[18] == p1)) { ++nd; LOG("MJ diag cuchillo: pc %08x a0 %08x a1 %08x s2 %08x s4 %08x [campo %llu]\n", cpu.state().pc, g[4], g[5], g[18], g[20], (unsigned long long)fields); } }
+        if (static const bool ds = envC("SF3O_MJ_DIAG_SANGRE") != nullptr; ds && pcHot && (cpu.state().pc == 0x8008bae0u || cpu.state().pc == 0x8008db44u || cpu.state().pc == 0x8008a1d0u || cpu.state().pc == 0x80017200u || cpu.state().pc == 0x8008dbb4u)) {
+            const auto& g = cpu.state().gpr; static unsigned nd = 0; std::uint32_t s0 = 0, s1 = 0; (void)cpu.read32(0x80138654u + 0x1cu, s0); (void)cpu.read32(0x80138654u + 0x10u, s1);
+            if (cpu.state().pc == 0x8008a1d0u) { static std::uint32_t ult = 0; if (s0 != ult && nd++ < 200u) { ult = s0; LOG("MJ diag sangre: reserva hueco0 +1c %08x +10 %08x [campo %llu]\n", s0, s1, (unsigned long long)fields); } }
+            else if (nd++ < 200u) { std::uint32_t a4 = 0, a5 = 0; (void)cpu.read32(g[29] + 16u, a4); (void)cpu.read32(g[29] + 20u, a5); LOG("MJ diag sangre: %08x a0 %08x a1 %08x a2 %08x a3 %08x v0 %08x s0+24 %02x arg4 %08x arg5 %08x ra %08x [campo %llu]\n", cpu.state().pc, g[4], g[5], g[6], g[7], g[2], [&]{ std::uint8_t b = 0; (void)cpu.read8(g[16] + 36u, b); return unsigned(b); }(), a4, a5, g[31], (unsigned long long)fields); } }
+        if (pcHot && g_mjOn && cpu.state().pc == 0x80062740u && !envC("SF3O_MJ_CON_BARRAS")) {
+            auto st = cpu.state(); if (st.gpr[5] & 0xffu) { st.gpr[5] = 0; cpu.restoreCpuState(st); if (static unsigned nb = 0; nb++ < 5u) LOG("MJ: barras de cine quitadas [campo %llu]\n", (unsigned long long)fields); } }
+#ifdef SF3_MULTIJUGADOR
+        if (window && pcHot && cpu.state().pc == 0x80066e58u && g_mjOn && !envC("SF3O_MJ_SIN_CUCHILLO")) {
+
+            static std::uint64_t ultC = 0; const auto& g = cpu.state().gpr; using nat::nowSeconds; std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+            std::uint32_t blC = 0, wC = 0; if (p1) (void)cpu.read32(p1 + 0x20u, blC); if (blC) (void)cpu.read32(blC + 0xe4u, wC);
+            if (g[4] == p1 && p1 && wC == 30u && fields >= ultC + 20u) {
+                std::uint32_t pq = 0; (void)cpu.read32(p1 + 0xcu, pq); std::int32_t me[3] = {};
+                for (int k = 0; k < 3 && pq; ++k) { std::uint32_t w = 0; (void)cpu.read32(pq + 4u * std::uint32_t(k), w); me[k] = std::int32_t(w); }
+                std::uint32_t tb = 0; (void)cpu.read32(0x80132b88u + 30u * 36u, tb); int dano = 2000;
+                dano = 32767;
+                if (const char* pd = envC("SF3O_MJ_CUCHILLO_DANO")) dano = std::atoi(pd);
+                const double alcance = envC("SF3O_MJ_CUCHILLO_ALCANCE") ? std::atof(envC("SF3O_MJ_CUCHILLO_ALCANCE")) : 170.0;
+                std::uint32_t mejor = 0; double dm = 1e9; const double now = nowSeconds();
+                double yawC = 0.0; { std::uint32_t pl = 0, hd = 0; (void)cpu.read32(0x8012d890u, pl); if (pl >= 0x80000000u && pl < 0x80200000u) (void)cpu.read32(pl + 0x220u, hd); yawC = double(std::int32_t(hd)) * 6.283185307179586 / 4096.0; }
+                const double frenteC = (envC("SF3O_MJ_CUCHILLO_FRENTE") ? std::atof(envC("SF3O_MJ_CUCHILLO_FRENTE")) : 60.0) * 3.14159265 / 180.0;
+                { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N = online::net(); const int yo = window->mjMiEquipo();
+                  for (const auto& [id, r] : N.remotes()) { if (now - r.when > 1.0 || !r.h.nparts || !(r.h.present & 1u)) continue;
+                      if (yo > 0 && N.equipoOf(id) == yo) continue; if (window->mjMuerto(N, id, r, now)) continue;
+                      const double dx = double(r.parts[9]) - me[0], dy = -double(r.parts[10]) - me[1], dz = double(r.parts[11]) - me[2];
+                      const double dh = std::hypot(dx, dz); double da = std::atan2(dx, dz) - yawC; while (da > 3.14159265) da -= 6.2831853; while (da < -3.14159265) da += 6.2831853;
+                      if (dh < alcance && std::fabs(dy) < 200.0 && std::fabs(da) < frenteC && dh < dm) { dm = dh; mejor = id; } }
+                  if (mejor) { g_mjCuchId = mejor; g_mjCuchF = fields + (envC("SF3O_MJ_CUCHILLO_CAMPOS") ? std::uint64_t(std::atoi(envC("SF3O_MJ_CUCHILLO_CAMPOS"))) : 21u); g_mjCuchDano = dano; } }
+                ultC = fields;
+                LOG("MJ: cuchillada (tabla %08x, dano %d): %s%08x a %.0f [campo %llu]\n", tb, dano, mejor ? "le doy a " : "nadie a alcance ", mejor, mejor ? dm : 0.0, (unsigned long long)fields);
+            }
+        }
+        if (g_mjCuchId && window && fields >= g_mjCuchF) {
+            const std::uint32_t id = g_mjCuchId; g_mjCuchId = 0;
+            { std::lock_guard<std::recursive_mutex> lk(online::mtx()); const double o[3] = {0.0, 1.0, 0.0}, d[3] = {121.0, 0.0, 1.0}; online::net().sendHit(id, g_mjCuchDano, o, d, 0, 30); }
+            if (!envC("SF3O_MJ_CUCHILLO_SIN_SONIDO")) { std::uint32_t a[4] = {1u, 11u, 0u, 0u}; (void)bios.gameCall(0x8008fa58u, a, 4, pilaJuego(cpu, 0x200u), false); }
+            LOG("MJ: cuchillada a %08x (%d, codigo 121) [campo %llu]\n", id, g_mjCuchDano, (unsigned long long)fields);
+        }
+#endif
+        if (window && pcHot && cpu.state().pc == 0x80059fdcu && g_mjOn) {
+            const auto& g = cpu.state().gpr; std::uint32_t v0h = 0; (void)cpu.read32(0x8011746cu, v0h);
+            if (g[4] == v0h && v0h) { std::int16_t m[9]; for (int k = 0; k < 9; ++k) { std::uint16_t h = 0; (void)cpu.read16(g[5] + 2u * std::uint32_t(k), h); m[k] = std::int16_t(h); }
+                std::uint32_t c = 0, a = 0, b = 0, pp = 0; (void)cpu.read32(g[4] + 0x2e8u, c); (void)cpu.read32(g[4] + 0x20u, a); if (a) (void)cpu.read32(a, b); if (b) (void)cpu.read32(b + 0xcu, pp);
+                if (pp >= 0x80000000u && pp < 0x80200000u) { std::int32_t me[3]; for (int k = 0; k < 3; ++k) { std::uint32_t w = 0; (void)cpu.read32(pp + 4u * std::uint32_t(k), w); me[k] = std::int32_t(w); }
+                    window->radarMj(m, c, me); } }
+        }        if (window && pcHot && g_radar_cone && cpu.state().pc == g_radar_cone) {
             const auto& g = cpu.state().gpr;
             std::uint32_t c = 0; (void)cpu.read32(g[4] + 0x2e8, c);
             window->radarCone(c, std::int32_t(g[6]), std::int32_t(g[7]), g_radar_exact[0], g_radar_exact[1]);
@@ -2954,11 +5936,72 @@ int main(int argc, char** argv) {
             const auto& g = cpu.state().gpr;
 
             const int want = window->wheelPick(int(g[16]), g[19] + 0xe4u);
-            if (std::getenv("SF3N_FAKEWHEEL")) LOG("RUEDA enganche: armas %08x arma juego %d -> %d (t=%.2fs)\n", g[19] + 0xe4u, int(g[16]), want, double(fields) / 50.0);
+            if (envC("SF3N_FAKEWHEEL")) LOG("RUEDA enganche: armas %08x arma juego %d -> %d (t=%.2fs)\n", g[19] + 0xe4u, int(g[16]), want, double(fields) / 50.0);
             if (want >= 0) cpu.setRegister(16, std::uint32_t(want));
+            {
+                static int fid = -1; static std::uint64_t f0 = 0; static bool leido = false;
+                if (!leido) { leido = true; if (const char* pa = envC("SF3O_MJ_ARMA")) { double sg = 0; int id = 0; if (std::sscanf(pa, "%lf:%d", &sg, &id) == 2) { fid = id; f0 = std::uint64_t(sg * 50.0); } } }
+                if (fid > 0 && fields >= f0) cpu.setRegister(16, std::uint32_t(fid)); }
         }
         if (pcHot && g_radar_fn && cpu.state().pc == g_radar_fn) g_radar_field = fields;
-        if (static const bool al = std::getenv("SF3N_ACCIONLOG") != nullptr; al && window && g_cam_C) {
+        if (static const char* pj = envC("SF3N_PRUEBA_JUNTAR"); pj) {
+            static bool hecho = false; static double sg = 0, dx = 0, dz = 0; static bool leido = false; if (!leido) { leido = true; std::sscanf(pj, "%lf:%lf:%lf", &sg, &dx, &dz); }
+            if (!hecho && fields >= std::uint64_t(sg * 50.0)) { std::uint32_t a = 0, b = 0, pa = 0, pb = 0; (void)cpu.read32(0x8012d79cu, a); (void)cpu.read32(0x8012dd30u, b);
+                if (a >= 0x80000000u && a < 0x80200000u && b >= 0x80000000u && b < 0x80200000u && cpu.read32(a + 0xcu, pa) && cpu.read32(b + 0xcu, pb) && pa >= 0x80000000u && pb >= 0x80000000u) { hecho = true;
+                    std::uint32_t v[3]; for (int k = 0; k < 3; ++k) (void)cpu.read32(pa + 4u * std::uint32_t(k), v[k]);
+                    if (dz == 0.0 && envC("SF3N_PRUEBA_DELANTE")) { std::uint32_t pl = 0, hd = 0; (void)cpu.read32(0x8012d890u, pl); if (pl >= 0x80000000u && pl < 0x80200000u) (void)cpu.read32(pl + 0x220u, hd); const double a = double(std::int32_t(hd)) * 6.283185307179586 / 4096.0; const double ddx = std::sin(a) * dx, ddz = std::cos(a) * dx; v[0] += std::uint32_t(std::int32_t(sf3_lround(ddx))); v[2] += std::uint32_t(std::int32_t(sf3_lround(ddz))); }
+                    else { v[0] += std::uint32_t(std::int32_t(dx)); v[2] += std::uint32_t(std::int32_t(dz)); }
+                    for (std::uint32_t o : {0u, 0x40u, 0xffffffe8u}) for (int k = 0; k < 3; ++k) (void)cpu.write32(pb + o + 4u * std::uint32_t(k), v[k]);
+                    LOG("PRUEBA: jugador 2 junto al 1 en %d %d %d [campo %llu]\n", int(std::int32_t(v[0])), int(std::int32_t(v[1])), int(std::int32_t(v[2])), (unsigned long long)fields); } } }
+        if (static const int dfj = envC("SF3N_DIAG_FIJADO") ? std::atoi(envC("SF3N_DIAG_FIJADO")) : 0; dfj > 0 && pcHot && fields % std::uint64_t(dfj) == 0u && [&] { static std::uint64_t ult = ~0ull; if (ult == fields) return false; ult = fields; return true; }()) {
+            auto rd = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; }; auto okd = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80200000u; };
+            const std::uint32_t per = rd(0x8012d79cu);
+            if (okd(per)) { const std::uint32_t bl = rd(per + 0x20u), ctx = okd(bl) ? rd(bl + 0xf4u) : 0u, c0 = okd(bl) ? rd(bl + 0xf8u) : 0u, fl = rd(per + 0x14u), tb = okd(ctx) ? rd(ctx + 0x1d4u) : 0u;
+                static bool tabla = false; if (!tabla && okd(tb)) { tabla = true; std::fprintf(g_log, "FIJADO tabla accion->estado de camara:"); for (std::uint32_t k = 0; k < 64; ++k) std::fprintf(g_log, " %u:%d", k, int(std::int32_t(rd(tb + k * 12u + 4u)))); std::fprintf(g_log, "\n"); }
+                const std::uint32_t e0 = okd(c0) ? rd(c0 + 0xe0u) : 0u, dc = okd(c0) ? rd(c0 + 0xdcu) : 0u;
+                std::uint8_t b580 = 0; if (okd(bl)) (void)cpu.read8(bl + 0x580u, b580);
+                std::fprintf(g_log, "FIJADO accion %u bits %05x estado %u dc %08x e0 %08x (%s) e8 %08x fl %08x b580 %u d9b8 %u 13c %08x %08x [campo %llu]\n", okd(ctx) ? rd(ctx + 0x1d8u) : 0u, okd(ctx) ? rd(ctx + 0x1dcu) : 0u, okd(c0) ? rd(c0 + 0x134u) : 0u, dc, e0,
+                    e0 == per ? "yo" : e0 == 0 ? "nadie" : "otro", okd(c0) ? rd(c0 + 0xe8u) : 0u, okd(fl) ? rd(fl) : 0u, unsigned(b580), rd(0x8012d9b8u), okd(c0) ? rd(c0 + 0x13cu) : 0u, okd(c0) ? rd(c0 + 0x140u) : 0u, (unsigned long long)fields);
+                { std::uint32_t pl = rd(0x8012d890u); if (okd(pl - 0x300u)) { auto sv = [&](std::uint32_t x) { return int(std::int32_t(rd(x))); };
+                    std::fprintf(g_log, "FIJADO rumbos: -21c %d -10c %d -cc %d +218 %d +220 %d +228 %d +224 %d", sv(pl - 0x21cu), sv(pl - 0x10cu), sv(pl - 0xccu), sv(pl + 0x218u), sv(pl + 0x220u), sv(pl + 0x228u), sv(pl + 0x224u)); std::fprintf(g_log, " | sc234 %d %d sc2d4 %d %d", sv(pl + 0x234u), sv(pl + 0x23cu), int(std::int16_t(rd(pl + 0x2d4u) & 0xffffu)), int(std::int16_t(rd(pl + 0x2d8u) & 0xffffu)));
+                    if (g_cam_C && okd(g_cam_C)) std::fprintf(g_log, " | camC %d %d %d %d", sv(g_cam_C + 0x8e0u + 0xcu), sv(g_cam_C + 0x8e0u + 0x2cu), sv(g_cam_C + 0x8e0u + 0x3cu), sv(g_cam_C + 0x8e0u + 0x5cu));
+                    std::fprintf(g_log, " [campo %llu]\n", (unsigned long long)fields); } }
+                if (okd(fl)) { std::fprintf(g_log, "FIJADO casillas:"); for (std::uint32_t o = 0x20u; o <= 0x3eu; o += 2u) { std::uint16_t v = 0; (void)cpu.read16(fl + o, v); std::fprintf(g_log, " %d", int(std::int16_t(v))); }
+                  std::uint32_t bw = rd(per + 0x10u); std::uint32_t bb = bw & ~3u, bo = (bw & 3u) * 8u; std::uint64_t bits = okd(bb) ? ((std::uint64_t(rd(bb + 4u)) << 32 | rd(bb)) >> bo) : 0; std::fprintf(g_log, " | bits %08x [campo %llu]\n", unsigned(bits & 0xffffffffu), (unsigned long long)fields); }
+                std::fflush(g_log); } }
+        if (static const int dcc = envC("SF3N_DIAG_CAMC") ? std::atoi(envC("SF3N_DIAG_CAMC")) : 0; dcc > 0 && pcHot && g_cam_C && fields % std::uint64_t(dcc) == 0u && [&] { static std::uint64_t ult = ~0ull; if (ult == fields) return false; ult = fields; return true; }()) {
+
+            static std::vector<std::uint32_t> prevC; std::vector<std::uint32_t> now(0xe00u / 4u);
+            for (std::uint32_t k = 0; k < now.size(); ++k) (void)cpu.read32(g_cam_C + 4u * k, now[k]);
+            if (prevC.size() == now.size()) { std::fprintf(g_log, "CAMC campo %llu:", (unsigned long long)fields); int n = 0;
+                for (std::uint32_t k = 0; k < now.size() && n < 60; ++k) if (now[k] != prevC[k]) { std::fprintf(g_log, " %x=%d", 4u * k, int(std::int32_t(now[k]))); ++n; }
+                std::fprintf(g_log, "\n"); }
+            prevC = now; }
+        if (static const int dcj = envC("SF3N_DIAG_CAMJ") ? std::atoi(envC("SF3N_DIAG_CAMJ")) : 0; dcj > 0 && pcHot && fields % std::uint64_t(dcj) == 0u && [&] { static std::uint64_t ult = ~0ull; if (ult == fields) return false; ult = fields; return true; }()) {
+            for (std::uint32_t pa : {0x8012d79cu, 0x8012dd30u}) { std::uint32_t per = 0, pp = 0, bl = 0, c0 = 0, cm = 0, co = 0, pt = 0; std::uint16_t b16 = 0xffff; std::uint8_t ap = 0;
+                (void)cpu.read32(pa, per); if (per < 0x80000000u || per >= 0x80200000u) continue;
+                (void)cpu.read32(per + 0xcu, pp); (void)cpu.read32(per + 0x20u, bl); (void)cpu.read32(per + 0x14u, pt); if (pt >= 0x80000000u && pt < 0x80200000u) (void)cpu.read16(pt, b16);
+                if (bl >= 0x80000000u && bl < 0x80200000u) { (void)cpu.read32(bl + 0xf8u, c0); (void)cpu.read8(bl + 0x580u, ap); }
+                if (c0 >= 0x80000000u && c0 < 0x80200000u) (void)cpu.read32(c0, cm); if (cm >= 0x80000000u && cm < 0x80200000u) (void)cpu.read32(cm, co);
+                if (pp < 0x80000000u || pp >= 0x80200000u || co < 0x80000000u || co >= 0x80200000u) continue;
+                auto s32 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return std::int32_t(v); };
+                const std::int32_t px = s32(pp), py = s32(pp + 4u), pz = s32(pp + 8u), ex = s32(co + 0x34u), ey = s32(co + 0x38u), ez = s32(co + 0x3cu);
+                std::uint32_t plq = pp + 0x190u; const int hd = s32(plq - 0x21cu) & 4095;
+                const double dx = ex - px, dz = ez - pz, ang = std::atan2(dx, dz) * 4096.0 / 6.283185307179586;
+                const double rel = std::fmod(ang - hd + 8192.0, 4096.0), dist = std::hypot(dx, dz);
+
+                const double hr = hd * 6.283185307179586 / 4096.0, fx = std::sin(hr), fz = std::cos(hr), lat = dx * fz - dz * fx, atr = -(dx * fx + dz * fz);
+                LOG("CAMJ %s campo %llu per %08x pq %08x pos %d %d %d rumbo %d | ojo %d %d %d | dist %.0f ang_rel %.0f lateral %.0f atras %.0f alto %d | fijado %d apunta %u | mira %d %d %d\n", pa == 0x8012d79cu ? "J1" : "J2", (unsigned long long)fields, per, pp, px, py, pz, hd, ex, ey, ez, dist, rel, lat, atr, ey - py,
+                    int(std::int16_t(b16)), unsigned(ap), s32(co + 0x44u), s32(co + 0x48u), s32(co + 0x4cu)); } }
+        if (static const char* dl = envC("SF3N_DIAG_LLAMADAS"); dl && pcHot) {
+            static std::vector<std::uint32_t> ds = [] { std::vector<std::uint32_t> v; for (const char* c = envC("SF3N_DIAG_LLAMADAS"); c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) v.push_back(std::uint32_t(std::strtoul(c, nullptr, 16))); return v; }();
+            static unsigned nl = 0; const auto& g = cpu.state().gpr;
+            if (std::find(ds.begin(), ds.end(), cpu.state().pc) != ds.end() && nl++ < 3000u) { std::uint32_t s16 = 0, s20 = 0; (void)cpu.read32(g[29] + 16u, s16); (void)cpu.read32(g[29] + 20u, s20);
+                LOG("LLAMADA %08x a0 %08x a1 %08x a2 %08x a3 %08x [16] %08x [20] %08x ra %08x [campo %llu]\n", cpu.state().pc, g[4], g[5], g[6], g[7], s16, s20, g[31], (unsigned long long)fields); } }        if (static const bool dg = envC("SF3N_DIAG_GOLPES") != nullptr; dg && pcHot && (cpu.state().pc == 0x8008dc04u || cpu.state().pc == 0x80066e58u || cpu.state().pc == 0x8003f108u)) {
+            const auto& g = cpu.state().gpr; static unsigned nd = 0;
+            if (nd++ < 400u) { if (cpu.state().pc == 0x8003f108u) LOG("GOLPE accion: s2 %u s1 %d [campo %llu]\n", g[18], int(std::int16_t(g[17])), (unsigned long long)fields); else if (cpu.state().pc == 0x80066e58u) LOG("GOLPE cuerpo a cuerpo: atacante %08x a1 %08x [campo %llu]\n", g[4], g[5], (unsigned long long)fields);
+                else { std::uint32_t cod = 0, tb = 0, per = 0, st = 0; std::uint16_t ar = 0, vi = 0; (void)cpu.read32(g[29] + 16u, cod); (void)cpu.read32(0x80121c00u, tb); if (tb >= 0x80000000u) (void)cpu.read32(tb + 4u * (g[6] & 0x3ffu), per); if (per >= 0x80000000u && per < 0x80200000u) (void)cpu.read32(per + 0x18u, st); if (st >= 0x80000000u && st < 0x80200000u) { (void)cpu.read16(st + 6u, ar); (void)cpu.read16(st + 8u, vi); }
+                    LOG("GOLPE dano: a0 %d a1 %d blanco %d dano %d codigo %u (blindaje %d vida %d) ra %08x [campo %llu]\n", int(std::int16_t(g[4])), int(std::int16_t(g[5])), int(std::int16_t(g[6])), int(std::int16_t(g[7])), cod & 0xffu, int(std::int16_t(ar)), int(std::int16_t(vi)), g[31], (unsigned long long)fields); } } }        if (static const bool al = envC("SF3N_ACCIONLOG") != nullptr; al && window && g_cam_C) {
             static std::uint64_t lastF = 0;
             if (fields != lastF) { lastF = fields; std::uint32_t pl = 0, act = 0, cy = 0, hd = 0; (void)cpu.read32(g_prof->player_pointer, pl);
               if (pl >= 0x80000000u && pl < 0x80200000u) { (void)cpu.read32(pl + 0x1d8, act); (void)cpu.read32(pl + 0x220, hd); }
@@ -2967,14 +6010,960 @@ int main(int argc, char** argv) {
         }
 
         if (window && pcHot) {
-            static bool injActive = false;
+            bool& injActive = g_injActive;
             static std::remove_cvref_t<decltype(cpu.state())> injSaved{};
-            if (injActive && (cpu.state().pc == kDbgTrampRet || cpu.state().pc == kOnTrampRet)) {
-                const bool wasHit = cpu.state().pc == kOnTrampRet;
+#ifdef SF3_MULTIJUGADOR
+            if (const char* ph = envC("SF3O_MJ_BOOM_HOOK"); ph && g_mjOn && !injActive && !g_boomHookHecho) {
+                double sg = 0, dx = 0, dz = 0; int ty = 0;
+                if (std::sscanf(ph, "%lf:%d:%lf:%lf", &sg, &ty, &dx, &dz) == 4 && fields == std::uint64_t(sg * 50.0)) {
+                    auto r32h = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                    const std::uint32_t per1h = r32h(0x8012d79cu), pq = per1h >= 0x80000000u && per1h < 0x80200000u ? r32h(per1h + 0xcu) : 0u; std::uint16_t ixp = 0xffff; (void)cpu.read16(per1h + 2u, ixp);
+                    auto jalh = [](std::uint32_t a) { return 0x0c000000u | ((a >> 2) & 0x03ffffffu); };
+                    if (pq >= 0x80000000u && pq < 0x80800000u && ixp != 0xffffu) { constexpr std::uint32_t ob = 0x80004200u;
+                        (void)cpu.write32(ob, std::uint32_t(std::int32_t(r32h(pq)) + std::int32_t(dx))); (void)cpu.write32(ob + 4u, r32h(pq + 4u)); (void)cpu.write32(ob + 8u, std::uint32_t(std::int32_t(r32h(pq + 8u)) + std::int32_t(dz))); (void)cpu.write32(ob + 12u, 0u);
+                        const std::uint32_t code[17] = {0x27bdffd8u, 0xafbf0024u, 0x3c058000u, 0x34a54200u, 0x34040000u | ixp, 0x34060000u | std::uint32_t(ty), jalh(0x8008ebfcu), 0u, 0x8fbf0024u, 0x27bd0028u, 0x03e00008u, 0u, 0u, 0u, 0u, 0u, 0u};
+                        for (std::size_t k = 0; k < 17; ++k) (void)cpu.write32(kOnTramp + 4 * std::uint32_t(k), code[k]);
+                        injSaved = cpu.state(); auto st = cpu.state(); st.pc = kOnTramp; st.next_pc = kOnTramp + 4; st.branch_delay_slot = false; st.gpr[31] = kOnTrampRet; cpu.restoreCpuState(st); injActive = true;
+                        g_boomHookHecho = true; LOG("MJ (prueba): explosion por el enganche tipo %d\n", ty); } } }
+
+            if (static const bool fjd = envC("SF3O_MJ_FIJDIAG") != nullptr; fjd && (g_mjOn || g_mjPartida)) { const std::uint32_t pcF = cpu.state().pc;
+                if (pcF == 0x8004de64u || pcF == 0x8004dfe4u || pcF == 0x8004e030u || pcF == 0x8004e078u || pcF == 0x8004e1e4u || pcF == 0x8004d8a4u || pcF == 0x8007a114u || pcF == 0x8004e200u) {
+                    static int nf = 0; if (nf++ < 400 && fields > 1200u) { const auto& g = cpu.state().gpr; LOG("MJ fijdiag pc %08x v0 %08x s1 %08x s2 %08x s3 %08x s4 %08x s5 %08x a0 %08x a1 %08x a2 %08x ra %08x [campo %llu]\n", pcF, g[2], g[17], g[18], g[19], g[20], g[21], g[4], g[5], g[6], g[31], (unsigned long long)fields); } } }
+            if (static const bool dfj = envC("SF3O_DIAG_FIJAR") != nullptr; dfj && (cpu.state().pc == 0x8004d8a4u || cpu.state().pc == 0x8004dd6cu)) {
+                static std::uint32_t quien = 0, a2q = 0; static std::uint64_t ultC = 0; static std::string ultS;
+                const auto& g = cpu.state().gpr;
+                std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+                if (cpu.state().pc == 0x8004d8a4u) { quien = g[4]; a2q = g[6]; }
+                else if (quien == p1) {
+                    auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                    std::uint8_t b580 = 0; (void)cpu.read8(0x8012d79cu + 0x580u, b580);
+                    const std::uint32_t f14 = rr(rr(p1 + 0x14u));
+                    char buf[160]; std::snprintf(buf, sizeof buf, "a2 %u -> %u | 580 %u blanco %d f14 %08x", a2q, g[2], b580, int(std::int16_t(f14 & 0xffffu)), f14);
+                    if (ultS != buf || fields >= ultC + 50u) { ultS = buf; ultC = fields; LOG("fijar[%llu]: J1 %s\n", (unsigned long long)fields, buf); }
+                }
+            }
+            if (static const bool dfj3 = envC("SF3O_DIAG_FIJAR") != nullptr; dfj3 && (cpu.state().pc == 0x8004dcc0u || cpu.state().pc == 0x8004dd0cu || cpu.state().pc == 0x8004dd3cu)) {
+                const auto& g = cpu.state().gpr;
+                auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                std::uint32_t p1 = rr(0x8012d79cu);
+                if (g[16] == p1) {
+                    const std::uint32_t pc = cpu.state().pc, st2 = rr(g[18] + 0x18u);
+                    std::uint16_t hA = 0, hS = 0; (void)cpu.read16(st2 + 6u, hA); (void)cpu.read16(st2 + 8u, hS);
+                    static std::uint32_t ultPc = 0; static std::uint64_t ultF = 0;
+                    if (pc != ultPc || fields >= ultF + 100u) { ultPc = pc; ultF = fields;
+                        LOG("fijar[%llu]: J1 2J %s dist %d limite? %u | blanco +6 %d +8 %d f14 %08x | yo f14 %08x\n", (unsigned long long)fields, pc == 0x8004dcc0u ? "QUITA(dist/vida)" : pc == 0x8004dd0cu ? "PONE" : "QUITA(lejos)",
+                            std::int32_t(rr(g[29] + 0x7cu)), g[2], int(std::int16_t(hA)), int(std::int16_t(hS)), rr(rr(g[18] + 0x14u)), rr(rr(g[16] + 0x14u))); }
+                }
+            }
+            if (static const bool dfj4 = envC("SF3O_DIAG_FIJAR") != nullptr; dfj4 && (cpu.state().pc == 0x8008779cu || cpu.state().pc == 0x8008781cu || cpu.state().pc == 0x800878b8u)) {
+                const auto& g = cpu.state().gpr;
+                auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                std::uint8_t c8 = 0; (void)cpu.read8(g[29] + 0xc8u, c8);
+                static std::string ult[3]; static std::uint64_t ultF[3] = {};
+                const int q = cpu.state().pc == 0x8008779cu ? 0 : cpu.state().pc == 0x8008781cu ? 1 : 2;
+                char b[200];
+                if (q == 0) std::snprintf(b, sizeof b, "visible %08x desde la camara de %08x: rayo %u (n choques %u) cam (%d,%d,%d) -> (%d,%d,%d)", g[17], g[18], c8, rr(0x80122698u),
+                    std::int32_t(rr(g[29] + 0x50u)), std::int32_t(rr(g[29] + 0x54u)), std::int32_t(rr(g[29] + 0x58u)), std::int32_t(rr(g[29] + 0x60u)), std::int32_t(rr(g[29] + 0x64u)), std::int32_t(rr(g[29] + 0x68u)));
+                else if (q == 1) std::snprintf(b, sizeof b, "visible %08x: choca con objeto %d", g[17], int(g[2]));
+                else std::snprintf(b, sizeof b, "visible %08x: QUEDA %u f14 %08x", g[17], c8, g[3]);
+                if (ult[q] != b || fields >= ultF[q] + 100u) { ult[q] = b; ultF[q] = fields; LOG("fijar[%llu]: %s\n", (unsigned long long)fields, b); }
+            }
+            if (static const bool dfj5 = envC("SF3O_DIAG_FIJAR") != nullptr; dfj5 && (cpu.state().pc == 0x8004af9cu || cpu.state().pc == 0x8004afa4u)) {
+                const auto& g = cpu.state().gpr;
+                auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return std::int32_t(v); };
+                const std::uint32_t p1 = std::uint32_t(rr(0x8012d79cu));
+                if (g[18] == p1) {
+                    static std::uint64_t ultF[2] = {}; const int q = cpu.state().pc == 0x8004af9cu ? 0 : 1;
+                    if (fields >= ultF[q] + 20u) { ultF[q] = fields;
+                        const std::uint32_t sp = g[29], pp = std::uint32_t(rr(p1 + 0xcu));
+                        if (q == 0) LOG("fijar[%llu]: rayo de apuntar: origen (%d,%d,%d) dir (%d,%d,%d) yo (%d,%d,%d)\n", (unsigned long long)fields, rr(sp + 0x40), rr(sp + 0x44), rr(sp + 0x48), rr(sp + 0x50), rr(sp + 0x54), rr(sp + 0x58), rr(pp), rr(pp + 4), rr(pp + 8));
+                        else { std::string t; const int n = rr(0x80122698u); for (int k = 0; k < n && k < 6; ++k) { const std::uint32_t e = std::uint32_t(rr(0x80139380u + 4u * std::uint32_t(k))); const int ty = rr(e + 8u); const std::uint32_t o48 = std::uint32_t(rr(e + 0x48u)); std::uint16_t ix = 0xffff; if ((ty == 1 || ty == 2) && o48) (void)cpu.read16(o48 + 0x14u, ix); char b2[32]; std::snprintf(b2, sizeof b2, " [t%d o%d]", ty, int(ix & 0x3ffu)); t += b2; }
+                            std::uint8_t r98 = 0; (void)cpu.read8(sp + 0x98u, r98); LOG("fijar[%llu]: rayo de apuntar: resultado %u choques %d:%s\n", (unsigned long long)fields, r98, n, t.c_str()); }
+                    }
+                }
+            }
+            if (static const bool dfj7 = envC("SF3O_DIAG_FIJAR") != nullptr; dfj7 && (cpu.state().pc == 0x800403e8u || cpu.state().pc == 0x80040430u || cpu.state().pc == 0x80040348u)) {
+                const auto& g = cpu.state().gpr; std::uint32_t d38 = 0; (void)cpu.read32(g[29] + 0x38u, d38);
+                LOG("fijar[%llu]: tiro pc %08x de %08x a0 %d a2 %d a3 %d dist %d inj %d\n", (unsigned long long)fields, cpu.state().pc, g[17], int(std::int16_t(g[4])), int(std::int16_t(g[6])), int(std::int16_t(g[7])), int(d38), int(injActive));
+            }
+            if (static const bool dfj6 = envC("SF3O_DIAG_FIJAR") != nullptr; dfj6 && (cpu.state().pc == 0x800402a4u || cpu.state().pc == 0x80040270u)) {
+                const auto& g = cpu.state().gpr;
+                std::uint32_t p1 = 0, t = 0, b21c = 0; (void)cpu.read32(0x8012d79cu, p1); (void)cpu.read32(g[17] + 0x14u, t); std::uint32_t tg = 0; (void)cpu.read32(t, tg);
+                std::uint32_t bl = 0; (void)cpu.read32(g[17] + 0x20u, bl); (void)cpu.read32(bl + 0x21cu, b21c);
+                if (cpu.state().pc == 0x80040270u) LOG("fijar[%llu]: DISPARO de %08x (J1 %08x) blanco %d manual %u\n", (unsigned long long)fields, g[17], p1, int(std::int16_t(tg & 0xffffu)), b21c);
+                else LOG("fijar[%llu]: disparo de %08x: 8004f2f8 = %u\n", (unsigned long long)fields, g[17], g[2]);
+            }
+            if (static const bool dfj2 = envC("SF3O_DIAG_FIJAR") != nullptr; dfj2 && cpu.state().pc == 0x800502ccu) {
+                static std::uint64_t ult = 0;
+                const auto& g = cpu.state().gpr;
+                if (fields >= ult + 25u) { ult = fields;
+                    auto ri = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return std::int32_t(v); };
+                    const std::uint32_t sp = g[29];
+                    LOG("fijar[%llu]: angulos quien %u mira %d blanco %d dif %d dist %d | yo (%d,%d,%d) el (%d,%d,%d) dir (%d,%d,%d) cono %d\n", (unsigned long long)fields, g[19],
+                        ri(sp + 0x28), ri(sp + 0x2c), ri(sp + 0x30), ri(sp + 0x10), ri(g[17]), ri(g[17] + 4), ri(g[17] + 8), ri(g[18]), ri(g[18] + 4), ri(g[18] + 8), ri(g[20]), ri(g[20] + 4), ri(g[20] + 8), ri(sp + 0x78)); }
+            }
+
+            if (static const bool dso2 = envC("SF3O_DIAG_SONIDOS") != nullptr; dso2 && cpu.state().pc == 0x80090408u) {
+                const auto& g = cpu.state().gpr; std::uint32_t a4 = 0; (void)cpu.read32(g[29] + 0x10u, a4);
+                LOG("VOZLINEA campo %llu id %d a1 %08x a2 %08x a3 %08x [%08x] ra %08x s0 %08x s1 %08x s2 %08x\n", (unsigned long long)fields, int(g[4]), g[5], g[6], g[7], a4, g[31], g[16], g[17], g[18]);
+            }
+            if (static const bool dso = envC("SF3O_DIAG_SONIDOS") != nullptr; dso && cpu.state().pc == 0x8008fa58u) {
+                const auto& g = cpu.state().gpr; std::uint32_t a4 = 0, a5 = 0, rr2 = 0; (void)cpu.read32(g[29] + 0x10u, a4); (void)cpu.read32(g[29] + 0x14u, a5);
+                LOG("SONIDO campo %llu banco %d prog %d a2 %08x a3 %08x [%08x %08x] ra %08x s0 %08x s1 %08x\n", (unsigned long long)fields, int(g[4]), int(g[5]), g[6], g[7], a4, a5, g[31], g[16], g[17]); (void)rr2;
+            }
+            if (cpu.state().pc == 0x801509bcu || cpu.state().pc == 0x80150ba4u) {
+                std::uint32_t w0 = 0, w1 = 0; (void)cpu.read32(0x801509bcu, w0); (void)cpu.read32(0x801509c4u, w1);
+                if (w0 == 0x3c028013u && w1 == 0x27bdffc8u) {
+                    auto st = cpu.state();
+                    if (st.pc == 0x801509bcu && window->modoMarionetas()) {
+                        std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+                        if (st.gpr[4] == p1 && st.gpr[5] == 0u) g_fraseTiroteo = true;
+                        if (st.gpr[4] == p1 && st.gpr[5] == 8u) g_fraseMorir = true;
+                        if (static int nf = 0; nf++ < 30) LOG("multijugador: frase del juego anulada (per %08x motivo %u)\n", st.gpr[4], st.gpr[5]);
+                        st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                    } else if (st.pc == 0x801509bcu) {
+
+                        std::uint32_t p1 = 0, p2 = 0, reloj = 0; (void)cpu.read32(0x8012d79cu, p1); (void)cpu.read32(0x8012dd30u, p2); (void)cpu.read32(0x801223b8u, reloj);
+                        const int hueco = st.gpr[4] == p1 ? 0 : st.gpr[4] == p2 ? 1 : -1;
+                        std::uint8_t c = 0xff; if (hueco >= 0) (void)cpu.read8(0x8012d6b4u + 0x44u * std::uint32_t(hueco), c);
+                        std::uint32_t pri = 0; if (c < 29u) (void)cpu.read32(0x80151a00u + 8u * c, pri);
+                        if (hueco >= 0 && c < 29u && std::int32_t(pri) < 0 && fraseCfg("frases", 1)) {
+                            const auto& fs = audiosVs(carpetaVs(personajeDelHueco(hueco)));
+                            const std::uint32_t h = (reloj * 2654435761u) ^ (std::uint32_t(hueco) * 40503u) ^ (st.gpr[5] * 97u);
+                            if (!fs.empty() && (h >> 8) % 100u >= 35u) { window->playWav(fs[(h >> 16) % fs.size()], fraseCfg("frases_volumen", 100)); LOG("frases (clasico): %s\n", fs[(h >> 16) % fs.size()].c_str()); }
+                        }
+                    } else if (st.pc == 0x80150ba4u && !window->modoMarionetas()) {
+                        if (fraseCfg("frases", 1) == 0) { st.pc = 0x80150bacu; st.next_pc = 0x80150bb0u; st.branch_delay_slot = false; cpu.restoreCpuState(st); }
+                        else {
+                            const int hueco = st.gpr[18] == 16u ? 0 : 1;
+                            const auto& fs = audiosVs(carpetaVs(personajeDelHueco(hueco)));
+                            if (!fs.empty()) {
+                                std::uint32_t reloj = 0; (void)cpu.read32(0x801223b8u, reloj);
+                                const std::uint32_t i = (std::uint32_t(st.gpr[4] - st.gpr[19]) + (reloj * 2654435761u >> 20)) % std::uint32_t(fs.size());
+                                window->playWav(fs[i], fraseCfg("frases_volumen", 100)); LOG("frases (clasico): %s\n", fs[i].c_str());
+                                st.pc = 0x80150bacu; st.next_pc = 0x80150bb0u; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                            }
+                        }
+                    }
+                }
+            }
+            if (cpu.state().pc == 0x8004d8a4u && window->modoMarionetas() && (g_miEquipo || g_marEquipo[0] || g_marEquipo[1] || g_marEquipo[2])) {
+
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                const auto& g = cpu.state().gpr;
+                const std::uint32_t tob = rr(0x80121c00u), tgt = rr(tob + 4u * (g[5] & 0x3ffu));
+                auto equipoDe = [&](std::uint32_t per) -> int {
+                    if (!per) return 0;
+                    if (per == rr(0x8012d79cu)) return g_miEquipo;
+                    if (per == rr(0x8012dd30u)) return window->mar_ids_[0].load() ? g_marEquipo[0] : 0;
+                    const std::uint32_t nx = std::min<std::uint32_t>(rr(0x80768000u), 6u);
+                    for (std::uint32_t k = 0; k < nx; ++k) if (per == rr(0x80768020u + 4u * k)) return window->mar_ids_[k + 1].load() ? g_marEquipo[k + 1] : 0;
+                    return 0;
+                };
+                const int ea = equipoDe(g[4]), eb = equipoDe(tgt);
+                if (static int nl = 0; ea && ea == eb && nl++ < 8) LOG("multijugador: no se fija al companero %08x (equipo %d)\n", tgt, eb);
+                if (ea && ea == eb) { auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st); }
+            }
+            if (cpu.state().pc == 0x8004e408u && window->modoMarionetas()) g_fijarCiclo = fields;
+            if (cpu.state().pc == 0x80040270u && window->modoMarionetas()) {
+
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                const std::uint32_t q = cpu.state().gpr[17];
+                if (q == rr(0x8012d79cu)) { ++g_misDisparos;
+
+                    const std::uint32_t bl = rr(q + 0x20u);
+                    if (bl >= 0x80000000u && bl < 0x80200000u && rr(bl + 0x21cu) != 0u && !envC("SF3O_MANO_JUEGO")) {
+                        const std::uint32_t w = rr(bl + 0xe4u);
+                        const bool especial = w >= 64u || w == 0x12u || w == 0x18u || w == 0x1bu || w == 0x1cu || w == 0x1fu || w == 0x20u;
+                        const std::uint32_t t = rr(0x80132b88u + w * 36u); const int cuerpo = int((t >> 6) & 0x3ffu);
+                        std::uint16_t c16 = 16; (void)cpu.read16(0x80132b86u + w * 36u, c16);
+                        std::uint8_t cab = 0; (void)cpu.read8(0x80122374u, cab);
+                        if (!especial && cuerpo > 0 && cuerpo != 0x3fe) {
+
+                            const bool mata = !cab || (rr(0x8012d738u) & 1u);
+                            g_tmDanoCuerpo = -cuerpo; g_tmCodCuerpo = std::int16_t(c16) > 0 ? std::int16_t(c16) : 16; g_tmDanoCab = mata ? 0x7fff : cuerpo; g_tmCodCab = mata ? 0x59 : g_tmCodCuerpo;
+                            g_tmCampo = fields; g_tmHay = true; window->tiro_mano_seq_.fetch_add(1);
+                            if (static int nl = 0; nl++ < 10) LOG("multijugador: mi tiro a mano (arma %u: cuerpo %d, cabeza %d, codigo %d; cabeza %u %08x)\n", w, g_tmDanoCuerpo, g_tmDanoCab, g_tmCodCuerpo, cab, rr(0x8012d738u));
+                        } else g_tmHay = false;
+                    } else g_tmHay = false;
+                }
+                else if (q == rr(0x8012dd30u)) ++g_marDispHechos[0];
+                else { const std::uint32_t nx = std::min<std::uint32_t>(rr(0x80768000u), 6u); for (std::uint32_t k = 0; k < nx; ++k) if (q == rr(0x80768020u + 4u * k)) ++g_marDispHechos[k + 1]; }
+            }
+            if (static int nd = 0; (cpu.state().pc == 0x8004f888u || cpu.state().pc == 0x8004fd4cu || cpu.state().pc == 0x8004f5f4u || cpu.state().pc == 0x8004f824u || cpu.state().pc == 0x8004f61cu) && envC("SF3O_DIAG_TIRO") && nd++ < 80) {
+                const auto& g = cpu.state().gpr; std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+                if (g[17] == p1) LOG("multijugador: (diag) tiro pc %08x s2 %d s6 %d s7 %d s3 %d tg %08x\n", cpu.state().pc, int(g[18]), int(g[22]), int(g[23]), int(std::int16_t(g[19])), g[21]);
+            }
+            if (static const bool dm = envC("SF3O_DIAG_MANUAL") != nullptr; dm) { const std::uint32_t pc = cpu.state().pc;
+                if (pc == 0x8004b64cu || pc == 0x8004ba78u || pc == 0x8004ba90u || pc == 0x8004baa8u || pc == 0x8004bae0u || pc == 0x8004bdbcu || pc == 0x8004bd80u || pc == 0x8004bd48u || pc == 0x8004bef8u || pc == 0x8004bf18u || pc == 0x8004be3cu) {
+                    static int nd = 0; const auto& g = cpu.state().gpr; std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+                    if (g[23] == p1 && nd++ < 120) LOG("multijugador: (diag manual) pc %08x s3 %08x s5 %d fp %d v0 %08x a0 %08x a2 %d\n", pc, g[19], int(g[21]), int(g[30]), g[2], g[4], int(std::int16_t(g[6]))); } }
+            if (static int nd = 0; (cpu.state().pc == 0x8004f6d8u) && envC("SF3O_DIAG_TIRO") && nd++ < 40) { std::uint32_t s0 = cpu.state().gpr[16]; std::uint16_t o42 = 0, o44 = 0; (void)cpu.read16(s0 + 0x42u, o42); (void)cpu.read16(s0 + 0x44u, o44); LOG("multijugador: (diag) bala sin cono: choca con %d (44: %d) de %08x\n", int(std::int16_t(o42)), int(std::int16_t(o44)), cpu.state().gpr[17]); }
+
+            if (cpu.state().pc == 0x8005b214u && g_mjOn && !window->on_barra_.load()) { auto st = cpu.state(); if (st.gpr[2] == 0) { st.gpr[2] = 1; cpu.restoreCpuState(st); if (static int nl = 0; nl++ < 3) LOG("MJ: barra del objetivo quitada (sala) [campo %llu]\n", (unsigned long long)fields); } }
+            if ((cpu.state().pc == 0x8005b214u || cpu.state().pc == 0x8005dcb8u || cpu.state().pc == 0x8005ab54u || cpu.state().pc == 0x8005ad18u) && window->modoMarionetas()) {
+
+                std::uint32_t v0h = 0; (void)cpu.read32(0x8011746cu, v0h);
+                const std::uint32_t pc = cpu.state().pc, view = pc == 0x8005dcb8u ? cpu.state().gpr[16] : cpu.state().gpr[18];
+                if (view == v0h && v0h) {
+                    auto st = cpu.state();
+                    if (pc == 0x8005b214u || pc == 0x8005ab54u) { st.gpr[2] = 0; cpu.restoreCpuState(st); }
+                    else if (pc == 0x8005dcb8u) { if (window->on_rep_play_.load()) { st.gpr[2] = 1; cpu.restoreCpuState(st); } }
+                    else {
+                        for (std::uint32_t i = 0; i < 12; ++i) { const std::uint32_t sl = view + 0x2ecu + 0x80u * i; std::uint32_t ac = 0; (void)cpu.read32(sl, ac); if (!ac) continue;
+                            int k = -1; std::uint32_t p2 = 0; (void)cpu.read32(0x8012dd30u, p2); if (ac == p2) k = 0;
+                            std::uint32_t nx = 0; (void)cpu.read32(0x80768000u, nx); for (std::uint32_t j = 0; j < std::min<std::uint32_t>(nx, 6u) && k < 0; ++j) { std::uint32_t pj = 0; (void)cpu.read32(0x80768020u + 4u * j, pj); if (pj == ac) k = int(j) + 1; }
+                            if (k < 0) continue;
+                            std::uint32_t cw = 0; (void)cpu.read32(sl + 0x14u, cw);
+                            const bool aliado = g_miEquipo && g_miEquipo == g_marEquipo[k];
+                            if (static int nl = 0; nl++ < 6) LOG("multijugador: radar: jugador %d %s (equipo %d, el mio %d)\n", k, aliado ? "companero (azul)" : "rival (verde)", g_marEquipo[k], g_miEquipo);
+                            (void)cpu.write32(sl + 0x14u, (cw & 0xff000000u) | (aliado ? 0x00ff7020u : 0x0010e010u)); }
+                    }
+                }
+            }
+            if (cpu.state().pc == 0x800402a4u && window->modoMarionetas() && cpu.state().gpr[2] != 0u && !envC("SF3O_TIRO_PAREDES")) {
+
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                const std::uint32_t s1 = cpu.state().gpr[17], p1 = rr(0x8012d79cu);
+                if (s1 == p1 && okp(rr(s1 + 0x14u))) {
+                    std::uint16_t ti = 0xffff; (void)cpu.read16(rr(s1 + 0x14u), ti);
+                    const std::uint32_t tg = std::int16_t(ti) >= 0 ? rr(rr(0x80121c00u) + 4u * (ti & 0x3ffu)) : 0u;
+                    bool esJ = okp(tg) && tg == rr(0x8012dd30u); const std::uint32_t nx = std::min<std::uint32_t>(rr(0x80768000u), 6u);
+                    for (std::uint32_t k = 0; k < nx && !esJ; ++k) esJ = tg == rr(0x80768020u + 4u * k);
+                    const std::uint32_t qa = rr(p1 + 0xcu), qb = esJ ? rr(tg + 0xcu) : 0u;
+                    if (esJ && okp(qa) && okp(qb)) {
+                        const std::int32_t ax = std::int32_t(rr(qa)), ay = std::int32_t(rr(qa + 4u)), az = std::int32_t(rr(qa + 8u)), bx = std::int32_t(rr(qb)), by = std::int32_t(rr(qb + 4u)), bz = std::int32_t(rr(qb + 8u));
+                        if (!window->losJuego(ax, ay + 85, az, bx, by + 85, bz) && !window->losJuego(ax, ay + 85, az, bx, by + 30, bz) && !window->losJuego(ax, ay + 85, az, bx, by + 120, bz)) {
+                            auto st = cpu.state(); st.gpr[2] = 0; cpu.restoreCpuState(st);
+                            if (static int nl = 0; nl++ < 20) LOG("multijugador: mi disparo fijado a %08x: pared en medio, no le da\n", tg);
+                        }
+                    }
+                }
+            }
+            if ((cpu.state().pc == 0x8004c940u || cpu.state().pc == 0x8004c758u) && window->modoMarionetas() && !envC("SF3O_PUNTERIA_JUEGO")) {
+
+                std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+                std::uint32_t a3 = cpu.state().gpr[7]; std::uint32_t pa = 0; if (p1) (void)cpu.read32(p1 + 0x14u, pa);
+                if (pa && a3 == pa) { auto st = cpu.state(); st.gpr[2] = 0; cpu.restoreCpuState(st); }
+            }
+            if (cpu.state().pc == 0x8004d4f4u && window->modoMarionetas() && !envC("SF3O_PUNTERIA_JUEGO")) {
+
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                const auto& g = cpu.state().gpr; const std::uint32_t p1 = rr(0x8012d79cu), blk = g[17], tg = g[19];
+                bool esJ = g[18] == p1 && okp(tg) && tg == rr(0x8012dd30u); const std::uint32_t nx = std::min<std::uint32_t>(rr(0x80768000u), 6u);
+                for (std::uint32_t k = 0; k < nx && !esJ && g[18] == p1; ++k) esJ = tg == rr(0x80768020u + 4u * k);
+                if (esJ && okp(blk)) {
+                    const std::uint32_t w = rr(0x8012d880u); int tot = int(rr(0x80132b88u + (w & 63u) * 36u) & 0x3fu); std::string q;
+                    for (std::uint32_t k = 0; k < 15; ++k) { std::uint16_t v = 0; (void)cpu.read16(blk + 0x20u + 2u * k, v); const int m = std::int16_t(v);
+                        if (k == 7 && m < 0) continue; if (k == 8 && m == -3000) continue; tot += m; if (envC("SF3O_DIAG_PUNT")) q += " " + std::to_string(m); }
+                    tot = std::clamp(tot, 0, 100);
+                    std::uint16_t prev = 0; (void)cpu.read16(blk + 0x3eu, prev);
+                    (void)cpu.write16(blk + 0x3eu, std::uint16_t(tot));
+                    if (static int nd = 0; envC("SF3O_DIAG_PUNT") && (fields % 10u) == 0u && nd++ < 200) LOG("diag punteria[%llu]: blanco %08x -> %d (juego %d) mods%s\n", (unsigned long long)fields, tg, tot, int(std::int16_t(prev)), q.c_str());
+                }
+            }
+            if (cpu.state().pc == 0x8004f888u && window->modoMarionetas() && envC("SF3O_PUNTERIA_MINIMA")) {
+
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                const auto& g = cpu.state().gpr; const std::uint32_t p1 = rr(0x8012d79cu), tg = g[21];
+                bool esJugador = okp(tg) && tg == rr(0x8012dd30u);
+                const std::uint32_t nx = std::min<std::uint32_t>(rr(0x80768000u), 6u);
+                for (std::uint32_t k = 0; k < nx && !esJugador; ++k) esJugador = tg == rr(0x80768020u + 4u * k);
+                if (g[17] == p1 && esJugador) {
+                    const std::uint32_t pqA = rr(p1 + 0xcu), pqB = rr(tg + 0xcu);
+                    if (okp(pqA) && okp(pqB)) {
+                        const double d = std::hypot(double(std::int32_t(rr(pqB)) - std::int32_t(rr(pqA))), double(std::int32_t(rr(pqB + 8u)) - std::int32_t(rr(pqA + 8u))));
+                        const int minimo = d < 1500.0 ? 85 : d < 3500.0 ? 70 : 50;
+                        if (int(g[18]) < minimo) { auto st = cpu.state(); if (static int nl = 0; nl++ < 10) LOG("multijugador: punteria a otro jugador %d -> %d (dist %.0f)\n", int(st.gpr[18]), minimo, d); st.gpr[18] = std::uint32_t(minimo); cpu.restoreCpuState(st); }
+                    }
+                }
+            }
+            if (cpu.state().pc == 0x8004fa64u && window->modoMarionetas() && (cpu.state().gpr[2] & 0xffu) != 1u && !envC("SF3O_TIRO_J2_JUEGO")) {
+
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                const auto& g = cpu.state().gpr; const std::uint32_t p1 = rr(0x8012d79cu), tg = g[21];
+                if (g[17] == p1 && okp(tg) && tg != p1) {
+                    const std::uint32_t pqA = rr(p1 + 0xcu), pqB = rr(tg + 0xcu);
+                    if (okp(pqA) && okp(pqB)) {
+                        const std::int32_t ax = std::int32_t(rr(pqA)), ay = std::int32_t(rr(pqA + 4u)) + 85, az = std::int32_t(rr(pqA + 8u));
+                        const std::int32_t bx = std::int32_t(rr(pqB)), by = std::int32_t(rr(pqB + 4u)), bz = std::int32_t(rr(pqB + 8u));
+                        const bool l1 = window->losJuego(ax, ay, az, bx, by + 30, bz), l2 = window->losJuego(ax, ay, az, bx, by + 85, bz);
+                        if (l1 || l2) { auto st = cpu.state(); st.gpr[2] = 1u; cpu.restoreCpuState(st); if (static int nl = 0; nl++ < 20) LOG("multijugador: mi disparo fijado a %08x: el juego decia que no alcanzaba, se le ve: le da\n", tg); }
+                        else if (static int nl = 0; nl++ < 20) LOG("multijugador: mi disparo fijado a %08x: hay pared en medio\n", tg);
+                    }
+                }
+            }
+            if (cpu.state().pc == 0x8004f72cu && window->modoMarionetas() && cpu.state().gpr[6] == cpu.state().gpr[2] && !envC("SF3O_TIRO_J2_JUEGO")) {
+
+                auto st = cpu.state(); st.pc = 0x8004f734u; st.next_pc = 0x8004f738u; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                if (static int nl = 0; nl++ < 20) LOG("multijugador: mi bala choco con el J2: cuenta\n");
+            }
+            if (cpu.state().pc == 0x8004f550u && window->modoMarionetas() && cpu.state().gpr[2] == 0u && !envC("SF3O_TIRO_CONO_JUEGO")) {
+
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                const auto& g = cpu.state().gpr; const std::uint32_t p1 = rr(0x8012d79cu), tg = g[21];
+                bool esJugador = tg == rr(0x8012dd30u);
+                const std::uint32_t nx = std::min<std::uint32_t>(rr(0x80768000u), 6u);
+                for (std::uint32_t k = 0; k < nx && !esJugador; ++k) esJugador = tg == rr(0x80768020u + 4u * k);
+                if (g[17] == p1 && esJugador && okp(tg)) {
+                    const std::uint32_t pqA = rr(p1 + 0xcu), pqB = rr(tg + 0xcu);
+                    if (okp(pqA) && okp(pqB)) {
+                        const std::int32_t ax = std::int32_t(rr(pqA)), ay = std::int32_t(rr(pqA + 4u)) + 85, az = std::int32_t(rr(pqA + 8u));
+                        const std::int32_t bx = std::int32_t(rr(pqB)), by = std::int32_t(rr(pqB + 4u)), bz = std::int32_t(rr(pqB + 8u));
+                        const double d = std::hypot(double(bx - ax), double(bz - az));
+                        const bool l1 = window->losJuego(ax, ay, az, bx, by + 30, bz), l2 = window->losJuego(ax, ay, az, bx, by + 85, bz);
+                        if (static int nd = 0; envC("SF3O_DIAG_TIRO") && nd++ < 40) LOG("multijugador: (diag) cono fallado a %08x: dist %.0f vision %d %d (yo %d %d %d, el %d %d %d)\n", tg, d, int(l1), int(l2), ax, ay, az, bx, by, bz);
+                        if (d < 6000.0 && (l1 || l2)) {
+                            auto st = cpu.state(); st.gpr[2] = 1u; cpu.restoreCpuState(st);
+                            if (static int nl = 0; nl++ < 20) LOG("multijugador: mi disparo a %08x: el cono del juego fallaba, se le ve: le da (dist %.0f)\n", tg, d);
+                        }
+                    }
+                }
+            }
+            if (cpu.state().pc == 0x80044860u) {
+
+                auto st = cpu.state(); const std::uint32_t s1 = st.gpr[17];
+                if ((s1 & 3u) || s1 < 0x80000000u || s1 >= 0x80200000u) {
+                    if (static int nl = 0; nl++ < 20) LOG("v313: objeto con puntero roto %08x en 0x80044860 (indice %u): se salta\n", s1, st.gpr[21]);
+                    st.pc = 0x80044b24u; st.next_pc = 0x80044b28u; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                }
+            }
+            if (static const bool dc = envC("SF3O_DIAG_CICLO") != nullptr; dc && (cpu.state().pc == 0x8004ddf8u || cpu.state().pc == 0x8004ee4cu) && fields - g_r1Pulso < 60u) {
+                std::uint32_t pj1 = 0; (void)cpu.read32(0x8012d79cu, pj1);
+                if (static int nd = 0; (cpu.state().pc != 0x8004ddf8u || cpu.state().gpr[17] == pj1) && nd++ < 200) LOG("multijugador: (diag) %s: v0 %d s5 %d (campo %llu)\n", cpu.state().pc == 0x8004ddf8u ? "se puede fijar (8004d8a4)" : "siguiente del juego (8004e3fc)", int(std::int32_t(cpu.state().gpr[2])), int(std::int32_t(cpu.state().gpr[21])), (unsigned long long)fields);
+            }
+            if (static const char* dfn = envC("SF3O_DIAG_FN"); dfn) {
+                static std::vector<std::uint32_t> dl; static bool hecho = false; if (!hecho) { hecho = true; for (const char* q = dfn; q && *q; ) { dl.push_back(std::uint32_t(std::strtoul(q, nullptr, 16))); q = std::strchr(q, ','); if (q) ++q; } }
+                const auto& g = cpu.state().gpr; static int nd = 0;
+                if (std::find(dl.begin(), dl.end(), cpu.state().pc) != dl.end() && nd++ < 3000) { std::uint32_t pj1 = 0, pj2 = 0; (void)cpu.read32(0x8012d79cu, pj1); (void)cpu.read32(0x8012dd30u, pj2);
+                    LOG("diag fn %08x: a0 %08x a1 %08x a2 %08x a3 %08x ra %08x (j1 %08x j2 %08x) campo %llu\n", cpu.state().pc, g[4], g[5], g[6], g[7], g[31], pj1, pj2, (unsigned long long)fields); }
+            }
+            if (static const bool m1 = envC("SF3O_BLOQUE_MENOS1") != nullptr; !m1 && window->modoMarionetas()) {
+                const auto pcM = cpu.state().pc;
+                for (const auto& u : kMenos1) if (u[0] == pcM) {
+                    auto st = cpu.state(); auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                    auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                    const std::uint32_t dirReg = u[1] == 99u ? st.gpr[29] + 0x28u : 0u;
+                    const std::uint32_t val = u[1] == 99u ? rr(dirReg) : st.gpr[u[1]];
+                    if (val >= 0x8012d208u && val < 0x8012d79cu) {
+                        const std::uint16_t ix = std::uint16_t(st.gpr[u[2]]); std::uint32_t blq = 0;
+                        const std::uint32_t nx = std::min<std::uint32_t>(rr(0x80768000u), 6u);
+                        for (std::uint32_t k = 0; k < nx && !blq; ++k) { const std::uint32_t pe = rr(0x80768020u + 4u * k); std::uint16_t i2 = 0xffff; if (okp(pe)) (void)cpu.read16(pe + 2u, i2);
+                            if (i2 == ix) { const std::uint32_t b2 = rr(pe + 0x20u); if (okp(b2) && b2 != 0x8012d79cu && b2 != 0x8012dd30u) blq = b2; } }
+                        static std::uint64_t iniAparte = ~0ull;
+                        if (!blq) { if (iniAparte != g_repInicio) { iniAparte = g_repInicio; for (std::uint32_t q = 0; q < 0x594u; q += 4) (void)cpu.write32(kMenos1Aparte + q, rr(0x8012dd30u + q)); }
+                            blq = kMenos1Aparte; }
+                        const std::uint32_t nv = blq + (val - 0x8012d208u);
+                        if (u[1] == 99u) (void)cpu.write32(dirReg, nv); else { st.gpr[u[1]] = nv; if (u[0] == 0x800ae830u) st.gpr[18] = nv + 0x488u; cpu.restoreCpuState(st); }
+                        if (static int nl = 0; nl++ < 30) LOG("multijugador: bloque de jugador -1 en %08x (personaje %u): %08x -> %08x%s\n", pcM, unsigned(ix), val, nv, blq == kMenos1Aparte ? " (aparte)" : " (el del extra)");
+                    }
+                    break;
+                }
+            }
+            if (static const bool avViejo = envC("SF3O_ROTULO_MITAD") != nullptr; !avViejo && window->modoMarionetas()) {
+
+                static std::uint32_t avHud = 0, avDer = 0; const auto pcA = cpu.state().pc;
+                if (pcA == 0x80063fd0u) { const std::uint32_t hd = cpu.state().gpr[19]; std::uint32_t iz = 0, de = 0;
+                    if (hd >= 0x80000000u && hd < 0x80200000u && cpu.read32(hd + 0xcu, iz) && cpu.read32(hd + 0x14u, de) && std::int32_t(de) - std::int32_t(iz) < 300) { avHud = hd; avDer = de; (void)cpu.write32(hd + 0x14u, de + kAvTrampAncho); } }
+                else if (pcA == 0x800640e4u && avHud) { (void)cpu.write32(avHud + 0x14u, avDer); avHud = 0; }
+            }
+            if (static const bool de = envC("SF3O_MJ_DIAG_ESCENA") != nullptr; de) { const auto pcE = cpu.state().pc;
+                if (pcE == 0x8003993cu || pcE == 0x800399e4u || pcE == 0x80039ae4u || pcE == 0x80039ed0u || (pcE == 0x800592a4u && fields > 500))
+                    LOG("ESCENA %08x ra %08x a0 %08x a1 %08x v0 %08x [campo %llu]\n", pcE, cpu.state().gpr[31], cpu.state().gpr[4], cpu.state().gpr[5], cpu.state().gpr[2], (unsigned long long)fields); }
+
+            auto mjRefrescar = [&] {
+                std::uint32_t tb = 0; (void)cpu.read32(0x80121c00u, tb); if (tb < 0x80000000u) return;
+                for (int k = 0; k < 4; ++k) { if (!g_mjPxPosOk[k] || g_mjPxAll[k] >= 64u) continue; std::uint32_t g = 0, pp = 0; (void)cpu.read32(tb + 4u * g_mjPxAll[k], g); if (g < 0x80000000u || g >= 0x80200000u) continue; (void)cpu.read32(g + 0xcu, pp); if (pp < 0x80000400u || pp >= 0x80200000u) continue;
+                    for (int q = 0; q < 3; ++q) { const std::uint32_t w = std::uint32_t(g_mjPxPos[k][q]); (void)cpu.write32(pp + 4u * q, w); (void)cpu.write32(pp + 0x40u + 4u * q, w); (void)cpu.write32(pp - 0x18u + 4u * q, w); } } };
+
+            if (cpu.state().pc == 0x8005b3dcu && window && window->lmsPartida()) { const std::uint32_t s2 = cpu.state().gpr[18]; const float p = window->gir_peligro_.load();
+                if (s2 >= 0x80000000u && s2 < 0x80200000u) (void)cpu.write32(s2 + 0x60u, p > 0.02f ? std::uint32_t(4096.0f * (1.0f - std::min(1.0f, p))) : 0x1000u); }
+
+            if (cpu.state().pc == 0x8005a8e8u && window && window->lmsPartida() && !envC("SF3O_LMS_RADAR")) { auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st); }
+            if (g_mjProxActivo && !envC("SF3O_MJ_SIN_REFRESCO") && (cpu.state().pc == 0x8004dd74u || cpu.state().pc == 0x8004d8a4u || cpu.state().pc == 0x8005ae54u)) mjRefrescar();
+            if (const auto pcS = cpu.state().pc; g_mjProxActivo && (pcS == 0x8004dd74u || pcS == 0x8004d8a4u) && cpu.state().gpr[4] == g_mjPer1 && g_mjPer1 && !envC("SF3O_MJ_BLOQUEO_JUEGO")) {
+                auto st = cpu.state(); bool hecho = false;
+                if (pcS == 0x8004dd74u) { st.gpr[2] = g_mjSelIdx; hecho = true;
+                    if (g_mjSelIdx != 0xffffffffu) { std::uint32_t tb = 0, g = 0, fl = 0; (void)cpu.read32(0x80121c00u, tb); if (tb >= 0x80000000u) (void)cpu.read32(tb + 4u * g_mjSelIdx, g); if (g >= 0x80000000u && g < 0x80200000u) { (void)cpu.read32(g + 0x14u, fl); std::uint32_t w = 0; if (fl >= 0x80000000u && fl < 0x80200000u) { (void)cpu.read32(fl, w); (void)cpu.write32(fl, w | 0x10000u); } } } }
+                else if (g_mjSelIdx != 0xffffffffu && st.gpr[5] == g_mjSelIdx) { st.gpr[2] = 1u; hecho = true; }
+                else { for (int k = 0; k < 4; ++k) if (g_mjPxAll[k] == st.gpr[5]) { st.gpr[2] = 0u; hecho = true; } }
+                if (hecho) { st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st); }
+            }
+            if (cpu.state().pc == 0x8008da0cu && g_mjMiraPropia && !g_mjProxActivo && window) {
+                const auto st = cpu.state(); std::uint32_t per = 0, pq = 0; std::uint16_t ix = 0; (void)cpu.read32(0x8012d79cu, per);
+                if (per && cpu.read16(per + 2u, ix) && (st.gpr[4] & 0xffffu) == ix && st.gpr[5] >= 0x80000000u && st.gpr[5] < 0x80200000u && cpu.read32(per + 0xcu, pq) && pq >= 0x80000000u && pq < 0x80200000u) {
+                    const int P = window->mjPrec(); const bool acierta = P > 0 && P >= std::rand() % 100;
+                    window->pushMjTiro(acierta);
+                    if (!acierta) {
+                        auto rd = [&](std::uint32_t p) { std::uint32_t v = 0; (void)cpu.read32(p, v); return double(std::int32_t(v)); };
+                        const double ox = rd(pq), oy = rd(pq + 4u) + 22.0, oz = rd(pq + 8u);
+                        const double ex = rd(st.gpr[5]), ey = rd(st.gpr[5] + 4u), ez = rd(st.gpr[5] + 8u);
+                        const double L = std::max(500.0, std::sqrt((ex - ox) * (ex - ox) + (ey - oy) * (ey - oy) + (ez - oz) * (ez - oz)));
+                        const double tx = (window->rep_lock_pos_[0].load() * 3.0 + window->rep_lock_cab_[0].load()) / 4.0 + double(std::rand() % 256 - 127), ty = -(window->rep_lock_pos_[1].load() * 3.0 + window->rep_lock_cab_[1].load()) / 4.0 + double(std::rand() % 256 - 127), tz = (window->rep_lock_pos_[2].load() * 3.0 + window->rep_lock_cab_[2].load()) / 4.0 + double(std::rand() % 256 - 127);
+                        const double dx = tx - ox, dy = ty - oy, dz = tz - oz, n = std::max(1.0, std::sqrt(dx * dx + dy * dy + dz * dz));
+                        const double pf[3] = {ox + dx / n * L, oy + dy / n * L, oz + dz / n * L};
+                        for (int q = 0; q < 3; ++q) (void)cpu.write32(st.gpr[5] + 4u * std::uint32_t(q), std::uint32_t(std::int32_t(sf3_lround(pf[q]))));
+                    }
+                    if (static unsigned nd = 0; nd++ < 300u) LOG("MJ tiro: precision %d -> %s [campo %llu]\n", P, acierta ? "directo" : "desviado", (unsigned long long)fields);
+                }
+            }
+
+            if (cpu.state().pc == 0x8008da0cu && g_mjOn && window) {
+                const auto& S = cpu.state(); std::uint32_t per = 0, pq = 0; std::uint16_t ix = 0; (void)cpu.read32(0x8012d79cu, per);
+                if (per && cpu.read16(per + 2u, ix) && (S.gpr[4] & 0xffffu) == ix && S.gpr[5] >= 0x80000000u && S.gpr[5] < 0x80200000u && cpu.read32(per + 0xcu, pq) && pq >= 0x80000000u && pq < 0x80200000u) {
+                    auto rd = [&](std::uint32_t p) { std::uint32_t v = 0; (void)cpu.read32(p, v); return double(std::int32_t(v)); };
+                    static const double alto = envC("SF3O_MJ_TIRO_ALTO") ? std::atof(envC("SF3O_MJ_TIRO_ALTO")) : 12.0;
+                    const double o[3] = {rd(pq), -(rd(pq + 4u) + alto), rd(pq + 8u)};
+                    const double e[3] = {rd(S.gpr[5]), -rd(S.gpr[5] + 4u), rd(S.gpr[5] + 8u)};
+                    window->setMjTiroLibre(o, e);
+                }
+            }
+            if (static const bool fdg = envC("SF3O_FUEGO_DIAG") != nullptr; fdg) { const std::uint32_t pc = cpu.state().pc; if (pc == 0x8004f2f8u || pc == 0x8004f8e0u || pc == 0x8004faccu || pc == 0x8004fba4u || pc == 0x8004fc00u || pc == 0x8004fd08u || pc == 0x8004fd24u || pc == 0x8004fd4cu || pc == 0x8004fe08u || pc == 0x8004f5f4u || pc == 0x8008d86cu || pc == 0x8008da0cu) { if (static unsigned nf = 0; nf++ < 400u) { const auto st = cpu.state(); auto rd = [&](std::uint32_t p, int q) { std::uint32_t v = 0; if (p >= 0x80000000u && p < 0x80200000u) (void)cpu.read32(p + 4u * std::uint32_t(q), v); return int(std::int32_t(v)); };
+                    std::uint32_t per = 0, pq = 0; (void)cpu.read32(0x8012d79cu, per); if (per) (void)cpu.read32(per + 0xcu, pq);
+                    LOG("FUEGO %08x a0 %08x a1 (%d %d %d) a2 (%d %d %d) yo (%d %d %d) [campo %llu]\n", pc, st.gpr[4], rd(st.gpr[5],0), rd(st.gpr[5],1), rd(st.gpr[5],2), rd(st.gpr[6],0), rd(st.gpr[6],1), rd(st.gpr[6],2), rd(pq,0), rd(pq,1), rd(pq,2), (unsigned long long)fields); } } }
+            if (static const bool plg = envC("SF3N_PRECLOG") != nullptr; plg && (cpu.state().pc == 0x8004fd4cu || cpu.state().pc == 0x8004faccu)) {
+                const auto st = cpu.state(); LOG("PRECLOG %s precision %d [campo %llu]\n", st.pc == 0x8004fd4cu ? "directo" : "desviado", int(std::int32_t(st.gpr[18])), (unsigned long long)fields); }
+            if (static const bool dev = envC("SF3O_MJ_DIAG_EVENTOS") != nullptr; dev && cpu.state().pc == 0x80043dc4u) {
+                const auto& g = cpu.state().gpr; std::uint32_t per = 0, bl = 0, w = 0, t0 = 0, t1 = 0; std::uint16_t ix = 0; (void)cpu.read32(0x8012d79cu, per);
+                if (per && cpu.read16(per + 2u, ix) && (g[4] & 0xffffu) == ix) { (void)cpu.read32(per + 0x20u, bl); if (bl) (void)cpu.read32(bl + 0xe4u, w); (void)cpu.read32(0x80132b7cu + (w & 63u) * 36u, t0); (void)cpu.read32(0x80132b80u + (w & 63u) * 36u, t1);
+                    static std::uint32_t ult = 0xffffffffu; static unsigned ne = 0; if ((g[5] != ult || g_mjMiraPropia) && ne++ < 400u) { ult = g[5]; LOG("MJ evento %02x de %08x (arma %u tabla %08x %08x clase %u, mi fijado %d) [campo %llu]\n", g[5], g[31], w, t0, t1, (t0 >> 27) & 7u, int(g_mjMiraPropia), (unsigned long long)fields); } } }
+            if (cpu.state().pc == 0x80043dc4u && g_mjMiraPropia && !g_mjProxActivo && g_mjLatStick == 0x80) {
+                auto st = cpu.state(); std::uint32_t per = 0; std::uint16_t ix = 0; (void)cpu.read32(0x8012d79cu, per);
+                std::uint32_t blK = 0, wK = 0; if (per) (void)cpu.read32(per + 0x20u, blK); if (blK >= 0x80000000u && blK < 0x80200000u) (void)cpu.read32(blK + 0xe4u, wK);
+                const bool cuchillo = wK == 30u && !envC("SF3O_MJ_CUCHILLO_ALZA");
+                if (per && !cuchillo && cpu.read16(per + 2u, ix) && (st.gpr[4] & 0xffffu) == ix && st.gpr[5] == 0x2du) { st.gpr[5] = 0x2bu; cpu.restoreCpuState(st);
+                    if (static unsigned ne = 0; ne++ < 5u) LOG("MJ postura: evento 0x2d -> 0x2b [campo %llu]\n", (unsigned long long)fields); }
+            }
+
+#ifdef SF3_MULTIJUGADOR
+
+            if (cpu.state().pc == 0x800ae268u && g_mjOn && window) { auto st = cpu.state(); if (const int ob = mjCajaEspecial(cpu, st.gpr[5]); ob >= 0) {
+                const std::uint8_t c = mjSorteaEspecial(cpu, *window, ob); (void)cpu.write8(st.gpr[5] + 1u, c); st.gpr[7] = c; cpu.restoreCpuState(st); } }
+
+if (g_mjOn && window && !envC("SF3O_ARMAS_SIN")) { const std::uint32_t pcM = cpu.state().pc;
+                auto objLista = [&](std::uint32_t s4) { std::uint16_t v = 0xffff; if (s4 >= 0x80000000u && s4 < 0x801ffff0u) (void)cpu.read16(s4 + 4u, v); return int(std::int16_t(v)); };
+                if (pcM == 0x800ae9e0u) { std::uint32_t tb = 0, in = 0; (void)cpu.read32(0x80121c00u, tb); if (tb >= 0x80000000u && tb < 0x80200000u) (void)cpu.read32(tb + 4u * (cpu.state().gpr[5] & 0xffffu), in);
+                    if (mjCajaEspecial(cpu, in, g_mjMunObj) >= 0) (void)cpu.write8(in + 1u, mjArmaMunicion(cpu, *window)); else if (const int ob = mjCajaEspecial(cpu, in); ob >= 0) (void)cpu.write8(in + 1u, mjSorteaEspecial(cpu, *window, ob)); }
+                else if (pcM == 0x800ae268u) { auto st = cpu.state(); if (mjCajaEspecial(cpu, st.gpr[5], g_mjMunObj) >= 0) { const std::uint8_t c = mjArmaMunicion(cpu, *window); (void)cpu.write8(st.gpr[5] + 1u, c); st.gpr[7] = c; cpu.restoreCpuState(st); } }
+                else if (pcM == 0x800aea80u || pcM == 0x800aee50u) { auto st = cpu.state(); bool llena = false; std::uint64_t ids = 0, gob = 0, esp = 0; window->armasJuego(ids, gob, esp);
+                    const bool caja = pcM == 0x800aea80u ? mjCajaEspecial(cpu, st.gpr[20], g_mjMunObj) >= 0 : g_mjMunObj.count(objLista(st.gpr[20])) != 0; const std::uint32_t id = st.gpr[16] & 63u;
+                    if (caja) (void)mjArmaMunicion(cpu, *window, &llena); else llena = (gob >> id & 1ull) ? mjMunLlena(cpu, id, esp >> id & 1ull) : (st.gpr[2] & 0xffu) != 0;
+                    st.gpr[2] = llena ? 1u : 0u; cpu.restoreCpuState(st); }
+                else if ((pcM == 0x80065794u && cpu.state().gpr[31] == 0x800aee70u) || (pcM == 0x800654e4u && cpu.state().gpr[31] == 0x800aefd4u)) { for (std::uint32_t id = 0; id < 48; ++id) for (std::uint32_t h = 0; h < 2; ++h) if (id < 40) (void)cpu.read16(0x8012D7E0u + 4u * id + 2u * h, g_mjMunAntes[id][h]); }
+                else if (pcM == 0x800aee70u || pcM == 0x800aefd4u) mjTrasCoger(cpu, *window, cpu.state().gpr[16] & 63u, objLista(cpu.state().gpr[20]), pcM == 0x800aefd4u);
+                else if (pcM == 0x800ac7a0u && (cpu.state().gpr[31] == 0x800aeae0u || cpu.state().gpr[31] == 0x800af008u)) { auto st = cpu.state();
+                    const bool caja = st.gpr[31] == 0x800aeae0u ? mjCajaEspecial(cpu, st.gpr[20], g_mjMunObj) >= 0 : g_mjMunObj.count(objLista(st.gpr[20])) != 0;
+                    if (caja) { std::uint32_t k = 0; (void)cpu.read32(st.gpr[29] + 16u, k); const char* t = k == 3u ? "Ammo maxed" : "Ammo taken"; for (std::uint32_t q = 0; q < 11u; ++q) (void)cpu.write8(kTxtMunicion + 8u + q, std::uint8_t(t[q]));
+                        (void)cpu.write32(st.gpr[5], kTxtMunicion + 8u); st.gpr[2] = kTxtMunicion + 8u; st.pc = st.gpr[31]; st.next_pc = st.pc + 4u; st.branch_delay_slot = false; cpu.restoreCpuState(st); } }
+                else if (pcM == 0x800ad5acu) { auto st = cpu.state(); if (mjCajaEspecial(cpu, st.gpr[19], g_mjMunObj) >= 0) { static const char t[] = "Ammo"; for (std::uint32_t q = 0; q < sizeof t; ++q) (void)cpu.write8(kTxtMunicion + q, std::uint8_t(t[q])); st.gpr[16] = kTxtMunicion; cpu.restoreCpuState(st); } } }
+            if (cpu.state().pc == 0x800ad5acu && g_mjOn && window) { auto st = cpu.state(); std::uint8_t c = 0;
+                if (mjCajaEspecial(cpu, st.gpr[19]) >= 0 && cpu.read8(st.gpr[19] + 1u, c) && (c & 0x3fu)) { static const char t[] = "Special"; for (std::uint32_t k = 0; k < sizeof t; ++k) (void)cpu.write8(kTxtEspecial + k, std::uint8_t(t[k])); st.gpr[16] = kTxtEspecial; cpu.restoreCpuState(st); } }
+            if (cpu.state().pc == 0x800ae4dcu && g_mjOn && !g_mjCosaRepite && window && !envC("SF3O_MJ_SIN_COSAS")) { const auto& st = cpu.state(); const std::uint32_t in = st.gpr[4];
+                if (in >= 0x80000000u && in < 0x801ffff0u) { std::uint16_t ob = 0xffff; (void)cpu.read16(in + 2u, ob);
+                    online::CosaMsg m{}; m.clase = 2; m.cosa = -1; m.indice = std::int16_t(ob); m.tipo = std::int32_t(st.gpr[5] & 0xffu);
+                    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendCosa(m, window->onlineMision()); }
+                    if (!envC("SF3O_MJ_SIN_REPONER")) g_mjRepone[int(m.indice)] = fields + mjReponeCampos();
+                    LOG("MJ: recojo el objeto %d del mapa (tipo %02x): enviado [campo %llu]\n", int(m.indice), unsigned(m.tipo), (unsigned long long)fields); } }
+
+            if (cpu.state().pc == 0x8008a7c0u && g_mjOn && !g_mjCosaRepite && window && !envC("SF3O_MJ_SIN_COSAS")) { const auto& st = cpu.state(); const std::uint32_t ra = st.gpr[31];
+                if (ra == 0x8008a28cu || ra == 0x8008d844u || (ra == 0x8008c214u && envC("SF3O_MJ_SIN_DANO_COSAS")) || ra == 0x80048654u) {
+                    auto okc = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x801ffff0u; };
+                    auto rc = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return std::int32_t(v); };
+                    online::CosaMsg m{}; m.cosa = std::int32_t(st.gpr[4]); m.tipo = std::int32_t(st.gpr[6]); m.indice = -1;
+                    if (okc(st.gpr[5])) { std::uint16_t ix = 0xffff; (void)cpu.read16(st.gpr[5] + 2u, ix); m.indice = std::int16_t(ix); }
+                    static const bool pv = envC("SF3O_MJ_GOLPE_VIEJO") != nullptr; auto okv = [&](std::uint32_t a) { return okc(a) || (!pv && a >= 0x80200000u && a < 0x807ffff0u); };
+                    if (okv(st.gpr[7])) { m.hayD = 1; for (int k = 0; k < 3; ++k) m.d[k] = rc(st.gpr[7] + 4u * std::uint32_t(k)); }
+                    const std::uint32_t pp = std::uint32_t(rc(st.gpr[29] + 16u)); if (okv(pp)) { m.hayP = 1; for (int k = 0; k < 3; ++k) m.p[k] = rc(pp + 4u * std::uint32_t(k)); }
+                    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendCosa(m, window->onlineMision()); }
+                    if (static unsigned nc = 0; nc++ < 20u || envC("SF3O_MJ_COSAS_DIAG")) LOG("MJ: golpe a cosa %d (personaje %d) tipo %d desde %08x: enviado [campo %llu]\n", int(m.cosa), int(m.indice), int(m.tipo), ra, (unsigned long long)fields); } }
+
+            if (cpu.state().pc == 0x8008bae0u && g_mjOn && !g_mjCosaRepite && !g_boomRecibida && window && !envC("SF3O_MJ_SIN_COSAS") && !envC("SF3O_MJ_SIN_DANO_COSAS")) { const auto& st = cpu.state(); const std::uint32_t ra = st.gpr[31];
+                const bool directa = ra == 0x8008d36cu || ra == 0x8008d53cu || g_mjPruebaDanoCosa, cola = ra == 0x8008a374u;
+                if (static const bool cd = envC("SF3O_MJ_COSAS_DIAG") != nullptr; cd) LOG("MJ dano (gancho): herido %d origen %d atacante %d dano %d ra %08x [campo %llu]\n", int(std::int16_t(st.gpr[4])), int(std::int16_t(st.gpr[5])), int(std::int16_t(st.gpr[6])), int(std::int32_t(st.gpr[7])), ra, (unsigned long long)fields);
+                if ((directa && fields != g_mjExplCampo) || (cola && (g_mjExplCampo == ~0ull || fields > g_mjExplCampo + 8u))) {
+                    auto okc = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x807ffff0u; };
+                    auto rw = [&](std::uint32_t a) { std::uint32_t v = 0; if (okc(a)) (void)cpu.read32(a, v); return v; };
+                    const std::int32_t herido = std::int16_t(st.gpr[4]), origen = std::int16_t(st.gpr[5]), atac = std::int16_t(st.gpr[6]);
+                    const std::uint32_t p1 = rw(0x8012d79cu); std::uint16_t yo16 = 0xffff; if (okc(p1)) (void)cpu.read16(p1 + 2u, yo16); const std::int32_t yo = std::int16_t(yo16);
+                    const std::uint32_t tb = rw(0x80121c00u), P = (herido >= 0 && herido < 4096) ? rw(tb + 4u * std::uint32_t(herido)) : 0u;
+                    std::uint8_t ty = 0; if (okc(P)) (void)cpu.read8(P + 0x26u, ty);
+                    const std::uint32_t blY = okc(p1) ? rw(p1 + 0x20u) : 0u, arma = okc(blY) ? rw(blY + 0xe4u) : 0u;
+                    if (okc(P) && yo >= 0 && herido != yo && (origen == yo || atac == yo) && ty != 1u && ty != 2u && arma != 0x12u) {
+                        online::CosaMsg m{}; m.clase = 1; m.cosa = -1; m.indice = herido; m.tipo = ty; m.dano = std::int32_t(st.gpr[7]);
+                        std::int32_t zona = std::int32_t(rw(st.gpr[29] + 0x10u)), directo = std::int32_t(rw(st.gpr[29] + 0x14u) & 1u);
+
+                        if (arma == 0x18u || arma == 0x1bu || arma == 0x1cu) directo = 0;
+                        if (arma == 0x1cu && ty != 4u && ty != 0xeu && zona != 0xc && zona != 0x10 && zona != 3 && zona != 0x13) zona = 0xf;
+                        m.zona = zona; m.directo = directo;
+                        { const std::uint32_t E = rw(P + 0x18u); std::uint16_t cd = 0; if (okc(E)) (void)cpu.read16(E + 0xeu, cd); m.codigo = std::int16_t(cd); }
+                        const std::uint32_t pu = rw(st.gpr[29] + 0x18u), di = rw(st.gpr[29] + 0x1cu);
+                        if (okc(pu)) { m.hayP = 1; for (int k = 0; k < 3; ++k) m.p[k] = std::int32_t(rw(pu + 4u * std::uint32_t(k))); }
+                        if (okc(di)) { m.hayD = 1; for (int k = 0; k < 3; ++k) m.d[k] = std::int32_t(rw(di + 4u * std::uint32_t(k))); }
+                        { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendCosa(m, window->onlineMision()); }
+                        if (static unsigned nc = 0; nc++ < 30u || envC("SF3O_MJ_COSAS_DIAG")) { std::uint16_t vi = 0; const std::uint32_t E = rw(P + 0x18u); if (okc(E)) (void)cpu.read16(E + 8u, vi);
+                            LOG("MJ: dano %d a la cosa-personaje %d (tipo %u, vida %d, zona %d, codigo %d) desde %08x: enviado [campo %llu]\n", int(m.dano), int(herido), unsigned(ty), int(std::int16_t(vi)), int(zona), int(m.codigo), ra, (unsigned long long)fields); } } } }
+#endif
+            if ((cpu.state().pc == 0x8008a7c0u || cpu.state().pc == 0x800784f4u) && envC("SF3N_DIAG_COSAS")) { const auto& st = cpu.state(); static unsigned nd = 0;
+                if (nd++ < 400u) { auto rd = [&](std::uint32_t a) { std::uint32_t v = 0; if (a >= 0x80000000u && a < 0x80200000u) (void)cpu.read32(a, v); return v; };
+                    const std::uint32_t a1 = st.gpr[5]; std::uint16_t ix = 0xffff; std::uint8_t ty = 0; if (a1 >= 0x80000000u && a1 < 0x80200000u) { (void)cpu.read16(a1 + 2u, ix); (void)cpu.read8(a1 + 38u, ty); }
+                    const std::uint32_t pp = rd(st.gpr[29] + 16u);
+                    LOG("COSAS %s a0 %08x a1 %08x (indice %d tipo %u) a2 %d a3 %08x [16] %08x (%d %d %d) ra %08x [campo %llu]\n", st.pc == 0x8008a7c0u ? "golpe_a_cosa" : "trozos", st.gpr[4], a1, int(std::int16_t(ix)), unsigned(ty), int(st.gpr[6]), st.gpr[7], pp,
+                        int(std::int32_t(rd(pp))), int(std::int32_t(rd(pp + 4u))), int(std::int32_t(rd(pp + 8u))), st.gpr[31], (unsigned long long)fields); } }
+            if (cpu.state().pc == 0x8004e574u && g_mjMiraPropia && !g_mjProxActivo && window && !envC("SF3O_MJ_AVISO_VIEJO")) {
+
+                    auto st = cpu.state(); std::uint32_t per = 0; (void)cpu.read32(0x8012d79cu, per); const bool hay = window->rep_lock_ok_.load(); if (per && st.gpr[17] == per && (hay || window->demoSolo())) { st.gpr[18] = 0u; cpu.restoreCpuState(st); }
+                    if (static const bool dg = envC("SF3O_DEMO_DIAG") != nullptr; dg && per && st.gpr[17] == per) { static unsigned long long ult = 0; static int n = 0; if (!hay && st.gpr[18]) { if (fields < ult || fields - ult > 30u) LOG("demo: aviso sin objetivos (%d) [campo %llu]\n", ++n, (unsigned long long)fields); ult = fields; } } }
+                if (cpu.state().pc == 0x800577e8u && g_mjMiraPropia && !g_mjProxActivo && !g_mjYoMuerto && window && window->rep_lock_ok_.load() && window->rep_lock_r1_.load()) {
+                auto st = cpu.state(); std::uint32_t per = 0; (void)cpu.read32(0x8012d79cu, per);
+                auto okq = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80200000u; };
+                std::uint32_t pq = 0; if (okq(per)) (void)cpu.read32(per + 0xcu, pq);
+                if (okq(per) && okq(pq) && st.gpr[4] == per && st.gpr[31] == 0x8004d86cu && (st.gpr[5] & 0xffu) == 0u) {
+
+                    constexpr std::uint32_t fper = 0x80005000u, fpqBase = 0x80005040u, fpq = fpqBase + 0x40u, fobBase = 0x80005600u, fob = fobBase + 0x100u, fbw = 0x80005800u;
+                    for (std::uint32_t o = 0; o < 0x40u; o += 4u) { std::uint32_t v = 0; (void)cpu.read32(per + o, v); (void)cpu.write32(fper + o, v); }
+                    const std::int32_t cx = window->rep_lock_cab_[0].load(), cy = window->rep_lock_cab_[1].load(), cz = window->rep_lock_cab_[2].load();
+                    std::int32_t mx = 0, my = 0, mz = 0; { std::uint32_t v = 0; (void)cpu.read32(pq, v); mx = std::int32_t(v); (void)cpu.read32(pq + 4u, v); my = std::int32_t(v); (void)cpu.read32(pq + 8u, v); mz = std::int32_t(v); }
+                    auto copia = [&](std::uint32_t src, std::uint32_t dst, std::uint32_t n) {
+                        std::vector<std::int32_t> w(n / 4u); for (std::uint32_t k = 0; k < n / 4u; ++k) { std::uint32_t v = 0; (void)cpu.read32(src + k * 4u, v); w[k] = std::int32_t(v); }
+                        int nt = 0; for (std::size_t k = 0; k + 2u < w.size(); ++k) if (w[k] == mx && w[k + 2u] == mz && (w[k + 1u] == my || w[k + 1u] == -my)) {
+                            const bool arriba = w[k + 1u] == my; w[k] = cx; w[k + 1u] = arriba ? -cy : cy; w[k + 2u] = cz; ++nt; k += 2u; }
+                        for (std::uint32_t k = 0; k < n / 4u; ++k) (void)cpu.write32(dst + k * 4u, std::uint32_t(w[k])); return nt; };
+                    int ntq = copia(pq - 0x40u, fpqBase, 0x400u), nto = 0, ntb = 0;
+                    (void)cpu.write32(fpq, std::uint32_t(cx)); (void)cpu.write32(fpq + 4u, std::uint32_t(-cy)); (void)cpu.write32(fpq + 8u, std::uint32_t(cz));
+                    (void)cpu.write32(fper + 0xcu, fpq);
+                    std::uint32_t ob = 0, bw = 0; (void)cpu.read32(per + 8u, ob); (void)cpu.read32(per + 0x10u, bw);
+                    if (!envC("SF3O_MJ_FIJADO_SIN_OBJETO")) {
+                        if (okq(ob - 0x100u) && okq(ob + 0x100u)) { nto = copia(ob - 0x100u, fobBase, 0x200u); (void)cpu.write32(fper + 8u, fob); }
+                        const std::uint32_t bwa = bw & ~3u; if (okq(bwa) && okq(bwa + 0x200u)) { ntb = copia(bwa, fbw, 0x200u); (void)cpu.write32(fper + 0x10u, fbw | (bw & 3u)); } }
+                    if (static unsigned nc = 0; nc++ < 2u) LOG("MJ fijado: copias de mi posicion cambiadas en la ficha: pq %d, objeto %d, +0x10 %d\n", ntq, nto, ntb);
+                    st.gpr[5] = 1u; st.gpr[6] = envC("SF3O_MJ_FIJADO_SOLO_ACCION") ? 0u : fper; cpu.restoreCpuState(st);
+                    if (static unsigned nf = 0; nf++ < 3u || envC("SF3O_MJ_FIJADO_DIAG")) LOG("MJ fijado del juego: blanco = ficha %08x en %d %d %d [campo %llu]\n", fper, cx, -cy, cz, (unsigned long long)fields);
+                }
+            }
+            if (cpu.state().pc == 0x8015f090u && envC("SF3O_MJ_OBJLOG")) {
+                std::uint32_t objs = 0, n = 0; (void)cpu.read32(0x80121bfcu, objs); (void)cpu.read32(0x801222b4u, n);
+                for (std::uint32_t q = 0; q < n && q < 200u; ++q) { std::string t; for (std::uint32_t o = 0; o < 76u; o += 4u) { std::uint32_t v = 0; (void)cpu.read32(objs + q * 76u + o, v); char b[12]; std::snprintf(b, sizeof b, " %08x", v); t += b; }
+                    LOG("OBJ %u:%s\n", q, t.c_str()); }
+                if (const char* mv = envC("SF3O_MJ_OBJMOVER")) {
+                    for (const char* c = mv; c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) { unsigned q = 0; int x = 0, y = 0, z = 0;
+                        if (std::sscanf(c, "%u:%d:%d:%d", &q, &x, &y, &z) == 4 && q < n) { (void)cpu.write32(objs + q * 76u + 0x18u, std::uint32_t(x)); (void)cpu.write32(objs + q * 76u + 0x1cu, std::uint32_t(y)); (void)cpu.write32(objs + q * 76u + 0x20u, std::uint32_t(z)); } } } }
+            if (cpu.state().pc == 0x8015f090u) {
+                std::uint32_t w0 = 0, objs = 0, n = 0; (void)cpu.read32(0x8015f090u, w0); (void)cpu.read32(0x80121bfcu, objs); (void)cpu.read32(0x801222b4u, n);
+                if (w0 == 0x3c028012u && objs >= 0x80000000u && objs < 0x80200000u && n < 2000u) { g_mjEspObj.clear(); g_mjMunObj.clear(); g_mjEspSuelta.clear(); std::set<int> normales; bool cajasEd = false; std::uint32_t tt = 0; (void)cpu.read32(0x801222ecu, tt);
+                    for (std::uint32_t q = 0; q < n; ++q) { std::uint32_t c = 0, cl = 0, ty = 0; (void)cpu.read32(objs + q * 76u + 0x24u, c); (void)cpu.read32(objs + q * 76u, cl); if ((c & ~0x603fu) != 0u) continue;
+                        if (tt >= 0x80000000u && tt < 0x80200000u && cl < 1000u) (void)cpu.read32(tt + cl * 20u, ty); const bool caja = (ty & 0xffffu) == 0x48u;
+                        if (c & 0x2000u) { cajasEd |= caja; if ((c & 0x3fu) == 1u) { if (caja) g_mjMunObj.insert(int(q)); } else if (caja) g_mjEspObj.insert(int(q));
+                            else if ((ty & 0xffffu) == 0x47u && window && envC("SF3O_MINIJUEGO")) { const std::uint8_t a = mjEspecialSuelta(*window, int(q), 0); (void)cpu.write32(objs + q * 76u + 0x24u, a ? 0x2000u | a : 0x4000u); if (a) { g_mjEspObj.insert(int(q)); g_mjEspSuelta[int(q)] = 0; } LOG("MJ: especial suelta %u: arma %u\n", q, unsigned(a)); } }
+                        else if ((c & 0x3fu) && !(c & 0x4000u) && caja) normales.insert(int(q)); }
+                    if (!cajasEd) g_mjMunObj = normales;
+                    LOG("MJ: cajas de municion en el mapa: %zu%s\n", g_mjMunObj.size(), !normales.empty() && g_mjMunObj == normales ? " (las de armas del mapa)" : "");
+                    if (!g_mjEspObj.empty()) LOG("MJ: %zu especiales en el mapa (en caja o sueltas)\n", g_mjEspObj.size()); } }
+            if (cpu.state().pc == 0x8015f090u && g_mjArena2 >= 10 && !envC("SF3O_MJ2_HIBRIDO")) {
+                std::uint32_t w0 = 0; (void)cpu.read32(0x8015f090u, w0);
+                if (w0 == 0x3c028012u) { std::uint32_t objs = 0, n = 0; (void)cpu.read32(0x80121bfcu, objs); (void)cpu.read32(0x801222b4u, n);
+                    {
+                        char an[16]; std::snprintf(an, sizeof an, "ARENA%02d", g_mjArena2 + 1); g_mj2SemArena = an; g_mj2Semillas.clear();
+                        for (std::uint32_t q = 0; q < n && q < 400u; ++q) { std::uint32_t x = 0, y = 0, z = 0; (void)cpu.read32(objs + q * 76u + 0x18u, x); (void)cpu.read32(objs + q * 76u + 0x1cu, y); (void)cpu.read32(objs + q * 76u + 0x20u, z);
+                            if (x || y || z) g_mj2Semillas.push_back({std::int32_t(x), std::int32_t(y), std::int32_t(z)}); }
+                        if (const auto it = g_mj2SemBin.find(g_mjArena2 + 1); it != g_mj2SemBin.end() && !it->second.empty()) g_mj2Semillas = it->second;
+                        LOG("multijugador: mapa de 2 jugadores %s: %zu semillas de salidas (objetos del mapa)\n", an, g_mj2Semillas.size()); }
+
+                    const Mj2Jug mj = g_mj2Jug.count(g_mjArena2 + 1) ? g_mj2Jug[g_mjArena2 + 1] : Mj2Jug{};
+                    if (mj.j1 < 0) LOG("multijugador: ARENA%02d: sin objeto de jugador\n", g_mjArena2 + 1);
+                    std::uint32_t j1 = std::uint32_t(std::max(mj.j1, 0)); std::uint32_t c1 = 0; (void)cpu.read32(objs + j1 * 76u, c1);
+                    for (std::uint32_t q = j1 + 1u; q < n && q < 400u && !envC("SF3O_MJ2_CON_J2"); ++q) { std::uint32_t t = 0; (void)cpu.read32(objs + q * 76u, t);
+                        if (t == c1) { (void)cpu.write32(objs + q * 76u, std::uint32_t(mj.vacia)); LOG("multijugador: mapa de 2 jugadores: objeto %u (2o jugador, clase %u) quitado\n", q, t); break; } } } }
+            if (cpu.state().pc == 0x80036278u && g_mjArena2 >= 10 && cpu.state().gpr[4] == 0u && !envC("SF3O_MJ2_HIBRIDO")) {
+                auto st = cpu.state(); static int n = 0; if (n++ < 5) LOG("multijugador: mapa de 2 jugadores: camara del jugador 2 (personaje %08x) saltada\n", st.gpr[6]);
+                if (envC("SF3O_MJ_DIAG_OBJ")) { std::uint32_t objs = 0, n2 = 0, tab = 0; (void)cpu.read32(0x80121bfcu, objs); (void)cpu.read32(0x801222b4u, n2); (void)cpu.read32(0x80121c00u, tab);
+                    for (std::uint32_t q = 0; q < n2 && q < 60u; ++q) { std::uint32_t t = 0, x = 0, y = 0, z = 0, pe = 0; (void)cpu.read32(objs + q * 76u, t); (void)cpu.read32(objs + q * 76u + 0x18u, x); (void)cpu.read32(objs + q * 76u + 0x1cu, y); (void)cpu.read32(objs + q * 76u + 0x20u, z); if (tab) (void)cpu.read32(tab + 4u * q, pe);
+                        LOG("MJ2b obj %u clase %u en %d %d %d per %08x  (objs %08x)\n", q, t, int(x), int(y), int(z), pe, objs); } }
+                st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st); }
+            if (static const bool dc = envC("SF3O_DIAG_CAM") != nullptr; dc) { const auto& S = cpu.state(); const std::uint32_t pc = S.pc;
+                if (pc == 0x800331d4u || pc == 0x800335e8u || pc == 0x80036278u || pc == 0x80057664u) { static int n = 0; static const unsigned long long dcDesde = std::strtoull(envC("SF3O_DIAG_CAM"), nullptr, 10);
+                    static bool saltaSig = false; const bool ruido = (pc == 0x80057664u && (S.gpr[31] == 0x80057788u || S.gpr[31] == 0x8005783cu)) || (pc == 0x800331d4u && saltaSig); saltaSig = pc == 0x80057664u && ruido;
+                    if (!ruido && fields >= dcDesde && n++ < 200) LOG("CAM %08x a0 %08x a1 %08x a2 %08x a3 %08x ra %08x [campo %llu]\n", pc, S.gpr[4], S.gpr[5], S.gpr[6], S.gpr[7], S.gpr[31], (unsigned long long)fields); } }
+            if (const auto pcH = cpu.state().pc; window && !g_mjProxActivo && (pcH == 0x8005dc60u || pcH == 0x800357d4u || pcH == 0x8005d4c4u)) {
+                if (pcH != 0x8005d4c4u) mjHudRestaura(cpu);
+                if (pcH == 0x8005dc60u && g_mjMiraPropia) {
+                    std::uint32_t per = 0, fl = 0, bl = 0; std::uint16_t ix = 0; (void)cpu.read32(0x8012d79cu, per);
+                    auto okq = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80200000u; };
+                    if (okq(per) && cpu.read32(per + 0x14u, fl) && cpu.read32(per + 0x20u, bl) && okq(fl) && okq(bl) && cpu.read16(per + 2u, ix)) {
+                        std::uint8_t b580 = 0, m2 = 0; (void)cpu.read32(fl, g_mjHudW0); (void)cpu.read32(fl + 0x3cu, g_mjHudW3c); (void)cpu.read8(bl + 0x580u, b580); (void)cpu.read8(0x80122374u, m2);
+                        g_mjHudFl = fl; g_mjHudBl = bl; g_mjHudB580 = b580; g_mjHudSw = true;
+                        std::uint32_t w = (g_mjHudW0 & 0xffff0000u) | (std::uint32_t(ix) & 0x3ffu); if (m2) w |= 0x800000u;
+                        (void)cpu.write32(fl, w); (void)cpu.write16(fl + 0x3eu, std::uint16_t(std::clamp(window->mjPrec(), 0, 100)));
+                        if (!b580) (void)cpu.write8(bl + 0x580u, 1u);
+                    }
+                }
+                if (pcH == 0x8005d4c4u && g_mjHudSw) {
+                    auto st = cpu.state(); std::uint32_t pe = 0, per = 0; (void)cpu.read32(st.gpr[4], pe); (void)cpu.read32(0x8012d79cu, per);
+                    if (pe && pe == per) {
+                        const std::int32_t c0[3] = {window->rep_lock_pos_[0].load(), window->rep_lock_pos_[1].load(), window->rep_lock_pos_[2].load()};
+                        const std::int32_t c1[3] = {window->rep_lock_cab_[0].load(), window->rep_lock_cab_[1].load(), window->rep_lock_cab_[2].load()};
+                        static const int mdy = envC("SF3O_MJ_MIRA_DY") ? std::atoi(envC("SF3O_MJ_MIRA_DY")) : 0;
+                        for (int q = 0; q < 3; ++q) { std::int32_t v = (c0[q] * 3 + c1[q]) / 4; if (q == 1) v = -v + mdy; (void)cpu.write32(st.gpr[5] + 4u * std::uint32_t(q), std::uint32_t(v)); }
+                        if (static const bool pd = envC("SF3O_MJ_PIEZAS_DIAG") != nullptr; pd && fields % 50u == 0u) LOG("MJ punto de la mira fijada: %d %d %d (0: %d %d %d, alta: %d %d %d) [campo %llu]\n", (c0[0] * 3 + c1[0]) / 4, -((c0[1] * 3 + c1[1]) / 4), (c0[2] * 3 + c1[2]) / 4, c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], (unsigned long long)fields);
+                        st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                    }
+                }
+            }
+
+            if (cpu.state().pc == 0x8005d9d4u && g_mjOn && window) {
+                const auto& S = cpu.state(); double p[3];
+                if (S.gpr[21] == 0u && window->mjMiraRival(p)) {
+                    const std::uint32_t sp = S.gpr[29];
+                    std::uint32_t a0 = 0, a1 = 0, a2 = 0; (void)cpu.read32(sp + 0x18u, a0); (void)cpu.read32(sp + 0x1cu, a1); (void)cpu.read32(sp + 0x20u, a2);
+                    const std::int32_t n[3] = {std::int32_t(sf3_lround(p[0])), std::int32_t(sf3_lround(-p[1])), std::int32_t(sf3_lround(p[2]))};
+                    for (int q = 0; q < 3; ++q) (void)cpu.write32(sp + 0x18u + 4u * std::uint32_t(q), std::uint32_t(n[q]));
+                    if (static const bool md = envC("SF3O_MJ_MIRA_DIAG") != nullptr; md && fields % 10u == 0u) LOG("MJ mira rival: juego %d %d %d -> rival %d %d %d [campo %llu]\n", std::int32_t(a0), std::int32_t(a1), std::int32_t(a2), n[0], n[1], n[2], (unsigned long long)fields);
+                }
+            }
+            if (cpu.state().pc == 0x8005ae54u && g_mjProxActivo && !envC("SF3O_MJ_SIN_PREC")) {
+                std::uint32_t hud = cpu.state().gpr[4], p20 = 0, pe = 0, p1 = 0;
+                (void)cpu.read32(hud + 0x20u, p20); if (p20 >= 0x80000000u && p20 < 0x80200000u) (void)cpu.read32(p20, pe); (void)cpu.read32(0x8012d79cu, p1);
+                if (pe && pe == p1) { std::uint32_t fl = 0, bl = 0, w0 = 0, tabla = 0, tper = 0, ppT = 0, rng = 0, st1c = 0, b580 = 0;
+                    (void)cpu.read32(pe + 0x14u, fl); (void)cpu.read32(pe + 0x20u, bl);
+                    if (fl >= 0x80000000u && fl < 0x80200000u && bl >= 0x80000000u && bl < 0x80200000u) { (void)cpu.read32(fl, w0); (void)cpu.read32(bl + 0x580u, b580); (void)cpu.read32(0x80121c00u, tabla);
+                        const std::uint32_t ti = w0 & 0xffffu;
+                        if ((b580 & 0xffu) != 0u && (w0 & 0x8000u) == 0u && ti < 64u && tabla >= 0x80000000u) { (void)cpu.read32(tabla + ti * 4u, tper);
+                            if (tper >= 0x80000000u && tper < 0x80200000u) { (void)cpu.read32(tper + 0xcu, ppT); std::uint32_t ppP = 0; (void)cpu.read32(pe + 0xcu, ppP);
+                                if (ppT >= 0x80000000u && ppT < 0x80200000u && ppP >= 0x80000000u && ppP < 0x80200000u) {
+                                    std::uint32_t a[3], c[3]; for (int k = 0; k < 3; ++k) { (void)cpu.read32(ppP + 4u * k, a[k]); (void)cpu.read32(ppT + 4u * k, c[k]); }
+                                    const double dx = double(std::int32_t(a[0]) - std::int32_t(c[0])), dy = double(std::int32_t(a[1]) - std::int32_t(c[1])), dz = double(std::int32_t(a[2]) - std::int32_t(c[2]));
+                                    const int dist = int(std::sqrt(dx * dx + dy * dy + dz * dz)); (void)cpu.read32(fl + 0x1cu, st1c); std::uint32_t rr = 0; if (st1c >= 0x80000000u && st1c < 0x80200000u) (void)cpu.read32(st1c, rr); rng = std::uint32_t(std::int16_t(rr & 0xffffu)); if (std::int32_t(rng) < 512 || std::int32_t(rng) > 6000) rng = 2560u;
+                                    int prec = (std::int32_t(rng) - dist) >> 5; if (prec < 15) prec = 15; if (prec > 100) prec = 100;
+                                    if (!envC("SF3O_MJ_PREC_SIMPLE")) {
+                                        int suma = 0; for (std::uint32_t o = 0x20u; o < 0x3eu; o += 2u) { std::uint32_t w = 0; (void)cpu.read32(fl + (o & ~3u), w); int h = int(std::int16_t((o & 2u) ? (w >> 16) : (w & 0xffffu))); if (h <= -500) continue; if (o == 0x20u) h = dist < 0xc0 ? 1000 : int((std::int32_t(rng) - dist) >> 5); suma += h; }
+                                        prec = suma < 0 ? 0 : (suma > 100 ? 100 : suma);
+                                        if (envC("SF3O_MJ_PRECDIAG")) { static unsigned nlh = 0; if ((nlh++ % 25u) == 0u && nlh < 3000u) { char hb[200]; int hn = 0; for (std::uint32_t o = 0x20u; o < 0x3eu; o += 2u) { std::uint32_t w = 0; (void)cpu.read32(fl + (o & ~3u), w); hn += std::snprintf(hb + hn, sizeof(hb) - hn, "%d ", int(std::int16_t((o & 2u) ? (w >> 16) : (w & 0xffffu)))); } LOG("MJ hist: %s suma %d [campo %llu]\n", hb, suma, (unsigned long long)fields); } } }
+                                    window->setMjPrec(prec);
+                                    if (envC("SF3O_MJ_PRECDIAG")) { static unsigned nlq = 0; if ((nlq++ % 25u) == 0u && nlq < 3000u) LOG("MJ prec: dist %d rng %d prec %d a %d %d %d c %d %d %d [campo %llu]\n", dist, int(std::int32_t(rng)), prec, int(std::int32_t(a[0])), int(std::int32_t(a[1])), int(std::int32_t(a[2])), int(std::int32_t(c[0])), int(std::int32_t(c[1])), int(std::int32_t(c[2])), (unsigned long long)fields); }
+                                    std::uint32_t w3c = 0; (void)cpu.read32(fl + 0x3cu, w3c); (void)cpu.write32(fl + 0x3cu, (w3c & 0xffffu) | (std::uint32_t(prec) << 16)); } } } } } }
+            if (const auto pcE1 = cpu.state().pc; g_mjProxActivo && (pcE1 == 0x80090d00u || pcE1 == 0x800196b4u)) {
+                for (int k = 0; k < 4; ++k) { const std::uint32_t ob = g_mjProxOb[k]; if (ob >= 0x80000400u && ob < 0x80200000u && g_mjProxRealY[k] != 0x7fffffff) { const std::uint32_t v = std::uint32_t(g_mjProxRealY[k] + (pcE1 == 0x80090d00u ? g_mjHideDy : 0)); (void)cpu.write32(ob - 0x50u, v); (void)cpu.write32(ob - 0x20u, v); } }
+                g_mjHid = pcE1 == 0x80090d00u; }
+            if (cpu.state().pc == 0x8004d5ccu && envC("SF3O_MJ_PRECDIAG")) { std::uint32_t p1 = 0, fl = 0, ix = 0, tabla = 0, pe = 0; (void)cpu.read32(0x8012d79cu, p1); (void)cpu.read32(0x80121c00u, tabla); const std::uint32_t a0 = cpu.state().gpr[4]; if (tabla >= 0x80000000u && a0 < 64u) (void)cpu.read32(tabla + a0 * 4u, pe);
+                if (p1 && pe == p1) { (void)cpu.read32(p1 + 0x14u, fl); (void)ix; std::uint32_t w0 = 0, hh[8] = {}; (void)cpu.read32(fl, w0); for (int k = 0; k < 8; ++k) (void)cpu.read32(fl + 0x20u + 4u * k, hh[k]); std::uint32_t e8 = 0; (void)cpu.read32(p1 + 0xe8u, e8);
+                    static unsigned nlp = 0; if ((w0 & 0x8000u) == 0u && (nlp++ % 20u) == 0u && nlp < 4000u) LOG("MJ prec: w0 %08x hist %08x %08x %08x %08x %08x %08x %08x %08x e8 %08x [campo %llu]\n", w0, hh[0], hh[1], hh[2], hh[3], hh[4], hh[5], hh[6], hh[7], e8, (unsigned long long)fields); } }
+
+            if (cpu.state().pc == 0x800a9768u && (g_mjOn || g_mjPartida) && g_textos.quitar) {
+                auto st = cpu.state(); std::string s;
+                for (std::uint32_t i = 0; i < 128; ++i) { std::uint8_t c = 0; if (!cpu.read8(st.gpr[5] + i, c) || c == 0) break; s.push_back(char(c)); }
+                if (g_textos.quitar(s)) { st.gpr[2] = 0xffffffffu; st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 20) LOG("MJ: aviso del juego quitado \"%s\" (caja %u, desde %08x) [campo %llu]\n", s.c_str(), st.gpr[4], st.gpr[31], (unsigned long long)fields); }
+            }
+            if (cpu.state().pc == 0x80089434u && (g_mjOn || g_mjPartida) && !envC("SF3O_MJ_CON_ENEMIGOS")) {
+                auto st = cpu.state(); std::uint32_t objs = 0, cl = 0; (void)cpu.read32(0x80121bfcu, objs);
+                if (objs >= 0x80000000u && objs < 0x80200000u && st.gpr[4] < 2000u) (void)cpu.read32(objs + st.gpr[4] * 76u, cl);
+
+                if (cl == 8u || st.gpr[31] == 0x80084ed0u) { st.gpr[2] = 0u; st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 20) LOG("MJ: enemigo %u (clase %u) no aparece [campo %llu]\n", st.gpr[4], cl, (unsigned long long)fields); }
+                else if (static const bool dp = envC("SF3O_MJ_DIAG_PER") != nullptr; dp) { static int nl = 0; std::uint32_t w1 = 0; if (objs >= 0x80000000u && st.gpr[4] < 2000u) (void)cpu.read32(objs + st.gpr[4] * 76u + 4u, w1);
+                    if (nl++ < 300) LOG("MJ diag: activa objeto %u clase %u tipo %u ra %08x [campo %llu]\n", st.gpr[4], cl, w1, st.gpr[31], (unsigned long long)fields); }
+            }
+            if (static const bool dp = envC("SF3O_MJ_DIAG_PER") != nullptr; dp && (g_mjOn || g_mjPartida) && cpu.state().pc == 0x8005dc60u) {
+                static std::uint64_t ult = 0; if (fields >= ult + 100u) { ult = fields;
+                    std::uint32_t tb = 0, p1 = 0, vw = 0; (void)cpu.read32(0x80121c00u, tb); (void)cpu.read32(0x8012d79cu, p1); (void)cpu.read32(0x8011746cu, vw);
+                    std::string s; char b[96];
+                    if (tb >= 0x80000000u && tb < 0x80200000u) for (std::uint32_t q = 0; q < 64u; ++q) { std::uint32_t pe = 0, pq = 0, x = 0, y = 0, z = 0, fl = 0, w0 = 0; (void)cpu.read32(tb + 4u * q, pe); if (pe < 0x80000000u || pe >= 0x80200000u) continue;
+                        (void)cpu.read32(pe + 0xcu, pq); if (pq >= 0x80000000u && pq < 0x80200000u) { (void)cpu.read32(pq, x); (void)cpu.read32(pq + 4u, y); (void)cpu.read32(pq + 8u, z); }
+                        (void)cpu.read32(pe + 0x14u, fl); if (fl >= 0x80000000u && fl < 0x80200000u) (void)cpu.read32(fl, w0);
+                        std::snprintf(b, sizeof b, " [%u%s %08x %d,%d,%d f%08x]", q, pe == p1 ? " J1" : "", pe, int(x), int(y), int(z), w0); s += b; }
+                    std::string r; if (vw >= 0x80000000u && vw < 0x80200000u) for (std::uint32_t i = 0; i < 12; ++i) { std::uint32_t ac = 0, cw = 0; (void)cpu.read32(vw + 0x2ecu + 0x80u * i, ac); if (!ac) continue; (void)cpu.read32(vw + 0x2ecu + 0x80u * i + 0x14u, cw); std::snprintf(b, sizeof b, " %08x(c%06x)", ac, cw & 0xffffffu); r += b; }
+                    LOG("MJ diag: personajes%s | radar%s [campo %llu]\n", s.c_str(), r.c_str(), (unsigned long long)fields); } }
+
+            if (cpu.state().pc == 0x80039ed4u && (g_mjOn || g_mjPartida) && !envC("SF3O_MJ_CON_ESCENA")) {
+                (void)cpu.write8(0x80122420u, 1); g_mjEscIni = fields;
+                if (static int nl = 0; nl++ < 20) LOG("MJ: escena de entrada marcada activa al empezar [campo %llu]\n", (unsigned long long)fields);
+            }
+
+            if (cpu.state().pc == 0x8008ebfcu && (g_mjOn || g_mjPartida) && !g_boomRecibida && !envC("SF3O_MJ_EXPL_TAL_CUAL")) { mjExplLimita(cpu, fields); LOG("MJ: explosion: dano limitado al blindaje (%s) [campo %llu]\n", g_explBoost ? "si" : "sin blindaje: mata", (unsigned long long)fields); }
+            if ((g_explBoost || g_explClaseMod) && fields > g_explTblCampo + 1u) mjExplRestaura(cpu);
+            if (cpu.state().pc == 0x8008ebfcu || cpu.state().pc == 0x8008f114u) g_mjExplCampo = fields;
+            if ((cpu.state().pc == 0x8008ebfcu || cpu.state().pc == 0x8008f114u) && (g_mjOn || g_mjPartida) && !g_boomRecibida && fields >= g_boomSupresaHasta && !envC("SF3O_MJ_SIN_EXPLOSIONES")) {
+                const auto& g = cpu.state().gpr; std::uint32_t px = 0, py = 0, pz = 0, p1 = 0; std::uint16_t ix = 0xffff;
+                (void)cpu.read32(0x8012d79cu, p1); if (p1 >= 0x80000000u && p1 < 0x80200000u) (void)cpu.read16(p1 + 2u, ix);
+                if (g[5] >= 0x80000000u && g[5] < 0x80800000u && cpu.read32(g[5], px) && cpu.read32(g[5] + 4u, py) && cpu.read32(g[5] + 8u, pz)) {
+                    const std::int32_t pos[3] = {std::int32_t(px), std::int32_t(py), std::int32_t(pz)};
+                    if (cpu.state().pc == 0x8008f114u) mjGasAnade(pos, fields, 0);
+                    if (static int nl = 0; nl++ < 40) LOG("MJ: explosion del juego (causa %u, mi indice %u, tipo %u) en %d %d %d [campo %llu]\n", unsigned(g[4] & 0xffffu), unsigned(ix), unsigned(g[6]), int(pos[0]), int(pos[1]), int(pos[2]), (unsigned long long)fields);
+#ifdef SF3_MULTIJUGADOR
+                    if (window) { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendBoom(int(g[6]), cpu.state().pc == 0x8008f114u ? 1 : 0, cpu.state().pc == 0x8008f114u ? int(g[7]) : 0, pos, window->onlineMision()); }
+#endif
+                }
+            }
+            if ((cpu.state().pc == 0x80050fa8u || cpu.state().pc == 0x80050fc4u) && (g_mjOn || g_mjPartida) && !envC("SF3O_MJ_CON_ESCENA") && fields >= g_mjEscIni + std::uint64_t(envC("SF3O_MJ_ESC_RETRASO") ? std::atoi(envC("SF3O_MJ_ESC_RETRASO")) : 9)) {
+                auto st = cpu.state(); st.pc = 0x80051024u; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                if (static int nl = 0; nl++ < 20) LOG("MJ: escena del guion saltada (sin llamada de radio) [campo %llu]\n", (unsigned long long)fields);
+            }
+            if ((g_mjOn || g_mjPartida) && (envC("SF3O_MJ_SIN_REINICIO") || !envC("SF3O_MJ_REINICIAR")) && (cpu.state().pc == 0x8002e4c8u || (cpu.state().pc == 0x8002e3fcu && cpu.state().gpr[31] == 0x8002e4e0u)) && !envC("SF3O_MJ_FALLIDA")) {
+                auto st = cpu.state(); if (static int nl = 0; nl++ < 20) LOG("MJ: mision fallida (a0 %d) quitada: %s\n", int(st.gpr[4]), window->yoEliminado() ? "ELIMINADO (sin vidas): no reaparezco" : "reaparezco"); if (!window->yoEliminado()) g_mjRevivir = true;
+                st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+            }
+            if (window->modoMarionetas() && (cpu.state().pc == 0x801515f4u || cpu.state().pc == 0x80146e68u) && !envC("SF3O_SIN_GUARDA_EXTRAS")) {
+
+                auto st = cpu.state(); const std::uint32_t a0g = st.gpr[4]; std::uint32_t pj1 = 0, pj2 = 0; (void)cpu.read32(0x8012d79cu, pj1); (void)cpu.read32(0x8012dd30u, pj2);
+                bool saltar = false;
+                if (st.pc == 0x801515f4u) { std::uint32_t ins = 0; (void)cpu.read32(0x801515f4u, ins);
+                    if (ins == 0x3c028015u && a0g && a0g != pj1 && a0g != pj2) { saltar = true; st.gpr[2] = 1; if (static int nl = 0; nl++ < 20) LOG("multijugador: muerte de un extra (%08x) en el aviso de la arena de 2: no se apunta (lo hace su reaparicion)\n", a0g); } }
+                else if (a0g >= 0x80000000u && a0g < 0x80200000u) { std::uint32_t d = 0; std::uint16_t ar = 0, sa = 0;
+                    if (cpu.read32(a0g + 0x18u, d) && d >= 0x80000000u && d < 0x80200000u) { (void)cpu.read16(d + 6u, ar); (void)cpu.read16(d + 8u, sa);
+                        if (std::int16_t(ar) > 0) { saltar = true; if (static int nl = 0; nl++ < 20) LOG("multijugador: reaparicion de %08x que ya esta vivo (vida %d): no se repite\n", a0g, int(std::int16_t(ar))); } } }
+                if (saltar) { st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st); }
+            }
+            if (cpu.state().pc == 0x80146e68u && window->modoMarionetas() && !envC("SF3O_REVIVIR_JUEGO")) {
+                const std::uint32_t a0r = cpu.state().gpr[4];
+                for (int k = 0; k < 7; ++k) if (a0r && a0r == g_marPerK[k] && g_marRemMuerto[k]) {
+                    g_marRevivir[k] = true; auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 20) LOG("multijugador: la marioneta %d no revive aqui: en su PC sigue muerta (revive cuando reviva alli)\n", k);
+                    break;
+                }
+            }
+            if (static const bool rj = envC("SF3O_RECOGER_JUEGO") != nullptr; !rj && window->modoMarionetas()) {
+                const auto pcR = cpu.state().pc;
+                if (pcR == 0x800af3e8u || pcR == 0x800ae9e0u || pcR == 0x80065400u || pcR == 0x800af470u || pcR == 0x800aeb70u || pcR == 0x80065420u) {
+                    std::uint32_t pj1 = 0; (void)cpu.read32(0x8012d79cu, pj1); std::uint16_t ix1 = 0xffff; if (pj1 >= 0x80000000u && pj1 < 0x80200000u) (void)cpu.read16(pj1 + 2u, ix1);
+                    auto st = cpu.state(); const auto& g = st.gpr;
+                    if (pcR == 0x800af3e8u || pcR == 0x800ae9e0u) {
+                        if ((g[4] & 0xffffu) != ix1) { if (static int nl = 0; nl++ < 8) LOG("multijugador: el personaje %u toca un objeto: aqui solo recoge mi J1 (%u); lo recoge su PC\n", g[4] & 0xffffu, unsigned(ix1));
+                            st.gpr[2] = pcR == 0x800ae9e0u ? 1u : 0u; st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st); }
+                    } else if (pcR == 0x80065400u) {
+                        if (g[18] != pj1) { st.pc = 0x80065450u; st.next_pc = st.pc + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st); }
+                    } else if (pcR == 0x800af470u) {
+                        if ((g[18] & 0xffffu) == ix1) { std::uint16_t ob = 0; (void)cpu.read16(g[17] + 2u, ob); recogApunta(1, ob); LOG("multijugador: recojo el objeto %u del mapa\n", unsigned(ob)); }
+                    } else if (pcR == 0x800aeb70u) {
+                        if ((g[17] & 0xffffu) == ix1) { std::uint16_t ob = 0; (void)cpu.read16(g[20] + 2u, ob); recogApunta(2, ob); LOG("multijugador: recojo el objeto %u (usado)\n", unsigned(ob)); }
+                    } else if (pcR == 0x80065420u) {
+                        if (g[18] == pj1) { recogApunta(3, int(g[21])); LOG("multijugador: recojo el arma soltada del hueco %u\n", g[21]); }
+                    }
+                }
+            }
+            if ((cpu.state().pc == 0x8003b654u || cpu.state().pc == 0x8008c43cu || cpu.state().pc == 0x8008dcacu) && cpu.state().gpr[3] == 0x1fffffbcu && window->modoMarionetas()) {
+
+                constexpr std::uint32_t kExtraDatos = 0x807a1000u;
+                std::uint8_t pct = 0; (void)cpu.read8(0x8012d6b6u + 0x44u, pct); if (!pct) pct = 100; (void)cpu.write8(kExtraDatos + 2u, pct);
+                std::uint32_t fl = 0; (void)cpu.read32(kExtraDatos, fl); (void)cpu.write32(kExtraDatos, fl | 0x100u);
+                auto st = cpu.state(); st.gpr[3] = kExtraDatos - 0x8012d6b4u; cpu.restoreCpuState(st);
+                if (static int nl = 0; nl++ < 6) LOG("multijugador: datos de jugador de un extra (%08x): bloque propio (blindaje %u%%)\n", cpu.state().pc, pct);
+            }
+            if (static const bool dp2 = envC("SF3O_DIAG_PUNT") != nullptr; dp2 && cpu.state().pc == 0x8004c498u) {
+                std::uint32_t pj = 0; (void)cpu.read32(0x8012d79cu, pj); const auto& g = cpu.state().gpr;
+                if (g[8] == pj && (fields % 10u) == 0u) { std::uint32_t fl = 0, st = 0, s28 = 0; std::uint16_t b0 = 0, b40 = 0, b42 = 0, m7 = 0, tot = 0; (void)cpu.read32(g[5], fl); (void)cpu.read16(g[5], b0); (void)cpu.read16(g[5] + 0x40u, b40); (void)cpu.read16(g[5] + 0x42u, b42);
+                    (void)cpu.read16(g[5] + 0x2eu, m7); (void)cpu.read16(g[5] + 0x3eu, tot); (void)cpu.read32(g[5] + 0x1cu, st); if (st >= 0x80000000u && st < 0x80200000u) (void)cpu.read32(st + 0x28u, s28);
+                    LOG("diag fijado[%llu]: a2 %u banderas %08x blanco %d +40 %d +42 %d mod7 %d total %d estado %08x +28 %08x\n", (unsigned long long)fields, g[6], fl, int(std::int16_t(b0)), int(std::int16_t(b40)), int(std::int16_t(b42)), int(std::int16_t(m7)), int(std::int16_t(tot)), st, s28); }
+            }
+            if (static const bool dp = envC("SF3O_DIAG_PUNT") != nullptr; dp && cpu.state().pc == 0x8004d4f4u) {
+                std::uint32_t pj = 0; (void)cpu.read32(0x8012d79cu, pj); const auto& g = cpu.state().gpr;
+            }
+            if (cpu.state().pc == 0x8004dde4u && window->modoMarionetas()) {
+                auto st = cpu.state();
+                auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                const std::uint32_t p1 = rr(0x8012d79cu), nx = std::min<std::uint32_t>(rr(0x80768000u), 6u);
+                if (st.gpr[17] == p1 && okp(p1)) {
+                    const std::uint32_t pp1 = rr(p1 + 0xcu), bl1 = rr(p1 + 0x20u), cam = okp(bl1) ? rr(rr(rr(bl1 + 0xf8u))) : 0u;
+                    if (okp(pp1) && okp(cam)) {
+                        std::uint16_t m0 = 0, m6 = 0; (void)cpu.read16(cam, m0); (void)cpu.read16(cam + 12u, m6);
+                        const double fx = -double(std::int16_t(m6)), fz = double(std::int16_t(m0));
+                        const double x1 = std::int32_t(rr(pp1)), z1 = std::int32_t(rr(pp1 + 8u));
+
+                        const std::int32_t y1 = std::int32_t(rr(pp1 + 4u));
+                        struct Cand { std::uint32_t pk; double a; int ix; };
+                        std::vector<Cand> cs;
+                        for (std::uint32_t k = 0; k <= nx; ++k) {
+                            const std::uint32_t pk = k == 0 ? rr(0x8012dd30u) : rr(0x80768020u + 4u * (k - 1u));
+                            if (!okp(pk) || pk == p1) continue;
+                            if (!window->mar_ids_[k].load()) continue;
+                            if (g_miEquipo && g_miEquipo == g_marEquipo[k]) continue;
+                            const std::uint32_t ppk = rr(pk + 0xcu), stk = rr(pk + 0x18u);
+                            std::uint16_t vida = 0; if (okp(stk)) (void)cpu.read16(stk + 8u, vida);
+                            if (!okp(ppk) || std::int16_t(vida) <= 0) continue;
+                            const std::int32_t xk = std::int32_t(rr(ppk)), yk = std::int32_t(rr(ppk + 4u)), zk = std::int32_t(rr(ppk + 8u));
+                            const double dx = xk - x1, dz = zk - z1, d = std::sqrt(dx * dx + dz * dz);
+                            if (d >= 32000.0) continue;
+                            static const bool sinLos = envC("SF3O_FIJAR_BANDERA") != nullptr;
+                            if (sinLos) { if (!(rr(rr(pk + 0x14u)) & 0x400000u)) continue; }
+                            else if (!window->losJuego(std::int32_t(x1), y1 + 85, std::int32_t(z1), xk, yk + 30, zk) && !window->losJuego(std::int32_t(x1), y1 + 85, std::int32_t(z1), xk, yk + 85, zk)) continue;
+                            double a = std::atan2(dx, dz) - std::atan2(fx, fz); while (a > M_PI) a -= 2 * M_PI; while (a < -M_PI) a += 2 * M_PI;
+                            if (std::fabs(a) > 1.4) continue;
+                            std::uint16_t ix = 0; (void)cpu.read16(pk + 2u, ix);
+                            cs.push_back({pk, a, int(std::int16_t(ix))});
+                        }
+                        std::uint32_t mejor = 0;
+                        if (!cs.empty()) {
+                            std::uint32_t pt = rr(p1 + 0x14u); std::uint16_t cur16 = 0xffff; if (okp(pt)) (void)cpu.read16(pt, cur16);
+                            const int actual = int(std::int16_t(cur16));
+
+                            bool flanco = false;
+                            if (g_r1Pend) { g_r1Pend = false; flanco = fields - g_r1Pulso < 20u; }
+                            if (actual >= 0) { g_ultBlancoIx = actual; g_ultBlancoCampo = fields; }
+                            const int base = actual >= 0 ? actual : (fields - g_ultBlancoCampo < 90u ? g_ultBlancoIx : -1);
+                            std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) { return a.a < b.a; });
+                            std::size_t i = 0; for (; i < cs.size(); ++i) if (cs[i].ix == base) break;
+                            const bool reciente = g_r1Reciente;
+                            const bool ciclo = flanco && reciente && i < cs.size() && cs.size() > 1u;
+                            const bool primera = flanco && !reciente;
+                            if (static int nd = 0; envC("SF3O_DIAG_CICLO") && (flanco || nd < 5) && nd++ < 200) LOG("multijugador: (diag) blanco pedido ra %08x actual %d base %d flanco %d reciente %d candidatos %zu i %zu\n", st.gpr[31], actual, base, int(flanco), int(reciente), cs.size(), i);
+
+                            static int quiero = -1; static std::uint64_t quieroCampo = 0;
+                            const bool r1 = (g_misBot & 0x0800u) != 0;
+                            if (r1) quieroCampo = fields;
+                            std::size_t iq = cs.size(); if (quiero >= 0 && fields - quieroCampo < 90u) for (std::size_t k = 0; k < cs.size(); ++k) if (cs[k].ix == quiero) { iq = k; break; }
+                            if (ciclo) {
+                                const std::size_t de = iq < cs.size() ? iq : i;
+                                mejor = cs[(de + 1) % cs.size()].pk; quiero = cs[(de + 1) % cs.size()].ix; quieroCampo = fields; flanco = false;
+                                if (static int nl = 0; nl++ < 30) LOG("multijugador: R1 otra vez: blanco %d -> %d (%zu a la vista)\n", de < cs.size() ? cs[de].ix : base, quiero, cs.size());
+                            } else if (!primera && iq < cs.size()) {
+                                mejor = cs[iq].pk;
+                            } else if (actual >= 0 && i < cs.size() && !primera) {
+                                mejor = cs[i].pk; quiero = cs[i].ix; quieroCampo = fields;
+                            } else {
+                                double mejorA = 1e9; for (const auto& c : cs) if (std::fabs(c.a) < mejorA) { mejorA = std::fabs(c.a); mejor = c.pk; quiero = c.ix; }
+                                quieroCampo = fields;
+                            }
+                            if (flanco) flanco = false;
+
+                            if (const std::uint32_t f14p = rr(mejor + 0x14u); okp(f14p)) { const std::uint32_t f = rr(f14p); if (!(f & 0x400000u)) (void)cpu.write32(f14p, f | 0x400000u); }
+                        }
+                        if (mejor && mejor != st.gpr[2]) { st.gpr[2] = mejor; cpu.restoreCpuState(st); }
+                        else if (!mejor && st.gpr[2] && !envC("SF3O_BLANCO_SIN_VISTA")) {
+                            bool esJug = st.gpr[2] == rr(0x8012dd30u); for (std::uint32_t k = 0; k < nx && !esJug; ++k) esJug = st.gpr[2] == rr(0x80768020u + 4u * k);
+                            if (esJug) { st.gpr[2] = 0; cpu.restoreCpuState(st); }
+                        }
+                    }
+                }
+            }
+            if (cpu.state().pc == 0x8008779cu && window->modoMarionetas() && !envC("SF3O_VISTA_CAMARA")) {
+                const auto& g = cpu.state().gpr;
+                auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                const std::uint32_t sp = g[29], dueno = g[18];
+                std::uint8_t c8 = 1; (void)cpu.read8(sp + 0xc8u, c8);
+
+                if (static const bool bandera = envC("SF3O_FIJAR_BANDERA") != nullptr; !bandera && dueno == rr(0x8012d79cu) && okp(g[17])) {
+                    const std::uint32_t pqA = rr(dueno + 0xcu), pqB = rr(g[17] + 0xcu);
+                    if (okp(pqA) && okp(pqB)) {
+                        const std::int32_t ax = std::int32_t(rr(pqA)), ay = std::int32_t(rr(pqA + 4u)) + 85, az = std::int32_t(rr(pqA + 8u));
+                        const std::int32_t bx = std::int32_t(rr(pqB)), by = std::int32_t(rr(pqB + 4u)), bz = std::int32_t(rr(pqB + 8u));
+                        const bool ve = window->losJuego(ax, ay, az, bx, by + 30, bz) || window->losJuego(ax, ay, az, bx, by + 85, bz);
+                        (void)cpu.write8(sp + 0xc8u, ve ? 1u : 0u); c8 = ve ? 1u : 0u;
+                    }
+                }
+                if (c8 == 0 && okp(dueno) && rr(0x80122698u) == 1u) {
+                    const std::uint32_t e = rr(0x80139380u);
+                    if (okp(e)) { const std::uint32_t ty = rr(e + 8u), o48 = rr(e + 0x48u);
+                        std::uint16_t ixO = 0xffff, ixD = 0xfffe; if (okp(o48)) (void)cpu.read16(o48 + 0x14u, ixO); (void)cpu.read16(dueno + 2u, ixD);
+                        if ((ty == 1u || ty == 2u) && (ixO & 0x3ffu) == ixD) (void)cpu.write8(sp + 0xc8u, 1u); }
+                }
+            }
+            if (cpu.state().pc == 0x8004a6b4u && window->on_rep_play_.load() && window->modoMarionetas()) {
+                std::uint32_t p1 = 0; (void)cpu.read32(0x8012d79cu, p1);
+                const std::uint32_t s3 = cpu.state().gpr[19], s1 = cpu.state().gpr[17];
+                if (p1 && s3 == p1 && s1 != p1 && s1 >= 0x80000000u && s1 < 0x80200000u) { if (g_marCabezaPer != s1 || fields > g_marCabezaCampo + 10u) LOG("multijugador: apunto a la cabeza de %08x\n", s1); g_marCabezaPer = s1; g_marCabezaCampo = fields; }
+            }
+            if (!injActive && cpu.state().pc == 0x8008dc04u && window->on_rep_play_.load() && window->modoMarionetas()) {
+                auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                auto idxDe = [&](std::uint32_t per) -> int { if (per < 0x80000000u || per >= 0x80200000u) return -1; std::uint16_t i = 0xffff; (void)cpu.read16(per + 2u, i); return i == 0xffff ? -1 : int(i & 0x3ffu); };
+                const int atk0 = int(std::int16_t(std::uint16_t(cpu.state().gpr[4]))), tgt0 = int(std::int16_t(std::uint16_t(cpu.state().gpr[6]))); int dmg = int(cpu.state().gpr[7]);
+                const int atk = atk0 < 0 ? atk0 : (atk0 & 0x3ff), tgt = tgt0 < 0 ? tgt0 : (tgt0 & 0x3ff);
+                const int yo = idxDe(rr(0x8012d79cu));
+                if (static int nb = 0; nb++ < 30) LOG("multijugador: balazo: atacante %d blanco %d dano %d (yo %d, codigo %u, desde %08x)\n", atk, tgt, dmg, yo, rr(cpu.state().gpr[29] + 16u), cpu.state().gpr[31]);
+                int slotAtk = -1, slotTgt = -1;
+                std::uint32_t nxM = rr(0x80768000u);
+                for (int k = 0; k < 7; ++k) { const std::uint32_t per = k == 0 ? rr(0x8012dd30u) : (std::uint32_t(k - 1) < nxM ? rr(0x80768020u + 4u * std::uint32_t(k - 1)) : 0u);
+                    const int ix = idxDe(per); if (ix < 0 || !window->mar_ids_[k].load()) continue; if (ix == atk) slotAtk = k; if (ix == tgt) slotTgt = k; }
+                const int codigo = int(rr(cpu.state().gpr[29] + 16u));
+                if (slotTgt >= 0 && slotTgt < 7 && slotAtk < 0) g_marCodigo[slotTgt] = codigo;
+                bool vacio = false;
+                for (int k = 0; k < 7 && !vacio; ++k) { const std::uint32_t per = k == 0 ? rr(0x8012dd30u) : (std::uint32_t(k - 1) < nxM ? rr(0x80768020u + 4u * std::uint32_t(k - 1)) : 0u);
+                    const int ix = idxDe(per); if (ix >= 0 && !window->mar_ids_[k].load() && window->marHuecoUsado(k) && (ix == tgt || ix == atk)) vacio = true; }
+                if (vacio) {
+                    auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 10) LOG("multijugador: balazo con un personaje sin jugador (%d -> %d): no cuenta\n", atk, tgt);
+                } else if (atk < 0 && slotTgt >= 0 && !envC("SF3O_EXPLOSION_LOCAL")) {
+
+                    auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 20) LOG("multijugador: golpe sin atacante (%d, codigo %d) a la marioneta %d: lo decide su PC\n", dmg, codigo, slotTgt);
+                } else if (slotAtk >= 0 && (tgt == yo || slotTgt >= 0) && !envC("SF3O_MARIONETA_DANO_LOCAL")) {
+
+                    auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 20) LOG("multijugador: balazo de la marioneta %d a %d: no cuenta aqui (%d)\n", slotAtk, tgt, dmg);
+                } else if (atk == yo && slotTgt >= 0 && g_tmHay && fields - g_tmCampo < 15u && (cpu.state().gpr[31] == 0x8004bf04u || cpu.state().gpr[31] == 0x8004bf24u || cpu.state().gpr[31] == 0x8004b794u)) {
+
+                    auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 20) LOG("multijugador: tiro a mano del juego a la marioneta %d (%d): no cuenta, cuenta lo que se ve\n", slotTgt, dmg);
+                } else if (atk == yo && slotTgt >= 0 && dmg != 0 && g_miEquipo && g_miEquipo == g_marEquipo[slotTgt] && golpeDirecto(cpu.state().gpr[31]) &&
+                           (!g_ffOn || std::abs(dmg) * g_ffPct / 100 <= 0)) {
+
+                    auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st);
+                    if (static int nl = 0; nl++ < 20) LOG("multijugador: fuego amigo quitado (marioneta %d, %d)\n", slotTgt, dmg);
+                } else if (atk == yo && slotTgt < 0 && dmg != 0) {
+                    if (static int nl = 0; nl++ < 20) { std::string q; for (int k = 0; k < 7; ++k) { const std::uint32_t per = k == 0 ? rr(0x8012dd30u) : (std::uint32_t(k - 1) < nxM ? rr(0x80768020u + 4u * std::uint32_t(k - 1)) : 0u); std::uint16_t i = 0xffff; if (per >= 0x80000000u && per < 0x80200000u) (void)cpu.read16(per + 2u, i); char b[64]; std::snprintf(b, sizeof b, " [%d %08x %04x %08x]", k, per, i, window->mar_ids_[k].load()); q += b; }
+                        LOG("multijugador: (diag) mi balazo a %d sin marioneta:%s\n", tgt, q.c_str()); }
+                } else if (atk == yo && slotTgt >= 0 && dmg != 0) {
+
+                    double z3[3] = {0, 0, 0}; double d3[3] = {double(codigo), 0, 0};
+                    {
+                        const std::uint32_t pj = rr(0x8012d79cu), tb = (pj >= 0x80000000u && pj < 0x80200000u) ? rr(pj + 0x14u) : 0u;
+                        if (tb >= 0x80000000u && tb < 0x80200000u) { std::uint16_t b1 = 0xffff, b2 = 0xffff; (void)cpu.read16(tb, b1); (void)cpu.read16(tb + 0x42u, b2);
+                            const std::uint32_t pa = (int(b1 & 0x3ffu) == tgt) ? tb + 0x4cu : (int(b2 & 0x3ffu) == tgt) ? tb + 0x5cu : 0u;
+                            if (pa) for (int i = 0; i < 3; ++i) z3[i] = double(std::int32_t(rr(pa + 4u * std::uint32_t(i)))); }
+                        if ((z3[0] != 0 || z3[1] != 0 || z3[2] != 0) && relativoAlBlanco(cpu, slotTgt == 0 ? rr(0x8012dd30u) : (std::uint32_t(slotTgt - 1) < nxM ? rr(0x80768020u + 4u * std::uint32_t(slotTgt - 1)) : 0u), z3)) d3[2] = 1;
+                    }
+                    if (g_miEquipo && g_miEquipo == g_marEquipo[slotTgt] && golpeDirecto(cpu.state().gpr[31]) && g_ffPct < 100) {
+                        const int d2 = (dmg < 0 ? -1 : 1) * std::max(1, std::abs(dmg) * g_ffPct / 100); auto st = cpu.state(); st.gpr[7] = std::uint32_t(d2); cpu.restoreCpuState(st);
+                        LOG("multijugador: fuego amigo al %d%%: %d -> %d\n", g_ffPct, dmg, d2); dmg = d2; }
+                    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendHit(window->mar_ids_[slotTgt].load(), dmg, z3, d3); }
+                    if (slotTgt < 7) { g_marUltDano[slotTgt] = std::abs(dmg); g_marEnviado[slotTgt] += std::abs(dmg); g_marUltCod[slotTgt] = codigo; g_marUltGolpe[slotTgt] = fields; g_marDc04Campo[slotTgt] = fields; }
+                    if (static int nl = 0; nl++ < 40) LOG("multijugador: le di a la marioneta %d (%08x): %d (codigo %d)\n", slotTgt, window->mar_ids_[slotTgt].load(), dmg, codigo);
+                    if (slotTgt >= 1 && !envC("SF3O_EXTRA_DANO_LOCAL")) {
+
+                        auto st = cpu.state(); st.pc = st.gpr[31]; st.next_pc = st.pc + 4; st.branch_delay_slot = false; st.gpr[2] = 0; cpu.restoreCpuState(st);
+                    }
+                }
+            }
+#endif
+
+            if (!injActive && cpu.state().pc == kDbgTrampRet) {
+                auto st = cpu.state(); st.pc = kDbgFrameEnd; st.next_pc = kDbgFrameEnd + 4; st.branch_delay_slot = false; cpu.restoreCpuState(st);
+                LOG("estado: guardado durante la carga de la mision: sigue en el bucle del juego\n");
+            }
+            if (injActive && (cpu.state().pc == kDbgTrampRet || cpu.state().pc == kOnTrampRet || cpu.state().pc == kAvTrampRet || cpu.state().pc == kVxRet || cpu.state().pc == kFrRet || cpu.state().pc == kRcRet)) {
+                const bool wasHit = cpu.state().pc == kOnTrampRet, wasAv = cpu.state().pc == kAvTrampRet, wasVx = cpu.state().pc == kVxRet, wasFr = cpu.state().pc == kFrRet, wasRc = cpu.state().pc == kRcRet;
                 cpu.restoreCpuState(injSaved);
                 injActive = false;
-                if (wasHit) LOG("en linea: golpe aplicado\n"); else LOG("depuracion: mision cargada\n");
-            } else if (std::uint32_t jw = 0; !injActive && cpu.state().pc == kDbgFrameEnd && fields <= g_radar_field + 30 && cpu.read32(kDbgFrameEnd, jw) && jw == 0x0c008a36u) {
+                if (wasRc || wasFr) {}
+                else if (wasVx) {
+                    auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                    auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                    std::uint8_t libre = 0; (void)cpu.read8(kVxDatos + 0x60u, libre);
+                    const std::uint32_t p1 = rr(0x8012d79cu); std::uint16_t ix1 = 0xffff, ixE = 0xfffe; (void)cpu.read16(p1 + 2u, ix1); (void)cpu.read16(g_vxExtra + 2u, ixE);
+                    bool ve = libre != 0, soloYo = true; const std::uint32_t n = rr(0x80122698u);
+                    for (std::uint32_t k = 0; k < n && k < 16u; ++k) { const std::uint32_t e = rr(0x80139380u + 4u * k); if (!okp(e)) { soloYo = false; break; }
+                        const std::uint32_t ty = rr(e + 8u), o48 = rr(e + 0x48u); std::uint16_t ix = 0xffff; if ((ty == 1u || ty == 2u) && okp(o48)) (void)cpu.read16(o48 + 0x14u, ix);
+                        if ((ix & 0x3ffu) == (ixE & 0x3ffu)) { ve = true; break; } if ((ix & 0x3ffu) != (ix1 & 0x3ffu)) soloYo = false; }
+                    if (!ve && n > 0 && soloYo) ve = true;
+                    if (static const bool bandera = envC("SF3O_FIJAR_BANDERA") != nullptr; !bandera) {
+                        const std::uint32_t pq1 = rr(p1 + 0xcu), pqE = rr(g_vxExtra + 0xcu);
+                        if (okp(pq1) && okp(pqE)) {
+                            const std::int32_t ax = std::int32_t(rr(pq1)), ay = std::int32_t(rr(pq1 + 4u)) + 85, az = std::int32_t(rr(pq1 + 8u));
+                            const std::int32_t bx = std::int32_t(rr(pqE)), by = std::int32_t(rr(pqE + 4u)), bz = std::int32_t(rr(pqE + 8u));
+                            ve = window->losJuego(ax, ay, az, bx, by + 30, bz) || window->losJuego(ax, ay, az, bx, by + 85, bz);
+                        }
+                    }
+                    const std::uint32_t f14p = rr(g_vxExtra + 0x14u);
+                    if (okp(f14p)) { const std::uint32_t f = rr(f14p), nf = ve ? (f | 0x400000u) : (f & ~0x400000u); if (nf != f) (void)cpu.write32(f14p, nf); }
+                    if (static int nv = 0; nv++ < 12) LOG("multijugador: el J1 %s al extra %08x (rayo %u, %u choques)\n", ve ? "ve" : "no ve", g_vxExtra, libre, n);
+                }
+                else if (wasAv) { if (static int na = 0; na++ < 20) { std::uint32_t hd = 0; (void)cpu.read32(kAvHandle, hd); LOG("multijugador: aviso de cabeza en mi HUD (mensaje %08x)\n", hd); } }
+                else if (wasHit) LOG("multijugador: golpe aplicado\n"); else LOG("depuracion: mision cargada\n");
+            } else if (std::uint32_t jw = 0; !injActive && cpu.state().pc == kDbgFrameEnd && (fields <= g_radar_field + 30 || envC("SF3N_PRUEBA_GOLPE") != nullptr || window->on_rep_play_.load() || g_mjOn) && cpu.read32(kDbgFrameEnd, jw) && jw == 0x0c008a36u) {
                 const int req = window->takeDebugMission();
                 if (req >= 0 && req < 39) {
                     auto jal = [](std::uint32_t a) { return 0x0c000000u | ((a >> 2) & 0x03ffffffu); };
@@ -2995,6 +6984,233 @@ int main(int argc, char** argv) {
                     injActive = true;
                     LOG("depuracion: cargando la mision %d (antes %d)\n", req, window->debug_cur_mission_.load());
                 }
+#ifdef SF3_MULTIJUGADOR
+
+                else if (std::remove_cvref_t<decltype(*window)>::OnlineHit hd{}; g_mjOn && !envC("SF3O_MJ_GOLPES_MUERTO") && (g_mjYoMuerto || fields < g_mjVivoDesde + 25u) && window->takeOnlineHit(hd)) {
+                    unsigned n = 1; while (window->takeOnlineHit(hd)) ++n;
+                    LOG("MJ: %u golpe(s) tirado(s): estoy muerto o reapareciendo [campo %llu]\n", n, (unsigned long long)fields);
+                }
+                else if (std::remove_cvref_t<decltype(*window)>::OnlineHit h{}; (!g_marMatar.empty() && (h.marioneta = g_marMatar.front(), h.damage = 2000, h.codigo = (fields - g_marUltGolpe[std::clamp(h.marioneta, 0, 6)] < 150u ? g_marUltCod[std::clamp(h.marioneta, 0, 6)] : 17), h.yoMate = fields - g_marUltGolpe[std::clamp(h.marioneta, 0, 6)] < 150u, g_marMatar.erase(g_marMatar.begin()), true)) || window->takeOnlineHit(h)) {
+                    auto jal = [](std::uint32_t a) { return 0x0c000000u | ((a >> 2) & 0x03ffffffu); };
+
+                    std::uint32_t p1 = 0; std::uint16_t idx = 0xffff;
+                    (void)cpu.read32(0x8012d79cu, p1);
+                    if (h.marioneta >= 0) { std::uint32_t nxM = 0; (void)cpu.read32(0x80768000u, nxM); p1 = 0;
+                        if (h.marioneta == 0) (void)cpu.read32(0x8012dd30u, p1); else if (std::uint32_t(h.marioneta - 1) < nxM) (void)cpu.read32(0x80768020u + 4u * std::uint32_t(h.marioneta - 1), p1); }
+                    if (p1 >= 0x80000000u && p1 < 0x80200000u) (void)cpu.read16(p1 + 2, idx);
+                    int atk = -1;
+                    if (h.marioneta >= 0 && h.yoMate) { std::uint32_t pY = 0; std::uint16_t iY = 0xffff; (void)cpu.read32(0x8012d79cu, pY); if (pY >= 0x80000000u && pY < 0x80200000u) (void)cpu.read16(pY + 2u, iY); if (iY != 0xffff) atk = iY; }
+                    if (window->modoMarionetas() && h.shooter && h.marioneta < 0) {
+                        std::uint32_t nxM = 0; (void)cpu.read32(0x80768000u, nxM);
+                        for (int k = 0; k < 7; ++k) if (window->mar_ids_[k].load() == h.shooter) {
+                            std::uint32_t per = 0; if (k == 0) (void)cpu.read32(0x8012dd30u, per); else if (std::uint32_t(k - 1) < nxM) (void)cpu.read32(0x80768020u + 4u * std::uint32_t(k - 1), per);
+                            std::uint16_t ix = 0xffff; if (per >= 0x80000000u && per < 0x80200000u) (void)cpu.read16(per + 2u, ix); if (ix != 0xffff) atk = ix; break; }
+                    }
+                    if (const char* e = envC("SF3O_ATACANTE")) {
+                        atk = std::atoi(e);
+                        if (std::string(e) == "j2") { std::uint32_t p2 = 0; std::uint16_t i2 = 0xffff; (void)cpu.read32(0x8012dd30u, p2); if (p2 >= 0x80000000u && p2 < 0x80200000u) (void)cpu.read16(p2 + 2, i2); atk = std::int16_t(i2); }
+                    }
+                    const bool dmgNeg = h.damage < 0;
+                    if (h.hayP && atk >= 0 && window->modoMarionetas()) {
+                        std::uint32_t pa = 0; (void)cpu.read32(0x80121c00u, pa); std::uint32_t perA = 0; if (pa >= 0x80000000u && pa < 0x80200000u) (void)cpu.read32(pa + 4u * std::uint32_t(atk), perA);
+                        std::uint32_t tb = 0; if (perA >= 0x80000000u && perA < 0x80200000u) (void)cpu.read32(perA + 0x14u, tb);
+                        double pS[3] = {h.p[0], h.p[1], h.p[2]};
+                        if (h.dir[2] >= 0.5) { std::uint32_t pp = 0; if (p1 >= 0x80000000u && p1 < 0x80200000u && cpu.read32(p1 + 0xcu, pp) && pp >= 0x80000000u && pp < 0x80800000u) for (int i = 0; i < 3; ++i) { std::uint32_t v = 0; (void)cpu.read32(pp + 4u * std::uint32_t(i), v); pS[i] += double(std::int32_t(v)); } }
+                        if (static const bool sinCuerpo = envC("SF3O_SANGRE_SIN_CUERPO") != nullptr; !sinCuerpo) sangreAlCuerpo(cpu, p1, pS, h.dir[1] >= 0.5 ? 14.0 : 10.0);
+                        if (tb >= 0x80000000u && tb < 0x80200000u) for (std::uint32_t o : {0x4cu, 0x5cu}) for (int i = 0; i < 3; ++i) (void)cpu.write32(tb + o + 4u * std::uint32_t(i), std::uint32_t(std::int32_t(sf3_lround(pS[i]))));
+                    }
+                    std::uint32_t dmg = std::uint32_t(std::clamp(dmgNeg ? -h.damage : h.damage, 1, 2000));
+                    if (!dmgNeg && h.damage >= 0x7fff && (window->modoMarionetas() || (g_mjOn && h.codigo == 121))) dmg = 0x7fffu;
+
+                    std::uint32_t stats = 0; std::uint16_t armor = 0;
+                    if (idx != 0xffff) (void)cpu.read32(p1 + 0x18u, stats);
+                    if (!(g_mjOn && h.codigo == 121) && !(window->modoMarionetas() && atk >= 0) && stats >= 0x80000000u && stats < 0x80200000u && cpu.read16(stats + 6u, armor) && std::int16_t(armor) > 0) {
+                        const int a = std::int16_t(armor), take = std::min<int>(a, int(dmg));
+                        (void)cpu.write16(stats + 6u, std::uint16_t(a - take));
+                        dmg -= std::uint32_t(take);
+                    }
+                    if (g_mjOn && (h.codigo == 16 || h.codigo == 121) && h.hayP && idx != 0xffff && p1 >= 0x80000000u && p1 < 0x80200000u && envC("SF3O_MJ_CUCHILLO_SANGRE")) {
+
+                        std::uint32_t pp = 0, stv = 0; (void)cpu.read32(p1 + 0xcu, pp); (void)cpu.read32(p1 + 0x18u, stv);
+                        if (pp >= 0x80000000u && pp < 0x80200000u && stv >= 0x80000000u && stv < 0x80200000u) {
+                            double pS[3]; for (int i = 0; i < 3; ++i) { std::uint32_t v = 0; (void)cpu.read32(pp + 4u * std::uint32_t(i), v); pS[i] = double(std::int32_t(v)); }
+                            const double base[3] = {pS[0], pS[1], pS[2]};
+                            pS[1] -= envC("SF3O_MJ_CUCHILLO_ALTO") ? std::atof(envC("SF3O_MJ_CUCHILLO_ALTO")) : 60.0;
+                            sangreAlCuerpo(cpu, p1, pS, 0.0);
+                            double dir[3] = {0.0, 0.0, -100.0};
+                            { std::lock_guard<std::recursive_mutex> lk(online::mtx()); const auto& R = online::net().remotes(); auto it = R.find(h.shooter);
+                              if (it != R.end() && it->second.parts.size() >= 12u) { const double a[3] = {double(it->second.parts[9]), -double(it->second.parts[10]), double(it->second.parts[11])};
+                                  const double v[3] = {base[0] - a[0], 0.0, base[2] - a[2]}; const double n = std::max(1.0, std::hypot(v[0], v[2])); dir[0] = v[0] / n * 100.0; dir[2] = v[2] / n * 100.0; } }
+                            if (envC("SF3O_MJ_HERIDAS_J1")) { std::uint8_t b36 = 0; (void)cpu.read8(p1 + 36u, b36); if (!(b36 & 0x80u)) { (void)cpu.write8(p1 + 36u, std::uint8_t(b36 | 0x80u)); LOG("MJ: (prueba) heridas en mi J1: +36 %02x -> %02x\n", b36, b36 | 0x80u); } }
+                            std::uint32_t sl = bios.gameCall(0x8008a0e8u, nullptr, 0, pilaJuego(cpu, 0x200u), false);
+                            if (sl >= 0x80000000u && sl < 0x80200000u) {
+                                std::uint16_t st2 = 0; std::uint8_t cls = 0; (void)cpu.read16(stv + 2u, st2); (void)cpu.read8(p1 + 38u, cls);
+                                const std::uint32_t tipo = 7u + (std::uint32_t(std::rand()) & 3u);
+                                std::uint32_t w1c = 0; (void)cpu.read32(sl + 0x1cu, w1c);
+                                w1c = (w1c & 0xffe1ffffu) | (tipo << 17); w1c = (w1c & 0xffffff00u) | 4u; w1c = (w1c & 0xfffeffffu) | (cls != 2u ? 0x10000u : 0u);
+                                (void)cpu.write32(sl + 0x18u, std::uint32_t(std::int32_t(std::int16_t(st2))));
+                                (void)cpu.write16(sl + 0x10u, idx);
+                                (void)cpu.write32(sl + 0x1cu, w1c);
+                                (void)cpu.write16(sl + 0x16u, 0xffffu); (void)cpu.write16(sl + 0x14u, 0xffffu);
+                                (void)cpu.write16(sl + 0x12u, std::uint16_t(std::min<std::uint32_t>(dmg, 0x7fffu)));
+                                (void)cpu.write32(sl + 0x0u, std::uint32_t(std::int32_t(sf3_lround(pS[0])))); (void)cpu.write32(sl + 0x4u, std::uint32_t(std::int32_t(sf3_lround(pS[2])))); (void)cpu.write16(sl + 0x8u, std::uint16_t(std::int16_t(sf3_lround(pS[1]))));
+                                for (int i = 0; i < 3; ++i) (void)cpu.write16(sl + 0xau + 2u * std::uint32_t(i), std::uint16_t(std::int16_t(sf3_lround(dir[i]))));
+                                LOG("MJ: sangre de la cuchillada (clase %u): efecto %08x tipo %u en %.0f %.0f %.0f dir %.0f %.0f %.0f\n", unsigned(cls), sl, tipo, pS[0], pS[1], pS[2], dir[0], dir[1], dir[2]);
+                            } else LOG("MJ: sangre de la cuchillada: sin hueco de efecto (%08x)\n", sl);
+                        }
+                    }
+
+                    if (g_mjOn && h.rayo && idx != 0xffff && p1 >= 0x80000000u && p1 < 0x80200000u && !envC("SF3O_MJ_SIN_IMPACTO")) {
+                        std::uint32_t pp = 0; (void)cpu.read32(p1 + 0xcu, pp);
+                        if (pp >= 0x80000000u && pp < 0x80200000u) {
+                            double C[3]; for (int i = 0; i < 3; ++i) { std::uint32_t v = 0; (void)cpu.read32(pp + 4u * std::uint32_t(i), v); C[i] = double(std::int32_t(v)); }
+                            C[1] = -(C[1] + 66.0);
+                            const double* d = h.dir; const double tt = (C[0] - h.o[0]) * d[0] + (C[1] - h.o[1]) * d[1] + (C[2] - h.o[2]) * d[2];
+                            double P[3] = {h.o[0] + d[0] * tt, h.o[1] + d[1] * tt, h.o[2] + d[2] * tt};
+                            double q[3] = {P[0] - C[0], P[1] - C[1], P[2] - C[2]}; const double ql = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+                            if (ql > 20.0) for (int i = 0; i < 3; ++i) P[i] = C[i] + q[i] * 20.0 / ql;
+                            for (int i = 0; i < 3; ++i) P[i] -= d[i] * 12.0;
+                            const std::uint32_t sp = pilaJuego(cpu, 0x300u), pt = sp + 0x200u, dv = sp + 0x210u;
+                            const std::int32_t gp[3] = {std::int32_t(sf3_lround(P[0])), std::int32_t(sf3_lround(-P[1])), std::int32_t(sf3_lround(P[2]))};
+                            const std::int32_t gd[3] = {std::int32_t(sf3_lround(d[0] * 4096.0)), std::int32_t(sf3_lround(-d[1] * 4096.0)), std::int32_t(sf3_lround(d[2] * 4096.0))};
+                            for (int i = 0; i < 3; ++i) { (void)cpu.write32(pt + 4u * std::uint32_t(i), std::uint32_t(gp[i])); (void)cpu.write32(dv + 4u * std::uint32_t(i), std::uint32_t(gd[i])); }
+                            (void)cpu.write32(pt + 12u, 0u); (void)cpu.write32(dv + 12u, 0u);
+                            const std::uint32_t a4[4] = {std::uint32_t(std::int32_t(std::int16_t(idx))), 0xffffffffu, pt, dv};
+                            (void)bios.gameCall(envC("SF3O_MJ_IMPACTO_1J") ? 0x80072048u : 0x80071c64u, a4, 4, sp, false);
+                            if (!envC("SF3O_MJ_IMPACTO_SIN_SONIDO")) { const std::uint32_t s4[4] = {2u, 19u + (std::uint32_t(std::rand()) & 3u), 0u, pt}; (void)bios.gameCall(0x8008fa58u, s4, 4, sp, false); }
+                            if (static const bool il = envC("SF3O_MJ_IMPACTO_DIAG") != nullptr; il) LOG("MJ impacto en mi: en %d %d %d dir %d %d %d [campo %llu]\n", gp[0], gp[1], gp[2], gd[0], gd[1], gd[2], (unsigned long long)fields);
+                        }
+                    }                    if (g_mjOn && h.codigo == 121 && idx != 0xffff && !envC("SF3O_MJ_CUCHILLO_SIN_SONIDO")) { std::uint32_t a[4] = {1u, 11u, 0u, 0u}; (void)bios.gameCall(0x8008fa58u, a, 4, pilaJuego(cpu, 0x200u), false); }
+
+                    if (g_mjOn && h.rayo && h.codigo == 0x12 && idx != 0xffff && !envC("SF3O_MJ_SIN_EMPUJON")) {
+                        const std::int32_t pe[3] = {std::int32_t(sf3_lround(h.o[0])), std::int32_t(sf3_lround(-h.o[1])), std::int32_t(sf3_lround(h.o[2]))};
+                        for (int i = 0; i < 3; ++i) (void)cpu.write32(0x801227acu + 4u * std::uint32_t(i), std::uint32_t(pe[i]));
+                        if (static int ne = 0; ne++ < 20) LOG("MJ: golpe con empujon (codigo 18) desde %d %d %d\n", pe[0], pe[1], pe[2]);
+                    }
+                    const std::uint32_t code[] = {
+                        0x27bdffd8u, 0xafbf0024u,
+                        0x24080000u | std::uint32_t(h.codigo > 0 && h.codigo < 256 ? h.codigo : 17), 0xafa80010u,
+                        0xafa00014u, 0xafa00018u, 0xafa0001cu,
+                        0x24040000u | (std::uint32_t(atk) & 0xffffu), 0x24050000u | (std::uint32_t(atk) & 0xffffu),
+                        0x24060000u | std::uint32_t(idx),
+                        jal(0x8008dc04u), 0x24070000u | ((dmgNeg ? 0u - dmg : dmg) & 0xffffu),
+                        0x8fbf0024u, 0x27bd0028u, 0x03e00008u, 0u,
+                        0u};
+                    static_assert(std::size(code) == 17);
+                    for (std::size_t k = 0; k < std::size(code); ++k) (void)cpu.write32(kOnTramp + 4 * std::uint32_t(k), code[k]);
+                    if (idx == 0xffff) { LOG("multijugador: golpe no aplicado (sin jugador)\n"); } else {
+                    injSaved = cpu.state();
+                    auto st = cpu.state();
+                    st.pc = kOnTramp; st.next_pc = kOnTramp + 4; st.branch_delay_slot = false; st.gpr[31] = kOnTrampRet;
+                    cpu.restoreCpuState(st);
+                    injActive = true;
+                    LOG("multijugador: golpe de %u (yo %u, atacante %d)\n", dmg, unsigned(idx), atk);
+                    if (g_mjOn && h.rayo && h.arma == 17 && h.marioneta < 0) { g_mjEmpujaEn = fields + 2u; for (int i = 0; i < 3; ++i) g_mjEmpujaDe[i] = h.o[i]; }
+                    }
+                }
+
+                else if (!g_recogQuitar.empty() && window->modoMarionetas() && window->on_rep_play_.load()) {
+                    auto rr = [&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; };
+                    auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                    auto jal = [](std::uint32_t a) { return 0x0c000000u | ((a >> 2) & 0x03ffffffu); };
+                    const auto [tipo, ob] = g_recogQuitar.front(); g_recogQuitar.erase(g_recogQuitar.begin());
+                    std::uint32_t fn = 0, a0 = 0, a1 = 0; const char* que = "?";
+                    const std::uint32_t nObj = rr(0x801222b4u), tObj = rr(0x80121bfcu), tPer = rr(0x80121c00u);
+                    if ((tipo == 1 || tipo == 2) && ob >= 0 && std::uint32_t(ob) < nObj && okp(tObj) && okp(tPer)) {
+                        const std::uint32_t inst = rr(tPer + 4u * std::uint32_t(ob)); std::uint16_t i2 = 0xffff; std::uint8_t b0 = 0;
+                        if (okp(inst)) { (void)cpu.read16(inst + 2u, i2); (void)cpu.read8(inst, b0); }
+                        if (!okp(inst) || i2 != std::uint16_t(ob)) que = "sin instancia";
+                        else if (b0 & 0x20u) que = "ya quitado";
+                        else if (tipo == 1) { fn = 0x800ae4dcu; a0 = inst; a1 = 0x47u; que = "objeto del mapa";
+
+                            const std::uint32_t cl = rr(tObj + std::uint32_t(ob) * 76u), tt = rr(0x801222ecu);
+                            if (okp(tt)) { const std::uint32_t q = rr(tt + cl * 20u + 4u); std::uint8_t f = 0; if (okp(q)) (void)cpu.read8(q, f);
+                                if (f) if (const std::uint32_t m8 = rr(inst + 8u); okp(m8)) { std::uint8_t v = 0; (void)cpu.read8(m8 + 8u, v); (void)cpu.write8(m8 + 8u, std::uint8_t(v | 8u)); } } }
+                        else { std::uint8_t ty = 0; (void)cpu.read8(tObj + std::uint32_t(ob) * 76u + 0x2au, ty); fn = 0x800ae458u; a0 = inst; a1 = ty; que = "objeto usado"; }
+                    } else if (tipo == 3 && ob >= 0 && ob < 30) {
+                        const std::uint32_t sl = 0x80132af8u + 4u * std::uint32_t(ob);
+                        if (std::int32_t(rr(sl)) < 0) que = "hueco ya vacio";
+                        else { (void)cpu.write32(sl, 0xffffffffu); fn = 0x80012e84u; a0 = 0x80123660u; a1 = rr(0x80132a80u + 4u * std::uint32_t(ob)); que = "arma soltada"; if (!okp(a1)) fn = 0; }
+                    }
+                    LOG("multijugador: otro jugador recogio %d/%d: %s%s\n", tipo, ob, que, fn ? " (quitado)" : "");
+                    if (fn) {
+                        const std::uint32_t code[] = { 0x27bdffe0u, 0xafbf001cu, 0x3c040000u | (a0 >> 16), 0x34840000u | (a0 & 0xffffu), 0x3c050000u | (a1 >> 16), 0x34a50000u | (a1 & 0xffffu),
+                            jal(fn), 0u, 0x8fbf001cu, 0x27bd0020u, 0x03e00008u, 0u };
+                        static_assert(std::size(code) == 12);
+                        for (std::size_t k = 0; k < std::size(code); ++k) (void)cpu.write32(kRcTramp + 4u * std::uint32_t(k), code[k]);
+                        (void)cpu.write32(kRcRet, 0u);
+                        injSaved = cpu.state();
+                        auto st = cpu.state(); st.pc = kRcTramp; st.next_pc = kRcTramp + 4; st.branch_delay_slot = false; st.gpr[31] = kRcRet;
+                        cpu.restoreCpuState(st); injActive = true;
+                    }
+                }
+                else if (!g_fraseCola.empty() && window->modoMarionetas() && window->on_rep_play_.load()) {
+
+                    const int id = g_fraseCola.front(); g_fraseCola.erase(g_fraseCola.begin());
+                    const std::uint32_t code[] = { 0x27bdffe0u, 0xafbf001cu, 0x24080050u, 0xafa80010u, 0x24040000u | std::uint32_t(id & 0x7fff), 0x00002821u, 0x00003021u, 0x00003821u,
+                                                   0x0c000000u | ((0x80090408u >> 2) & 0x03ffffffu), 0u, 0x8fbf001cu, 0x27bd0020u, 0x03e00008u, 0u, 0u };
+                    for (std::size_t k = 0; k < std::size(code); ++k) (void)cpu.write32(kFrTramp + 4u * std::uint32_t(k), code[k]);
+                    injSaved = cpu.state();
+                    auto st = cpu.state();
+                    st.pc = kFrTramp; st.next_pc = kFrTramp + 4; st.branch_delay_slot = false; st.gpr[31] = kFrRet;
+                    cpu.restoreCpuState(st);
+                    injActive = true; g_fraseUlt = fields;
+                    LOG("multijugador: frase %d\n", id);
+                }
+                else if (std::uint32_t nxV = 0; window->modoMarionetas() && window->on_rep_play_.load() && cpu.read32(0x80768000u, nxV) && nxV > 0u && nxV <= 6u && !envC("SF3O_SIN_VISTA_EXTRAS") &&
+                         !(g_marAvisoCampo && fields - g_marAvisoCampo < 20u && fields - g_marAvisoInj >= 3u && (fields & 1u))) {
+
+                    auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                    auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                    g_vxTurno = (g_vxTurno + 1) % int(nxV);
+                    const std::uint32_t pe = rr(0x80768020u + 4u * std::uint32_t(g_vxTurno)), p1 = rr(0x8012d79cu), bl1 = okp(p1) ? rr(p1 + 0x20u) : 0u;
+                    const std::uint32_t c0 = okp(bl1) ? rr(bl1 + 0xf8u) : 0u, c1 = okp(c0) ? rr(c0) : 0u, cam = okp(c1) ? rr(c1) : 0u;
+                    const std::uint32_t m8 = okp(pe) ? rr(pe + 8u) : 0u, m18 = okp(m8) ? rr(m8 + 0x18u) : 0u, mv = okp(m18) ? rr(m18) : 0u;
+                    if (okp(pe) && okp(cam) && okp(mv)) {
+                        g_vxExtra = pe;
+                        const std::uint32_t o = kVxDatos + 0x40u, t = kVxDatos + 0x50u;
+                        (void)cpu.write32(o, rr(cam + 0x14u)); (void)cpu.write32(o + 4u, 0u - rr(cam + 0x18u)); (void)cpu.write32(o + 8u, rr(cam + 0x1cu)); (void)cpu.write32(o + 12u, 0u);
+                        (void)cpu.write32(t, rr(mv + 0x14u)); (void)cpu.write32(t + 4u, 0u - rr(mv + 0x18u) - 8u); (void)cpu.write32(t + 8u, rr(mv + 0x1cu)); (void)cpu.write32(t + 12u, 0u);
+                        for (std::uint32_t k = 0; k < 0x34u; k += 4u) (void)cpu.write32(kVxDatos + k, 0u);
+                        (void)cpu.write32(kVxDatos + 0u, o); (void)cpu.write32(kVxDatos + 4u, t); (void)cpu.write32(kVxDatos + 0x1cu, kVxDatos + 0x60u); (void)cpu.write32(kVxDatos + 0x60u, 0u);
+                        const std::uint32_t code[] = { 0x27bdffe0u, 0xafbf001cu, 0x3c040000u | (kVxDatos >> 16), 0x34840000u | (kVxDatos & 0xffffu), 0x0c000000u | ((0x80058608u >> 2) & 0x03ffffffu), 0u,
+                                                       0x8fbf001cu, 0x27bd0020u, 0x03e00008u, 0u, 0u, 0u };
+                        for (std::size_t k = 0; k < std::size(code); ++k) (void)cpu.write32(kVxTramp + 4u * std::uint32_t(k), code[k]);
+                        injSaved = cpu.state();
+                        auto st = cpu.state();
+                        st.pc = kVxTramp; st.next_pc = kVxTramp + 4; st.branch_delay_slot = false; st.gpr[31] = kVxRet;
+                        cpu.restoreCpuState(st);
+                        injActive = true;
+                    }
+                }
+                else if (static const bool sinAv = envC("SF3O_SIN_AVISO_CABEZA") != nullptr; window->modoMarionetas() && g_marAvisoCampo && fields - g_marAvisoCampo < 20u && fields - g_marAvisoInj >= 3u && !sinAv) {
+                    auto rr = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                    const std::uint32_t yoP = rr(0x8012d79cu), bl = (yoP >= 0x80000000u && yoP < 0x80200000u) ? rr(yoP + 0x20u) : 0u, hud = (bl >= 0x80000000u && bl < 0x80200000u) ? rr(bl + 0xf0u) : 0u, txt = rr(0x8013c368u);
+                    const std::uint32_t per = g_marAvisoAncla;
+                    if (per != g_marAvisoAnclaUlt) { (void)cpu.write32(kAvHandle, 0xffffffffu); g_marAvisoAnclaUlt = per; }
+                    if (per >= 0x80000000u && per < 0x80800000u && hud >= 0x80000000u && hud < 0x80200000u && txt >= 0x80000000u && txt < 0x80200000u) {
+                        auto jal = [](std::uint32_t a) { return 0x0c000000u | ((a >> 2) & 0x03ffffffu); };
+                        auto hi = [](std::uint32_t v) { return v >> 16; }; auto lo = [](std::uint32_t v) { return v & 0xffffu; };
+
+                        const std::uint32_t code[] = {
+                            0x27bdffe0u, 0xafbf001cu, 0x3c088000u, 0x8d040000u | lo(kAvHandle), 0x2409ffffu, 0x10890000u | (19u - 6u), 0u,
+                            0x3c050000u | hi(per), 0x34a50000u | lo(per), jal(0x800a9e44u), 0u, 0x10400000u | (19u - 12u), 0u,
+                            0x3c088000u, 0x8d040000u | lo(kAvHandle), jal(0x800aa4f4u), 0x24050008u, 0x10000000u | (29u - 18u), 0u,
+                            0x3c040000u | hi(hud), 0x34840000u | lo(hud), 0x3c050000u | hi(per), 0x34a50000u | lo(per), 0x3c060000u | hi(txt), 0x34c60000u | lo(txt), jal(0x80063900u), 0x24070008u,
+                            0x3c088000u, 0xad020000u | lo(kAvHandle),
+                            0x8fbf001cu, 0x27bd0020u, 0x03e00008u};
+                        static_assert(std::size(code) == 32);
+                        for (std::size_t k = 0; k < std::size(code); ++k) (void)cpu.write32(kAvTramp + 4u * std::uint32_t(k), code[k]);
+                        (void)cpu.write32(kAvTramp + 4u * 32u, 0u); (void)cpu.write32(kAvTrampRet, 0u);
+                        injSaved = cpu.state();
+                        auto st = cpu.state();
+                        st.pc = kAvTramp; st.next_pc = kAvTramp + 4; st.branch_delay_slot = false; st.gpr[31] = kAvTrampRet;
+                        cpu.restoreCpuState(st);
+                        injActive = true;
+                        g_marAvisoInj = fields;
+                    }
+                }
+#endif
             }
         }
 
@@ -3007,9 +7223,9 @@ int main(int argc, char** argv) {
         }
         if (window && pcHot && g_camupd_in && cpu.state().pc == g_camupd_in && g_cam_C && fields > g_radar_field + 30) {
             std::uint32_t cur = 0; (void)cpu.read32(g_cam_C + 0x8ecu, cur); window->camFreeSync(std::int32_t(cur), false);
-            if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) LOG("CAMSINRADAR campo %llu radar %llu\n", (unsigned long long)fields, (unsigned long long)g_radar_field);
+            if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) LOG("CAMSINRADAR campo %llu radar %llu\n", (unsigned long long)fields, (unsigned long long)g_radar_field);
         }
-        if (window && pcHot && g_camupd_in && cpu.state().pc == g_camupd_in && g_cam_C && fields <= g_radar_field + 30) {
+        if (window && pcHot && g_camupd_in && cpu.state().pc == g_camupd_in && g_cam_C && fields <= g_radar_field + 30 && !g_np.on) {
 
             const std::uint32_t camObj = cpu.state().gpr[4];
             std::uint32_t follow = 0, script = 1, cur = 0;
@@ -3028,7 +7244,7 @@ int main(int argc, char** argv) {
                 if (fields - notFollowingSince == 401 || (fields - notFollowingSince) % 3000 == 0) LOG("camara libre: plano especial de mas de 8 s con el jugador en control (guion %08x banderas %08x): se ignora\n", script, sflags);
                 following = true;
             }
-            if (static const bool fl = std::getenv("SF3N_FREELOG") != nullptr; fl) LOG("CAMOBJ %08x sigue %08x guion %08x banderas %08x campo %llu\n", camObj, follow, script, sflags, (unsigned long long)fields);
+            if (static const bool fl = envC("SF3N_FREELOG") != nullptr; fl) LOG("CAMOBJ %08x sigue %08x guion %08x banderas %08x campo %llu\n", camObj, follow, script, sflags, (unsigned long long)fields);
             std::int32_t yaw = 0;
             window->setCamFollowing(following);
             if (!replaying && following && window->camFreeYaw(yaw)) {
@@ -3038,7 +7254,7 @@ int main(int argc, char** argv) {
                 if (recCur.valid) { recCur.log.push_back('Y'); recPut32(recCur.log, o); recPut32(recCur.log, std::uint32_t(yaw)); }
             } else if (!replaying) window->camFreeSync(std::int32_t(cur), following);
         }
-        if (window && pcHot && (g_cam_step_a || g_cam_step_b) && (cpu.state().pc == g_cam_step_a || cpu.state().pc == g_cam_step_b)) {
+        if (window && pcHot && (g_cam_step_a || g_cam_step_b) && (cpu.state().pc == g_cam_step_a || cpu.state().pc == g_cam_step_b) && !g_np.on) {
             const std::uint32_t obj = cpu.state().gpr[17];
             if (g_cam_C && (obj == g_cam_C + 0x510u || obj == g_cam_C + 0x3ccu) && fields <= g_radar_field + 6 && window->cameraFirm()) {
                 std::uint32_t type = 0; (void)cpu.read32(obj + 8, type);
@@ -3051,11 +7267,23 @@ int main(int argc, char** argv) {
                 }
             }
         }
+#ifdef SF3_MULTIJUGADOR
+
+        if (window && pcHot && !g_np.on && g_cam_C && (cpu.state().pc == 0x80031f2cu || cpu.state().pc == 0x80031f78u || (g_cam_dir && cpu.state().pc == g_cam_dir))) {
+            const auto& g = cpu.state().gpr; std::int32_t ojo[3], pto[3]; static const bool no = envC("SF3O_ESPECT_SIN_JUEGO") != nullptr;
+            const bool dir = cpu.state().pc == g_cam_dir; std::uint32_t C = 0; if (dir) C = g[6]; else (void)cpu.read32(g[4] + 0xa4u, C);
+            if (!no && C == g_cam_C && window->espectOjo(ojo, pto)) {
+                const std::uint32_t a = dir ? g[29] + 0x10u : C + (cpu.state().pc == 0x80031f2cu ? 0x51cu : 0x54cu);
+                for (std::uint32_t k = 0; k < 3; ++k) { (void)cpu.write32(a + 4u * k, std::uint32_t(ojo[k])); if (dir) (void)cpu.write32(g[29] + 0x20u + 4u * k, std::uint32_t(pto[k])); }
+                if (static int n = 0; n++ < 3) LOG("multijugador: espectador: el juego mira desde %d %d %d hacia %d %d %d [campo %llu]\n", ojo[0], ojo[1], ojo[2], pto[0], pto[1], pto[2], (unsigned long long)fields);
+            }
+        }
+#endif
         if (window && pcHot && g_cam_dir && cpu.state().pc == g_cam_dir) {
-            const auto& g = cpu.state().gpr;
+const auto& g = cpu.state().gpr;
             if (g_cam_C != g[6]) window->setCamStruct(g[6]);
             g_cam_C = g[6];
-            if (static const bool cl = std::getenv("SF3N_CAMLOG") != nullptr; cl) {
+            if (static const bool cl = envC("SF3N_CAMLOG") != nullptr; cl) {
                 std::uint32_t tw[3]{}, ew[3]{}, pl = 0, hd = 0, px = 0, pz = 0;
                 for (int k = 0; k < 3; ++k) { (void)cpu.read32(g[29] + 0x20 + 4 * k, tw[k]); (void)cpu.read32(g[29] + 0x10 + 4 * k, ew[k]); }
                 (void)cpu.read32(g_prof->player_pointer, pl);
@@ -3070,11 +7298,11 @@ int main(int argc, char** argv) {
             std::uint32_t tw[3]{}, ew[3]{}, player = 0, ay = 0, ap = 0;
             for (int k = 0; k < 3; ++k) { (void)cpu.read32(g[29] + 0x20 + 4 * k, tw[k]); (void)cpu.read32(g[29] + 0x10 + 4 * k, ew[k]); }
 
-            static std::uint32_t camOther = 0; static std::uint64_t camOtherField = 0, camMinField = 0; static std::uint32_t camMin = 0;
-            if (camMin == 0 || g[6] <= camMin || fields > camMinField + 120) { if (camMin && g[6] != camMin && g[6] < camMin) { camOther = camMin; camOtherField = fields; } camMin = g[6]; camMinField = fields; }
-            else if (g[6] != camMin) { camOther = g[6]; camOtherField = fields; }
+            static std::uint64_t camOtherField = 0, camMinField = 0; static std::uint32_t camMin = 0;
+            if (camMin == 0 || g[6] <= camMin || fields > camMinField + 120) { if (camMin && g[6] != camMin && g[6] < camMin) { camOtherField = fields; } camMin = g[6]; camMinField = fields; }
+            else if (g[6] != camMin) { camOtherField = fields; }
             if (g[6] == camMin) camMinField = fields;
-            static const bool camVieja = std::getenv("SF3N_CAM_2J_VIEJA") != nullptr;
+            static const bool camVieja = envC("SF3N_CAM_2J_VIEJA") != nullptr;
             const bool otraCamara = !camVieja && g[6] != camMin && fields <= camOtherField + 2;
             (void)cpu.read32(g_prof->player_pointer, player);
             if ((player >> 24) == 0x80u) { (void)cpu.read32(player + 0x220, ay); (void)cpu.read32(player + 0x224, ap); }
@@ -3084,8 +7312,8 @@ int main(int argc, char** argv) {
                 if (dx * dx + dz * dz > 1.0) window->setViewYaw(std::atan2(dx, dz) * 4096.0 / 6.283185307179586);
             }
 
-            static const bool camJuego = std::getenv("SF3N_CAM_JUEGO") != nullptr;
-            if (otraCamara) {
+            static const bool camJuego = envC("SF3N_CAM_JUEGO") != nullptr;
+            if (otraCamara || g_np.on) {
 
             } else if (!camJuego && (player >> 24) == 0x80u && fields - g_aim_path_field <= 6) {
                 const double dx = double(std::int32_t(tw[0]) - std::int32_t(ew[0])), dy = double(std::int32_t(tw[1]) - std::int32_t(ew[1])), dz = double(std::int32_t(tw[2]) - std::int32_t(ew[2]));
@@ -3095,7 +7323,7 @@ int main(int argc, char** argv) {
                     const double n[3] = {std::cos(pit) * std::sin(yaw), std::sin(pit), std::cos(pit) * std::cos(yaw)};
 
                     const double LL = std::max(L, 4096.0);
-                    for (int k = 0; k < 3; ++k) (void)cpu.write32(g[29] + 0x20 + 4 * k, std::uint32_t(std::int32_t(std::lround(double(std::int32_t(ew[std::size_t(k)])) + LL * n[k]))));
+                    for (int k = 0; k < 3; ++k) (void)cpu.write32(g[29] + 0x20 + 4 * k, std::uint32_t(std::int32_t(sf3_lround(double(std::int32_t(ew[std::size_t(k)])) + LL * n[k]))));
                 }
             } else if (double pitch = 0; !camJuego && window->camFreePitch(pitch) && pitch != 0.0) {
 
@@ -3106,19 +7334,19 @@ int main(int argc, char** argv) {
                     window->setFreeViewElev(el * 4096.0 / 6.283185307179586);
                     const double n[3] = {std::cos(el) * std::sin(yw), -std::sin(el), std::cos(el) * std::cos(yw)};
                     const double LL = std::max(L, 4096.0);
-                    for (int k = 0; k < 3; ++k) (void)cpu.write32(g[29] + 0x20 + 4 * k, std::uint32_t(std::int32_t(std::lround(double(std::int32_t(ew[std::size_t(k)])) + LL * n[k]))));
+                    for (int k = 0; k < 3; ++k) (void)cpu.write32(g[29] + 0x20 + 4 * k, std::uint32_t(std::int32_t(sf3_lround(double(std::int32_t(ew[std::size_t(k)])) + LL * n[k]))));
                 }
             }
-            if (static const bool cl = std::getenv("SF3N_CAMLOG") != nullptr; cl) {
+            if (static const bool cl = envC("SF3N_CAMLOG") != nullptr; cl) {
                 const double dx = double(std::int32_t(tw[0]) - std::int32_t(ew[0])), dy = double(std::int32_t(tw[1]) - std::int32_t(ew[1])), dz = double(std::int32_t(tw[2]) - std::int32_t(ew[2]));
                 LOG("CAM t=%.2f ojo %d %d %d punto %d %d %d dir %.0f %.0f %.0f yawdir %.1f pitchdir %.1f apuntado %d %d s0=%08x\n", double(fields) / 50.0,
                     std::int32_t(ew[0]), std::int32_t(ew[1]), std::int32_t(ew[2]), std::int32_t(tw[0]), std::int32_t(tw[1]), std::int32_t(tw[2]), dx, dy, dz,
                     std::atan2(dx, dz) * 4096.0 / 6.283185307, std::atan2(dy, std::hypot(dx, dz)) * 4096.0 / 6.283185307, std::int32_t(ay), std::int32_t(ap), g[16]);
             }
         }
-        if (window && pcHot && (cpu.state().pc == g_prof->aim_delta_aiming || cpu.state().pc == g_prof->aim_delta_walking)) {
+        if (window && pcHot && (cpu.state().pc == g_prof->aim_delta_aiming || cpu.state().pc == g_prof->aim_delta_walking) && !g_np.on) {
 
-            static const bool lateralApunta = std::getenv("SF3N_LATERAL_APUNTA") != nullptr;
+            static const bool lateralApunta = envC("SF3N_LATERAL_APUNTA") != nullptr;
             const bool aimPath = cpu.state().pc == g_prof->aim_delta_aiming && (lateralApunta || (g_pad_pressed & 0x0400u) || !(g_pad_pressed & 0x0300u));
             std::uint32_t insn = 0, player = 0;
             const auto& g = cpu.state().gpr;
@@ -3134,7 +7362,7 @@ int main(int argc, char** argv) {
                             std::uint32_t hd = 0; if (cpu.read32(player + 0x220, hd)) (void)cpu.write32(player + 0x220, std::uint32_t(std::int32_t(hd) + turn));
                         }
                         if (aimPath) g_aim_path_field = fields;
-                        if (static const bool al = std::getenv("SF3N_AIMLOG") != nullptr; al && (dyaw || dpitch)) LOG("AIMREP campo %llu dyaw %d dpitch %d camino %s\n", (unsigned long long)fields, dyaw, dpitch, aimPath ? "apuntar" : "andar");
+                        if (static const bool al = envC("SF3N_AIMLOG") != nullptr; al && (dyaw || dpitch)) LOG("AIMREP campo %llu dyaw %d dpitch %d camino %s\n", (unsigned long long)fields, dyaw, dpitch, aimPath ? "apuntar" : "andar");
                     }
                 } else {
                     window->takeAim(aimPath, dyaw, dpitch);
@@ -3155,7 +7383,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        static const bool gteProf = std::getenv("SF3N_GTEPROF") != nullptr;
+        static const bool gteProf = envC("SF3N_GTEPROF") != nullptr;
         static std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint64_t> gteHot;
         if (dbgEnv && gteProf) {
             std::uint32_t insn = 0;
@@ -3185,10 +7413,10 @@ int main(int argc, char** argv) {
             if (fpc && (fpc == g_fx_overlay_rtps_all[0] || fpc == g_fx_overlay_rtps_all[1] || fpc == g_fx_overlay_rtps_all[2] || fpc == g_fx_overlay_rtps_all[3])) fxHook = true;
             else if (fpc == P.actor_rtpt || fpc == P.actor_rtpt_x) fxHook = fxRtpt = fxActor = true;
             else {
-                static const bool noRtp4 = std::getenv("SF3N_SIN_RTP4") != nullptr;
+                static const bool noRtp4 = envC("SF3N_SIN_RTP4") != nullptr;
                 for (auto a : P.fx_rtps) if (a && fpc == a && !(noRtp4 && a == P.fx_rtps[6])) { fxHook = true; break; }
 
-                if (static const bool sinPart = std::getenv("SF3N_SIN_PARTICULAS") != nullptr; !fxHook && !sinPart && fpc == 0x8007851cu) fxHook = true;
+                if (static const bool sinPart = envC("SF3N_SIN_PARTICULAS") != nullptr; !fxHook && !sinPart && fpc == 0x8007851cu) fxHook = true;
                 if (!fxHook) for (auto a : P.fx_rtpt) if (a && fpc == a && !(noRtp4 && a == P.fx_rtpt[4])) { fxHook = fxRtpt = true; break; }
             }
             if (fxHook) {
@@ -3197,7 +7425,7 @@ int main(int argc, char** argv) {
                 fxCtl = cpu.state().gte.control; fxIn = cpu.state().gte.data; fxRa = cpu.state().gpr[31];
             }
         }
-        if (dbgEnv) if (static const bool cc = std::getenv("SF3N_CDCALLER") != nullptr || std::getenv("SF3N_VOZLOG") != nullptr; dbgEnv && cc) {
+        if (dbgEnv) if (static const bool cc = envC("SF3N_CDCALLER") != nullptr || envC("SF3N_VOZLOG") != nullptr; dbgEnv && cc) {
             const auto& g = cpu.state().gpr;
             sf::psx::g_dbg_pc = cpu.state().pc; sf::psx::g_dbg_ra = g[31];
             for (int k = 0; k < 4; ++k) { sf::psx::g_dbg_regs[k] = g[4 + k]; sf::psx::g_dbg_regs[4 + k] = g[16 + k]; }
@@ -3208,14 +7436,20 @@ int main(int argc, char** argv) {
                 ++sf::psx::g_dbg_ncall;
             }
         }
-        const auto tickBefore = m.currentTick();
-        static const bool luzPc = std::getenv("SF3N_LUZPC") != nullptr;
+        auto tickBefore = m.currentTick();
+        static const bool luzPc = envC("SF3N_LUZPC") != nullptr;
         std::uint32_t lpPc = 0; bool lpRtpt = false;
         if (luzPc && window) { std::uint32_t ins = 0; lpPc = cpu.state().pc; if (cpu.read32(lpPc, ins) && ((ins & 0xfe00003fu) == 0x4a000001u || (ins & 0xfe00003fu) == 0x4a000030u)) lpRtpt = (ins & 0x3f) == 0x30; else lpPc = 0; }
-        const auto r = m.step();
+        if (g_congelado) if (static const bool pp = envC("SF3N_PERFIL_PASADA") != nullptr; pp) {
+            static std::map<std::uint32_t, std::uint64_t> h; static std::uint64_t q = 0;
+            ++h[cpu.state().pc & ~3u];
+            if ((++q & ((1u << 24) - 1)) == 0) if (FILE* f = std::fopen("perfil_pasada.txt", "w")) { for (auto& [k, n] : h) std::fprintf(f, "%08x %llu\n", k, (unsigned long long)n); std::fclose(f); }
+        }
+        auto r = g_congelado ? cpu.step() : m.step();
+        if (g_congelado) (void)m.completePendingDmaChannels((1u << 2) | (1u << 6));
         if (lpPc) { const auto& d = cpu.state().gte.data; for (int k = lpRtpt ? 0 : 2; k < 3; ++k) window->dbgProj(lpPc, d[std::size_t(12 + k)] & 0x07ff07ffu); }
         if (fxHook) { window->fx_ra_ = fxRa; window->onEffectProject(fxCtl, fxIn, cpu.state().gte.data, fxRtpt, fxActor, fxFp); }
-        if (dbgEnv) if (static const char* gs = std::getenv("SF3N_GTESCAN"); dbgEnv && gs) {
+        if (dbgEnv) if (static const char* gs = envC("SF3N_GTESCAN"); dbgEnv && gs) {
             static double t0 = 0, t1 = 0, t2 = 0; static bool parsed = false;
             if (!parsed) { std::sscanf(gs, "%lf:%lf:%lf", &t0, &t1, &t2); parsed = true; }
             static std::map<std::uint32_t, std::uint64_t> base, scan; static std::map<std::uint32_t, std::string> sample; static bool dumped = false;
@@ -3236,7 +7470,7 @@ int main(int argc, char** argv) {
                 for (auto& [pc, n] : scan) LOG("GTESCAN %08x x%llu (base x%llu) %s\n", pc, (unsigned long long)n, (unsigned long long)base[pc], sample[pc].c_str());
             }
         }
-        if (dbgEnv) if (static const std::uint32_t actTrace = std::getenv("SF3N_ACTTRACE") ? std::uint32_t(std::stoul(std::getenv("SF3N_ACTTRACE"), nullptr, 16)) : 0; dbgEnv && actTrace) {
+        if (dbgEnv) if (static const std::uint32_t actTrace = envC("SF3N_ACTTRACE") ? std::uint32_t(std::stoul(envC("SF3N_ACTTRACE"), nullptr, 16)) : 0; dbgEnv && actTrace) {
             static std::uint32_t curA = 0; static int n = 0;
             const auto& st = cpu.state();
             if (st.pc == 0x8001b144u || st.pc == 0x8001bc88u) { curA = st.gpr[4]; if (curA == actTrace && n < 400) LOG("ACT a0=%08x pc=%08x a1=%08x a2=%08x a3=%08x s0=%08x s1=%08x s2=%08x s3=%08x ra=%08x\n", curA, st.pc, st.gpr[5], st.gpr[6], st.gpr[7], st.gpr[16], st.gpr[17], st.gpr[18], st.gpr[19], st.gpr[31]); }
@@ -3246,7 +7480,7 @@ int main(int argc, char** argv) {
                 LOG("  RTPT fp-a0=%x ctl %08x %08x T %d %d %d V0 %d,%d,%d\n", st.gpr[30] - curA, c[0], c[1], int(c[5]), int(c[6]), int(c[7]), int(std::int16_t(st.gte.data[0])), int(std::int16_t(st.gte.data[0] >> 16)), int(std::int16_t(st.gte.data[1])));
             }
         }
-        if (dbgEnv) if (static const std::uint32_t objTrace = std::getenv("SF3N_OBJTRACE") ? std::uint32_t(std::stoul(std::getenv("SF3N_OBJTRACE"), nullptr, 16)) : 0; dbgEnv && objTrace) {
+        if (dbgEnv) if (static const std::uint32_t objTrace = envC("SF3N_OBJTRACE") ? std::uint32_t(std::stoul(envC("SF3N_OBJTRACE"), nullptr, 16)) : 0; dbgEnv && objTrace) {
             static std::uint32_t curObj = 0;
             static int n = 0;
             const auto& st = cpu.state();
@@ -3265,36 +7499,118 @@ int main(int argc, char** argv) {
                 ++n;
             }
         }
+        for (;;) {
         ++steps;
 #ifdef SF3B_SDL
-        if (window && gpu.display_flips != seen_flips) { seen_flips = gpu.display_flips; gpu.flipFrame(); window->onFlip(); }
+        if (window && gpu.display_flips != seen_flips) { seen_flips = gpu.display_flips; gpu.flipFrame(); window->onFlip(); gpu.endFrameDefer(); }
 #endif
-        { const auto tk = m.currentTick(); if (tk - tickBefore > 100000) { static int jl = 0; if (jl++ < 10) LOG("SALTO de reloj +%llu en pc=%08x instr=%08x (%s)\n", (unsigned long long)(tk - tickBefore), r.pc, r.instruction, std::string(toString(r.reason)).c_str()); } }
+        const auto tk = m.currentTick(); { if (tk - tickBefore > 100000) { static int jl = 0; if (jl++ < 10) LOG("SALTO de reloj +%llu en pc=%08x instr=%08x (%s)\n", (unsigned long long)(tk - tickBefore), r.pc, r.instruction, std::string(toString(r.reason)).c_str()); } }
+        if (hotStats) {
         if ((steps & 0x3ff) == 0) hot[r.pc & ~0xffu]++;
         if ((steps & 0xff) == 0 && fields > 600 && !(r.pc >= 0x800f0000u && r.pc < 0x80110000u) && bios.saved.empty()) gameHot[r.pc & ~0xfu]++;
         if (!bios.saved.empty() && (steps & 0x3f) == 0) isrHot[r.pc & ~0xfu]++;
         if ((steps & 0xff) == 0) { ++samples; if (!bios.saved.empty()) ++inIsr; if (!(cpu.state().cop0_status & 1)) ++irqOff; }
+        }
+
+        if (!fastLoop || r.reason != R3000StopReason::running || tk >= nextHblank || tk >= nextVblank || g_trace > 0) break;
+        const auto fpc = cpu.state().pc;
+        if (hookPc(fpc) || (fpc >= 0x801467d8u && fpc < 0x80164000u)) break;
+        ++g_fast_steps;
+        prevPc = fpc;
+        const bool adv = idleCheck();
+        pad.poll();
+        tickBefore = adv ? m.currentTick() : tk;
+        r = m.step();
+
+        if (!g_congelado && batchOn && g_trace <= 0 && g_trazaLlamadas <= 0 && r.reason == R3000StopReason::running) {
+            const auto mm0 = m.mmioCount();
+            std::uint64_t tkb = m.currentTick();
+            std::uint64_t lim = std::min(nextHblank, nextVblank);
+            if (const auto ack = pad.ackAt()) lim = std::min(lim, ack);
+            std::uint64_t k = m.ticksBeforeFlush();
+            const auto& stb = cpu.state();
+            std::uint64_t nb = 0;
+            while (tkb < lim && !(window && gpu.display_flips != seen_flips)) {
+                const auto bpc = stb.pc;
+                if (hookPc(bpc) || (bpc >= 0x801467d8u && bpc < 0x80164000u)) break;
+                if (genericIdle && bpc < idleLastPc && idleLastPc - bpc < 256 && bios.saved.empty() && !stb.branch_delay_slot && (!pureOn || idleNeedsBody(bpc))) break;
+
+                if (pureOn && k > 2) {
+                    R3000PureRun pr;
+                    pr.hook_bits = g_hook_bits.data(); pr.hook_gen = g_hook_gen; pr.range_lo = 0x801467d8u; pr.range_hi = 0x80164000u;
+                    pr.idle_check = genericIdle && bios.saved.empty(); pr.idle_last_pc = idleLastPc; pr.prev_pc = prevPc;
+                    if (epochSeen == g_idle_epoch) { pr.idle_pc = &idlePc; pr.idle_regs = idleRegs; pr.idle_count = &idleCount; }
+                    pr.budget = std::min<std::uint64_t>(k - 1, lim - tkb);
+                    static const bool pt = envC("SF3N_PURAS_TIEMPO") != nullptr;
+                    if (pt) {
+                        static std::uint64_t ns = 0, ins = 0, calls = 0;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        cpu.runPure(pr);
+                        ns += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                        ins += pr.executed;
+                        if ((++calls & 0xfffff) == 0) LOG("PURAS %llu instrucciones, %.2f ns cada una (%llu llamadas)\n", (unsigned long long)ins, double(ns) / double(ins ? ins : 1), (unsigned long long)calls);
+                    } else
+                    cpu.runPure(pr);
+                    if (pr.executed > 0) {
+                        const auto e = pr.executed;
+                        idleLastPc = pr.idle_last_pc; prevPc = pr.prev_pc; nb += e;
+                        tickBefore = tkb + e - 1;
+                        m.addCpuTicksNoFlush(e); k -= e; tkb += e;
+                        continue;
+                    }
+                }
+                idleLastPc = bpc;
+                prevPc = bpc;
+                ++nb;
+                tickBefore = tkb;
+                if (k > 1) {
+                    r = cpu.step();
+                    if (r.reason != R3000StopReason::running) break;
+                    if (m.mmioCount() != mm0) { m.queueCpuTick(); break; }
+                    m.addCpuTickNoFlush(); --k; ++tkb;
+                } else {
+                    r = m.step();
+                    if (r.reason != R3000StopReason::running || m.mmioCount() != mm0) break;
+                    k = m.ticksBeforeFlush(); tkb = m.currentTick();
+                }
+            }
+            steps += nb; g_fast_steps += nb; g_batch_steps += nb;
+        }
+        }
+        g_diagPaso = "tras ejecutar";
         if (r.reason != R3000StopReason::running) {
             if (!bios.service(r)) {
+                if (g_congelado && g_abortarPasada && g_abortarPasada()) continue;
                 for (int k = 0; k < 32; k += 4) LOG("  r%-2d %08x %08x %08x %08x\n", k, cpu.state().gpr[k], cpu.state().gpr[k+1], cpu.state().gpr[k+2], cpu.state().gpr[k+3]);
+                if (FILE* fz = std::fopen("parada_ram.bin", "wb")) { std::vector<std::uint8_t> b(0x200000); for (std::uint32_t k = 0; k < 0x200000u; k += 4) { std::uint32_t v = 0; (void)cpu.read32(0x80000000u + k, v); std::memcpy(b.data() + k, &v, 4); } std::fwrite(b.data(), 1, b.size(), fz); std::fclose(fz); }
+                LOG("PARADA: (en pasada %d) ", g_congelado ? 1 : 0);
                 LOG("PARADA: %s en %08x (instr %08x) tras %llu instrucciones\n", std::string(toString(r.reason)).c_str(), r.pc,
                     r.instruction, (unsigned long long)steps);
                 break;
             }
         }
-        if (m.currentTick() >= nextHblank) {
+        if (static const bool lt = envC("SF3O_DIAG_LATIDO") != nullptr; lt) if (static std::uint64_t vueltas = 0; (++vueltas & 0xffffu) == 0u) {
+            static auto tl = std::chrono::steady_clock::now(); const auto ahora = std::chrono::steady_clock::now();
+            if (ahora - tl > std::chrono::seconds(4)) { tl = ahora; LOG("latido reloj: campo %llu congelado %d pc %08x tick %llu proximo vblank %llu\n", (unsigned long long)fields, int(g_congelado), cpu.state().pc, (unsigned long long)m.currentTick(), (unsigned long long)nextVblank); } }
+        if (!g_congelado && m.currentTick() >= nextHblank) {
             nextHblank += ticksPerField / linesPerField;
             m.setHBlank(true); m.setHBlank(false);
         }
-        if (m.currentTick() >= nextVblank) {
+        if (!g_congelado && m.currentTick() >= nextVblank) {
             nextVblank += ticksPerField;
-            ++fields;
+            ++fields; g_diagPaso = "campo";
+            if (static const bool cl = envC("SF3N_CAMPOLOG") != nullptr; cl) {
+                static std::uint64_t s0 = 0, i0 = 0, f0 = 0; static auto t0 = std::chrono::steady_clock::now(); static std::uint64_t q0 = 0, b0 = 0; static std::map<std::uint32_t, std::uint32_t> lentas;
+                const auto t1 = std::chrono::steady_clock::now();
+                LOG("CAMPO %llu aplazados %llu pintados %llu lotes %llu instr %llu (lentas %llu) esperas %llu flips %llu ms %.1f cpu %.2f\n", (unsigned long long)fields, (unsigned long long)gpu.soft.deferred_frames, (unsigned long long)gpu.soft.deferred_flushes, (unsigned long long)(g_batch_steps - b0), (unsigned long long)(steps - s0), (unsigned long long)((steps - s0) - (g_fast_steps - q0)), (unsigned long long)(g_idle_skips - i0), (unsigned long long)(gpu.display_flips - f0), std::chrono::duration<double, std::milli>(t1 - t0).count(), campoCpuMs());
+                s0 = steps; i0 = g_idle_skips; f0 = gpu.display_flips; t0 = t1; q0 = g_fast_steps; b0 = g_batch_steps;
+            }
             gpu.toggleField();
 
             {
                 static std::vector<std::tuple<double, std::uint16_t, double>> script = [] {
                     std::vector<std::tuple<double, std::uint16_t, double>> v;
-                    if (const char* e = std::getenv("SF3B_PAD")) {
+                    if (const char* e = envC("SF3B_PAD")) {
                         std::string str(e); std::size_t p = 0;
                         while (p < str.size()) {
                             auto q = str.find(',', p); if (q == std::string::npos) q = str.size();
@@ -3309,7 +7625,7 @@ int main(int argc, char** argv) {
                 }();
                 std::uint16_t pressed = 0;
                 const double now = double(fields) / 50.0;
-                if (static const bool pw = std::getenv("SF3N_RETRATO_VIGILAR") != nullptr; pw) {
+                if (static const bool pw = envC("SF3N_RETRATO_VIGILAR") != nullptr; pw) {
                     static std::vector<std::uint16_t> prevR;
                     auto grab = [&] { std::vector<std::uint16_t> r(32 * 168); for (int y = 0; y < 168; ++y) std::memcpy(&r[std::size_t(y) * 32], &gpu.soft.vram[std::size_t(y) * 1024 + 384], 64); return r; };
                     auto cmp = [&](const std::vector<std::uint16_t>& a, const std::vector<std::uint16_t>& b) { int n = 0; for (std::size_t i = 0; i < a.size(); ++i) n += a[i] != b[i]; return n; };
@@ -3321,6 +7637,7 @@ int main(int argc, char** argv) {
                     prevR = after;
                 } else
                 extraRoster().perField(cpu, gpu.soft.vram);
+                mapasVersus().perField(cpu, gpu.soft.vram);
                 if (window) extraRoster().in_mission_ = window->recentWorld();
                 if (const auto la = extraRoster().label_refresh_) {
                     extraRoster().label_refresh_ = 0;
@@ -3330,7 +7647,7 @@ int main(int argc, char** argv) {
                     bios.guestCall(0x801563e8u, {la});
                     (void)cpu.write32(0x8015d1fcu, fila);
                 }
-                if (const char* e = std::getenv("SF3N_DUMPVRAM")) {
+                if (const char* e = envC("SF3N_DUMPVRAM")) {
                     std::string t(e); std::size_t p = 0;
                     while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size();
                         if (fields == std::uint64_t(std::atof(t.substr(p, q - p).c_str()) * 50 + 0.5)) { char nm[64]; std::snprintf(nm, sizeof nm, "vram_%06llu.bin", (unsigned long long)fields);
@@ -3338,12 +7655,26 @@ int main(int argc, char** argv) {
                         p = q + 1; }
                 }
                 g_textos.perField(cpu);
+        if (g_textos.sinTocar && g_textos.fuenteX >= 0) fuenteVs(gpu.soft.vram, g_textos.fuenteX, g_textos.fuenteY);
+        if (g_estadoCargado) { g_estadoCargado = false; if (!g_textos.sinTocar) { fuenteVs(gpu.soft.vram, 832, 0); fuenteDevuelve(cpu); } }
+
+                if (window && decomp_port::g_rc_mode == decomp_port::Mode::off) {
+                    static const bool off = envC("SF3N_PORT_SALA_PS1") != nullptr;
+                    static int estado = -1; static std::uint64_t nCambios = 0;
+                    constexpr std::uint32_t kA = 0x8001ed94u, kOrig = 0x1300005cu, kCorte = 0x1000005cu;
+                    std::uint32_t v = 0; (void)cpu.read32(kA, v);
+                    const bool quiere = !off && window->inMission() && window->port_ps1_world_.load() == 0;
+                    if (quiere && v == kOrig) { (void)cpu.write32(kA, kCorte); if (estado != 1 && nCambios++ < 40) LOG("port sala: dibujo PS1 de las salas QUITADO (campo %llu)\n", (unsigned long long)fields); estado = 1; }
+                    else if (!quiere && v == kCorte) { (void)cpu.write32(kA, kOrig); if (estado != 0 && nCambios++ < 40) LOG("port sala: dibujo PS1 de las salas puesto (campo %llu)\n", (unsigned long long)fields); estado = 0; }
+                }
                 if (static bool envDone = false; window && !envDone) { envDone = true;
-                    if (const char* t = std::getenv("SF3N_TRUCOS")) { const std::string ts(t);
+                    if (const char* t = envC("SF3N_TRUCOS")) { const std::string ts(t);
                         if (ts.find("god") != std::string::npos) window->cheat_god_ = true;
                         if (ts.find("armas") != std::string::npos) window->cheat_weapons_ = true;
-                        if (ts.find("invis") != std::string::npos) window->cheat_invis_ = true;
+                        if (ts.find("invis") != std::string::npos) window->cheat_invis_ = true; if (ts.find("municion") != std::string::npos) window->cheat_ammo_ = true;
                         if (ts.find("todo") != std::string::npos) window->cheat_unlock_req_ = true; } }
+                if (window) lanzaCampo(bios, cpu, *window, fields);
+                if (window) girFuegos(bios, cpu, *window);
                 if (window) {
                     auto r16 = [&](std::uint32_t a) { std::uint16_t v = 0; (void)cpu.read16(a, v); return v; };
                     auto w16 = [&](std::uint32_t a, std::uint16_t v) { (void)cpu.write16(a, v); };
@@ -3356,34 +7687,114 @@ int main(int argc, char** argv) {
                     }
 
                     static bool godOn = false; static std::uint16_t godOrig[3]{};
+                    const bool armasLin = armasEnLinea(); const auto pide = armasLin ? ArmasPide{} : armasPide(cpu, *window); armasNuevas(cpu, armasLin || pide.q35, armasLin || pide.q36, armasLin); if (!armasLin && window->inMission()) armasFichas(cpu, *window);
                     static const std::uint32_t godA[3] = {0x8005AEF4u, 0x8005AEF6u, 0x8005AEFAu};
                     static const std::uint16_t godV[3] = {0x0258, 0x2404, 0xA4C4};
-                    const bool wantGod = window->cheat_god_.load();
+                    bool unJugador = !window->twoPlayerMode();
+#ifdef SF3_MULTIJUGADOR
+                    {
+
+                        bool enSala = false; { std::lock_guard<std::recursive_mutex> lk(online::mtx()); enSala = online::net().inRoom(); }
+                        if (g_mjOn || g_mjPartida || window->onlinePlaying() || enSala) unJugador = false; }
+                    mjReglasMemoria(cpu, (g_mjOn || g_mjPartida) && window->inMission(), mjBlindajeIni(*window));
+                    if (static const char* pb = envC("SF3O_PRUEBA_BLINDAJE_PON"); pb && g_mjOn) {
+                        double sg = 0; int v = 0; std::uint32_t pl = 0, st = 0; if (std::sscanf(pb, "%lf:%d", &sg, &v) == 2 && fields == std::uint64_t(sg * 50.0)) { (void)cpu.read32(0x8012D79Cu, pl); if (pl >= 0x80000000u && pl < 0x80200000u) (void)cpu.read32(pl + 0x18u, st); if (st >= 0x80000000u && st < 0x80200000u) { w16(st + 6u, std::uint16_t(v)); LOG("(prueba) blindaje -> %d\n", v); } } }
+#endif
+                    const bool wantGod = window->cheat_god_.load() && unJugador;
                     if (wantGod && !godOn && r16(0x8005AEFCu) == 0xAAAB) { for (int i = 0; i < 3; ++i) { godOrig[i] = r16(godA[i]); w16(godA[i], godV[i]); } godOn = true; LOG("trucos: invulnerable\n"); }
                     else if (godOn && !wantGod) { for (int i = 0; i < 3; ++i) w16(godA[i], godOrig[i]); godOn = false; LOG("trucos: invulnerable quitado\n"); }
                     else if (godOn && r16(godA[1]) != godV[1] && r16(0x8005AEFCu) == 0xAAAB) for (int i = 0; i < 3; ++i) { godOrig[i] = r16(godA[i]); w16(godA[i], godV[i]); }
 
-                    if (window->cheat_weapons_.load() && window->inMission()) {
+                    {
+                        static bool lethalOn = false;
+                        if (wantGod && !lethalOn && r16(0x8008C532u) == 0x1040u && r16(0x8008C530u) == 0x0006u) { w16(0x8008C532u, 0x2400u); lethalOn = true; LOG("trucos: invulnerable total (golpes mortales)\n"); }
+                        else if (lethalOn && !wantGod) { if (r16(0x8008C532u) == 0x2400u) w16(0x8008C532u, 0x1040u); lethalOn = false; }
+                        else if (lethalOn && r16(0x8008C532u) == 0x1040u && r16(0x8008C530u) == 0x0006u) w16(0x8008C532u, 0x2400u);
+                        static std::uint32_t lastSt = 0; static std::uint16_t maxHp = 0, maxArm = 0;
+                        std::uint32_t pl = 0, st = 0; (void)cpu.read32(0x8012D79Cu, pl);
+                        if (pl >= 0x80000000u && pl < 0x80200000u) (void)cpu.read32(pl + 0x18u, st);
+                        if (wantGod && window->inMission() && st >= 0x80000000u && st < 0x80200000u) {
+                            if (st != lastSt) { lastSt = st; maxHp = 0; maxArm = 0; }
+                            const std::uint16_t hp = r16(st + 8u), arm = r16(st + 6u);
+                            if (hp > 0 && hp < 0x7fff && hp > maxHp) maxHp = hp;
+                            if (arm < 0x7fff && arm > maxArm) maxArm = arm;
+                            if (static int lg = 0; (hp < maxHp || arm < maxArm) && lg < 12) { ++lg; LOG("trucos: invulnerable repone salud %u->%u blindaje %u->%u (campo %llu)\n", unsigned(hp), unsigned(maxHp), unsigned(arm), unsigned(maxArm), (unsigned long long)fields); }
+                            if (maxHp && hp < maxHp) w16(st + 8u, maxHp);
+                            if (arm < maxArm) w16(st + 6u, maxArm);
+                        } else { lastSt = 0; maxHp = maxArm = 0; }
+                    }
+
+                    {
+                        static std::uint16_t best[42][2]{}; static bool had = false; static std::uint32_t ammoSt = 0; static std::uint8_t bajo[42][2]{};
+                        std::uint32_t pl = 0, st = 0; (void)cpu.read32(0x8012D79Cu, pl);
+                        if (pl >= 0x80000000u && pl < 0x80200000u) (void)cpu.read32(pl + 0x18u, st);
+
+                        bool mjMun = false;
+#ifdef SF3_MULTIJUGADOR
+                        mjMun = (g_mjOn || g_mjPartida) && window->on_municion_.load() && !envC("SF3O_MUNICION_SIN");
+#endif
+                        if ((window->cheat_ammo_.load() && unJugador && window->inMission()) || (mjMun && window->inMission())) {
+                            if (st != ammoSt) { ammoSt = st; std::memset(best, 0, sizeof best); }
+
+                            for (std::uint32_t i = 0; i < 40; ++i) {
+                                const std::uint32_t a = 0x8012D7E0u + 4u * i; const std::uint16_t v[2] = {r16(a), r16(a + 2u)};
+                                if (v[0] > 999 || v[1] > 999) continue;
+
+                                if (v[0] == 0 && v[1] == 0 && (best[i][0] == 0 || best[i][1] == 0) == false) { best[i][0] = best[i][1] = 0; continue; }
+                                if (v[0] == 0 && v[1] == 0 && best[i][0] == 0 && best[i][1] == 0) continue;
+                                for (std::uint32_t h = 0; h < 2; ++h) { if (v[h] > best[i][h]) { best[i][h] = v[h]; bajo[i][h] = 0; }
+                                    else if (v[h] < best[i][h]) { if (!mjMun || ++bajo[i][h] >= 4) { w16(a + 2u * h, best[i][h]); bajo[i][h] = 0; } }
+                                    else bajo[i][h] = 0; }
+                            }
+                            had = true;
+                        } else if (had) { std::memset(best, 0, sizeof best); std::memset(bajo, 0, sizeof bajo); had = false; ammoSt = 0; }
+                    }
+
+                    if (window->cheat_weapons_.load() && unJugador && window->inMission()) {
                         static std::uint64_t lastFill = 0;
 
-                        const bool flame = window->weapon_bank_.ok && window->weapon_bank_.by_name.count("FLAMETRK.GMD") && !std::getenv("SF3N_SIN_LANZALLAMAS");
+                        const bool flame = window->weapon_bank_.ok && window->weapon_bank_.by_name.count("FLAMETRK.GMD") && !envC("SF3N_SIN_LANZALLAMAS");
                         const bool gatling = window->weapon_bank_.ok && window->weapon_bank_.by_name.count("CHNGUN.GMD");
-                        const std::uint16_t hiMask = std::uint16_t(0xF9FF | (flame ? 0x0200 : 0) | (gatling ? 0x0400 : 0));
+                        const bool stryker = window->weapon_bank_.ok && window->weapon_bank_.by_name.count("COMBATSG.GMD") && !envC("SF3N_SIN_STRYKER");
 
-                        const bool stryker = window->weapon_bank_.ok && window->weapon_bank_.by_name.count("STRYKER.GMD") && !std::getenv("SF3N_SIN_STRYKER");
-                        const std::uint16_t dcMask = std::uint16_t(0x005F | (stryker ? 0x0020 : 0));
-                        const bool had = r16(0x8012D7D8u) == 0xFFFF && r16(0x8012D7DAu) == hiMask && r16(0x8012D7DCu) == dcMask;
-                        w16(0x8012D7D8u, 0xFFFF); w16(0x8012D7DAu, hiMask); w16(0x8012D7DCu, dcMask);
+                        const std::uint32_t m0 = 0xF9FFFFFEu | (flame ? 0x02000000u : 0u) | (gatling ? 0x04000000u : 0u), m1 = 1u | (pide.q35 ? 8u : 0u) | (pide.q36 ? 16u : 0u) | (stryker ? 32u : 0u);
+                        const std::uint32_t fuera = (pide.explosivos ? 0u : 6u) | (pide.camara || pide.q35 ? 0u : 8u) | (pide.q36 ? 0u : 16u) | (pide.prismaticos ? 0u : 64u);
+                        std::uint32_t t0 = 0, t1 = 0, enMano = 0, j1 = 0; (void)cpu.read32(0x8012D7D8u, t0); (void)cpu.read32(0x8012D7DCu, t1); (void)cpu.read32(0x8012D880u, enMano); (void)cpu.read32(0x8012d79cu, j1);
+                        const bool had = (t0 & m0) == m0 && (t1 & m1) == m1;
+                        (void)cpu.write32(0x8012D7D8u, t0 | m0); (void)cpu.write32(0x8012D7DCu, (t1 | m1) & ~fuera);
+                        if (enMano >= 32u && enMano < 40u && (t1 & fuera) >> (enMano - 32u) & 1u && j1) { const std::uint32_t q[3] = {j1, 0x29u, 0u}; bios.gameCall(0x8006606cu, q, 3, pilaJuego(cpu, 0x200u), false); }
                         if (!had || fields > lastFill + 50 * 30) {
-                            for (std::uint32_t k = 0; k < 32; ++k) { const std::uint32_t a = 0x8012D7E2u + 4 * k; if (r16(a) < 99) w16(a, 99); }
-                            if (stryker && r16(0x8012D7E2u + 4 * 37) < 99) w16(0x8012D7E2u + 4 * 37, 99);
+
+                            for (std::uint32_t k = 1; k <= 32; ++k) { const std::uint32_t a = 0x8012D7E2u + 4 * k; if (r16(a) < 99) w16(a, 99); }
+                            LOG("trucos: armas (municion granadas 31 %u/%u, gas 32 %u/%u) [mision %d campo %llu]\n", unsigned(r16(0x8012D7E0u + 4 * 31)), unsigned(r16(0x8012D7E2u + 4 * 31)), unsigned(r16(0x8012D7E0u + 4 * 32)), unsigned(r16(0x8012D7E2u + 4 * 32)), window->debug_cur_mission_.load(), (unsigned long long)fields);
+                            for (const std::uint32_t k : {35u, 36u, 37u}) if ((k == 35u ? pide.q35 : k == 36u ? pide.q36 : stryker) && r16(0x8012D7E2u + 4 * k) < 99) w16(0x8012D7E2u + 4 * k, 99);
                             lastFill = fields;
                         }
                     }
+                    if (static const char* bu = envC("SF3N_PORT_BUSCAR"); bu) {
+                        static std::vector<std::uint16_t> snap; static unsigned long long fa = 0, fb = 0; static unsigned va = 0, vb = 0; static bool parsed = false, done = false;
+                        if (!parsed) { parsed = true; std::sscanf(bu, "%llu:%llu:%u:%u", &fa, &fb, &va, &vb); }
+                        if (!done && fields == fa) { snap.resize(0x100000); for (std::uint32_t i = 0; i < 0x100000; ++i) snap[i] = r16(0x80000000u + 2u * i); }
+                        if (!done && fields == fb && !snap.empty()) { done = true; int nn = 0;
+                            for (std::uint32_t i = 0; i < 0x100000 && nn < 60; ++i) if (snap[i] == va && r16(0x80000000u + 2u * i) == vb) { LOG("buscar: %08x %u -> %u\n", 0x80000000u + 2u * i, va, vb); ++nn; } }
+                    }
+                    g_campoVigila = fields;
+                    if (static const char* vr = envC("SF3N_VOLCAR_CAMPOS"); vr) {
+                        static std::vector<std::uint64_t> at = [] { std::vector<std::uint64_t> v; for (const char* c = envC("SF3N_VOLCAR_CAMPOS"); c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) v.push_back(std::strtoull(c, nullptr, 10)); return v; }();
+                        static std::uint64_t ult = 0;
+                        if (fields != ult && std::find(at.begin(), at.end(), fields) != at.end()) { ult = fields; char nm[64]; std::snprintf(nm, sizeof nm, "ram_%06llu.bin", (unsigned long long)fields);
+                            if (FILE* fo = std::fopen(nm, "wb")) { std::vector<std::uint8_t> b(0x200000); for (std::uint32_t i = 0; i < 0x200000u; i += 2) { const std::uint16_t w = r16(0x80000000u + i); b[i] = std::uint8_t(w); b[i + 1] = std::uint8_t(w >> 8); } std::fwrite(b.data(), 1, b.size(), fo); std::fclose(fo); } }
+                    }
+                    if (static const char* vo = envC("SF3N_PORT_VOLCAR"); vo && fields % 30 == 0) {
+                        unsigned a0 = 0, nb = 0;
+                        if (std::sscanf(vo, "%x:%u", &a0, &nb) == 2) { std::string s; char b[16];
+                            for (unsigned i = 0; i < nb; i += 2) { std::snprintf(b, sizeof b, "%04x ", unsigned(r16(a0 + i))); s += b; }
+                            LOG("volcado campo %llu %08x: %s\n", (unsigned long long)fields, a0, s.c_str()); }
+                    }
 
                     static bool invisOn = false;
-                    static const int invisMode = std::getenv("SF3N_INVIS_MODO") ? std::atoi(std::getenv("SF3N_INVIS_MODO")) : 3;
-                    if (window->cheat_invis_.load()) {
+                    static const int invisMode = envC("SF3N_INVIS_MODO") ? std::atoi(envC("SF3N_INVIS_MODO")) : 3;
+                    if (window->cheat_invis_.load() && unJugador) {
                         if (invisMode & 1) w16(0x80122604u, 1);
                         if ((invisMode & 2) && r16(0x8002B49Eu) == 0x1440) w16(0x8002B49Eu, 0x1000);
                         invisOn = true;
@@ -3394,52 +7805,54 @@ int main(int argc, char** argv) {
                     }
                 }
                 for (auto& [t, b, d] : script) if (now >= t && now < t + d) pressed |= b;
+                for (const auto& [c0, c1, b] : g_padInyecta) if (fields >= c0 && fields < c1) pressed |= b;
+                if (!g_padInyecta.empty() && fields > std::get<1>(g_padInyecta.back()) + 50u) g_padInyecta.clear();
 #ifdef SF3B_SDL
                 if (window) {
                     {
                         static std::vector<SpuPcmFrame> pcm(8192);
                         static std::uint64_t pcmTotal = 0, pcmLoud = 0;
-                        int fieldPeak = 0;
+                        int fieldPeak = 0; g_diagPaso = "audio";
                         for (;;) {
                             const auto n = m.spu().takePcm(pcm);
                             if (n == 0) break;
                             for (std::size_t k = 0; k < n; ++k) { if (pcm[k].left || pcm[k].right) ++pcmLoud; fieldPeak = std::max({fieldPeak, std::abs(int(pcm[k].left)), std::abs(int(pcm[k].right))}); }
                             pcmTotal += n;
                             window->queueAudio(reinterpret_cast<const std::int16_t*>(pcm.data()), n);
-                            if (static FILE* raw = std::getenv("SF3N_AUDIODUMP") ? std::fopen(std::getenv("SF3N_AUDIODUMP"), "wb") : nullptr; raw) std::fwrite(pcm.data(), 4, n, raw);
+                            if (static FILE* raw = envC("SF3N_AUDIODUMP") ? std::fopen(envC("SF3N_AUDIODUMP"), "wb") : nullptr; raw) std::fwrite(pcm.data(), 4, n, raw);
                             if (n < pcm.size()) break;
                         }
                         if (fields % 500 == 0) LOG("audio: %llu muestras, %llu con sonido\n", (unsigned long long)pcmTotal, (unsigned long long)pcmLoud);
                         window->setTurboHints(fieldPeak, g_mdec ? g_mdec->blocks : 0);
                     }
-                    window->setScriptedButtons(pressed);
-                    if (!replaying) window->freeBodyTick([&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; },
+                    g_diagPaso = "botones"; window->setScriptedButtons(pressed);
+                    if (!replaying && !g_np.on) window->freeBodyTick([&](std::uint32_t ad) { std::uint32_t v = 0; (void)cpu.read32(ad, v); return v; },
                                                          [&](std::uint32_t ad, std::uint32_t v) { (void)cpu.write32(ad, v); },
                                                          [&](std::uint32_t ad, std::uint16_t v) { (void)cpu.write16(ad, v); });
-                    window->field(gpu.soft); pressed = window->buttons();
+                    g_diagPaso = "window field"; window->field(gpu.soft); g_diagPaso = "tras window field"; pressed = window->buttons();
                     if (window->quit) {
 
-                        if (window->inMission() && std::getenv("SF3N_TEST") == nullptr) { const auto p = window->continuePath(); if (saveStateTo(p)) window->onStateSaved(p, currentFog); }
+                        if (window->inMission() && envC("SF3N_TEST") == nullptr && envC("SF3O_DEMO") == nullptr) { const auto p = window->continuePath(); if (saveStateTo(p)) window->onStateSaved(p, currentFog); }
                         break;
                     }
-                    sf::psx::g_spu_log_field = fields;
-                    if (const char* d = std::getenv("SF3N_SHOTS")) {
-                        static const int every = std::getenv("SF3N_SHOT_EVERY") ? std::atoi(std::getenv("SF3N_SHOT_EVERY")) : 50;
-                        static const double from = std::getenv("SF3N_SHOT_FROM") ? std::atof(std::getenv("SF3N_SHOT_FROM")) : 0.0;
+                    g_diagPaso = "fotos"; sf::psx::g_spu_log_field = fields;
+                    if (const char* d = envC("SF3N_SHOTS")) {
+                        static const int every = envC("SF3N_SHOT_EVERY") ? std::atoi(envC("SF3N_SHOT_EVERY")) : 50;
+                        static const double from = envC("SF3N_SHOT_FROM") ? std::atof(envC("SF3N_SHOT_FROM")) : 0.0;
                         bool repShot = false;
-                        static const std::uint64_t fAntes = std::getenv("SF3N_FOTOS_ANTES") ? std::atoll(std::getenv("SF3N_FOTOS_ANTES")) : 60, fPaso = std::getenv("SF3N_FOTOS_PASO") ? std::atoll(std::getenv("SF3N_FOTOS_PASO")) : 15;
-                        static const std::uint64_t fDespues = std::getenv("SF3N_FOTOS_DESPUES") ? std::atoll(std::getenv("SF3N_FOTOS_DESPUES")) : 0;
+                        static const std::uint64_t fAntes = envC("SF3N_FOTOS_ANTES") ? std::atoll(envC("SF3N_FOTOS_ANTES")) : 60, fPaso = envC("SF3N_FOTOS_PASO") ? std::atoll(envC("SF3N_FOTOS_PASO")) : 15;
+                        static const std::uint64_t fDespues = envC("SF3N_FOTOS_DESPUES") ? std::atoll(envC("SF3N_FOTOS_DESPUES")) : 0;
                         if (g_rep_start) for (auto mk : g_rep_marks) { const auto mf = g_rep_start + mk; if (fields + fAntes >= mf && fields <= mf + fDespues && (mf + fDespues - fields) % fPaso == 0) repShot = true; }
-                        if (std::getenv("SF3N_FOTOS_MARCAS") ? repShot : (double(fields) / 50.0 >= from && fields % every == 0)) {
+                        if (envC("SF3N_FOTOS_MARCAS") ? repShot : (double(fields) / 50.0 >= from && fields % every == 0)) {
                             char nm[256]; std::snprintf(nm, sizeof nm, "%s/n%06llu.ppm", d, (unsigned long long)fields); window->screenshot(nm);
-                            if (std::getenv("SF3N_FOTO_ESPERA")) for (int w = 0; w < 20000 && window->shotPending(); ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            if (envC("SF3N_FOTO_ESPERA")) for (int w = 0; w < 20000 && window->shotPending(); ++w) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             std::snprintf(nm, sizeof nm, "%s/g%06llu.ppm", d, (unsigned long long)fields); dumpScreen(gpu.soft, nm);
                         }
                     }
                 }
 #endif
 
-                if (static const char* rd = std::getenv("SF3N_RAMDUMP"); rd) {
+                if (static const char* rd = envC("SF3N_RAMDUMP"); rd) {
                     static unsigned long long r0 = 0, r1 = 0, rs = 1; static bool rp = std::sscanf(rd, "%llu:%llu:%llu", &r0, &r1, &rs) == 3;
                     if (rp && rs && fields >= r0 && fields <= r1 && (fields - r0) % rs == 0) {
                         char nm[64]; std::snprintf(nm, sizeof nm, "ram_%llu.bin", (unsigned long long)fields);
@@ -3447,12 +7860,30 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                if (static const bool vv = std::getenv("SF3N_VIGILAR_VIDA") != nullptr; vv) {
+                if (static const bool vv = envC("SF3N_VIGILAR_VIDA") != nullptr; vv) {
                     std::uint32_t p = 0, st = 0;
                     if (cpu.read32(0x8012d79cu, p) && (p & 0xffe00000u) == 0x80000000u && cpu.read32(p + 0x18, st) && (st & 0xffe00000u) == 0x80000000u) sf::psx::sf3_watch_dyn = st + 6;
                 }
 
-                if (static const char* pk = std::getenv("SF3N_POKE16"); pk) {
+    if (static const char* dm = envC("SF3N_PORT_MATAR"); dm) {
+      static const std::uint64_t f = std::uint64_t(std::atof(dm) * 50.0); static bool hecho = false;
+      std::uint32_t p = 0, st = 0;
+      if (!hecho && fields >= f && cpu.read32(0x8012d79cu, p) && (p & 0xffe00000u) == 0x80000000u && cpu.read32(p + 0x18, st) && (st & 0xffe00000u) == 0x80000000u) {
+        std::uint16_t v = 0; (void)cpu.read16(st + 8, v); (void)cpu.write16(st + 6, 0); (void)cpu.write16(st + 8, 0); hecho = true; LOG("port matar: campo %llu vida %u -> 0 (y blindaje 0)\n", (unsigned long long)fields, unsigned(v));
+      }
+    }
+                if (static const char* pa = envC("SF3N_PRUEBA_ARMAS"); pa) {
+                    static std::uint64_t nc = 0; int a = 0, cada = 50; ++nc;
+                    auto rd = [&](std::uint32_t d) { std::uint32_t v = 0; (void)cpu.read32(d, v); return v; }; auto ok = [](std::uint32_t v) { return v >= 0x80010000u && v < 0x80200000u; };
+                    if (std::sscanf(pa, "%d:%d", &a, &cada) >= 1 && int(nc) >= a && (int(nc) - a) % cada == 0) { const int id = 1 + (int(nc) - a) / cada; const std::uint32_t p1 = rd(0x8012d79cu), bl = ok(p1) ? rd(p1 + 0x20u) : 0u;
+                        if (id <= 34 && ok(bl)) { const std::uint32_t mk = bl + (id < 32 ? 0x3cu : 0x40u); (void)cpu.write32(mk, rd(mk) | (1u << (id & 31))); (void)cpu.write32(bl + 0x44u + 4u * std::uint32_t(id), 0x001e000au);
+                            const std::uint32_t ar[3] = {p1, std::uint32_t(id), 0u}; bios.gameCall(0x8006606cu, ar, 3, pilaJuego(cpu, 0x200u), false); LOG("prueba armas: %d en el campo %llu\n", id, (unsigned long long)fields); } }
+                }
+                if (static const char* pr = envC("SF3N_PRUEBA_RELOJ"); pr) {
+                    static std::uint64_t nc = 0; double a = 0, s = 0;
+                    if (std::sscanf(pr, "%lf:%lf", &a, &s) == 2 && ++nc == std::uint64_t(a)) { const std::uint32_t ar[4] = {0u, std::uint32_t(s), 0u, 0u}; bios.gameCall(0x8005e1e4u, ar, 4, pilaJuego(cpu, 0x200u), false); LOG("prueba reloj: %d s\n", int(s)); }
+                }
+                if (static const char* pk = envC("SF3N_POKE16"); pk) {
                     std::string all = pk; std::size_t p0 = 0;
                     while (p0 <= all.size()) { std::size_t q = all.find(',', p0); if (q == std::string::npos) q = all.size();
                         unsigned long long fc = 0; unsigned ad = 0; int v = 0;
@@ -3469,6 +7900,15 @@ int main(int argc, char** argv) {
                         if (tag == 'A') { repPos += 9; continue; }
                         if (tag == 'Y') { repPos += 9; continue; }
                         if (tag == 'T') { repPos += 5; continue; }
+
+                        if (tag == 'C' && repPos + 2 <= repData.size()) {
+                            const std::uint8_t b = repData[repPos + 1];
+#ifdef SF3B_SDL
+                            if (window) { window->cheat_god_ = (b & 1) != 0; window->cheat_weapons_ = (b & 2) != 0; window->cheat_ammo_ = (b & 4) != 0; window->cheat_invis_ = (b & 8) != 0; }
+#endif
+                            LOG("repeticion: trucos campo %llu: invulnerable %d armas %d municion %d invisible %d\n", (unsigned long long)fields, b & 1, (b >> 1) & 1, (b >> 2) & 1, (b >> 3) & 1);
+                            repPos += 2; continue;
+                        }
                         if (tag == 'F' && repPos + 7 <= repData.size()) {
                             pressed = std::uint16_t(repData[repPos + 1] | (repData[repPos + 2] << 8));
                             repSticks = std::array<std::uint8_t, 4>{repData[repPos + 3], repData[repPos + 4], repData[repPos + 5], repData[repPos + 6]};
@@ -3476,16 +7916,24 @@ int main(int argc, char** argv) {
                         }
                         repPos = repData.size();
                     }
-                    if (static const long long hasta = std::getenv("SF3N_REPETIR_HASTA") ? std::atoll(std::getenv("SF3N_REPETIR_HASTA")) : -1; hasta > 0 && (long long)fields >= hasta) got = false, repPos = repData.size();
+                    if (static const long long hasta = envC("SF3N_REPETIR_HASTA") ? std::atoll(envC("SF3N_REPETIR_HASTA")) : -1; hasta > 0 && (long long)fields >= hasta) got = false, repPos = repData.size();
                     if (!got) {
                         replaying = false;
                         LOG("REPETICION FIN campo %llu (t=%.2fs)\n", (unsigned long long)fields, double(fields) / 50.0);
 #ifdef SF3B_SDL
-                        if (window && std::getenv("SF3N_FOTOS_MARCAS")) window->quit = true;
+                        if (window && envC("SF3N_FOTOS_MARCAS")) window->quit = true;
 #endif
                     }
                 }
                 pad.buttons = std::uint16_t(0xffff & ~pressed);
+#ifdef SF3B_SDL
+                g_mjMiraPropia = g_mjOn && window && window->rep_lock_r1_.load() && window->rep_lock_ok_.load() && !g_mjProxActivo; g_mjLatStick = 0x80;
+                if (g_mjMiraPropia && envC("SF3O_MJ_LATERAL")) {
+                    const std::uint16_t b0 = pad.buttons; std::uint16_t n0 = std::uint16_t(b0 | 0x0080u | 0x0020u);
+                    g_mjLatStick = !(b0 & 0x0080u) ? 0x00 : !(b0 & 0x0020u) ? 0xff : 0x80;
+                    if (static unsigned nl = 0; ((b0 & 0x00a0u) != 0x00a0u) && (nl++ % 10u) == 0u && nl < 400u) LOG("MJ lateral: botones %04x -> %04x yo %d %d %d [campo %llu]\n", b0, n0, int(window->rep_me_[0].load()), int(window->rep_me_[1].load()), int(window->rep_me_[2].load()), (unsigned long long)fields);
+                    pad.buttons = n0; }
+#endif
                 g_pad_pressed = pressed;
                 {
                     static std::uint16_t prevPressed = 0;
@@ -3495,7 +7943,7 @@ int main(int argc, char** argv) {
                     const std::uint32_t mp = 0x80147660u, activa = 0x8014af10u;
                     std::uint32_t insn = 0; (void)cpu.read32(mp, insn);
                     std::uint8_t act = 0; (void)cpu.read8(activa, act);
-                    if (act && g_movie_skippable && (pressed & 0x4008u) && insn == 0x27bdffc0u && std::getenv("SF3N_SIN_SALTAR") == nullptr) {
+                    if (act && g_movie_skippable && (pressed & 0x4008u) && insn == 0x27bdffc0u && envC("SF3N_SIN_SALTAR") == nullptr) {
                         auto ram = cpu.ram();
                         auto w = [&](std::uint32_t a) { std::uint32_t v; std::memcpy(&v, ram.data() + (a & 0x1fffffu), 4); return v; };
                         int n = 0;
@@ -3517,12 +7965,12 @@ int main(int argc, char** argv) {
                         if (g_movie_logo && (fresh & 0x4008u)) { (void)cpu.write8(0x8014af1bu, 1); LOG("pelicula: logo saltado (t=%.1fs)\n", double(fields) / 50.0); }
                     }
                 }
-                pad.analog = std::getenv("SF3N_DIGITAL") == nullptr;
+                pad.analog = envC("SF3N_DIGITAL") == nullptr;
                 {
 
                     static std::vector<std::tuple<double, std::uint16_t, double>> script2 = [] {
                         std::vector<std::tuple<double, std::uint16_t, double>> v;
-                        if (const char* e = std::getenv("SF3B_PAD2")) {
+                        if (const char* e = envC("SF3B_PAD2")) {
                             std::string str(e); std::size_t p = 0;
                             while (p < str.size()) {
                                 auto q = str.find(',', p); if (q == std::string::npos) q = str.size();
@@ -3551,11 +7999,13 @@ int main(int argc, char** argv) {
                         st2 = window->sticks2();
                     }
 #endif
+                    if (g_p2conn) connected2 = true;
+                    if (!g_p2seq.empty()) { pressed2 |= g_p2seq.front().first; connected2 = true; if (--g_p2seq.front().second <= 0) g_p2seq.pop_front(); }
                     pad.p2.connected = connected2;
                     pad.p2.buttons = std::uint16_t(0xffff & ~pressed2);
                     for (int k = 0; k < 4; ++k) pad.p2.sticks[k] = st2[std::size_t(k)];
                 }
-                if (std::getenv("SF3N_RUMBLELOG") && (pad.motor_small || pad.motor_large)) { static int rl = 0; if (rl++ < 300) LOG("vibracion t=%.2f pequeno=%d grande=%d\n", double(fields) / 50.0, pad.motor_small, pad.motor_large); }
+                if (envC("SF3N_RUMBLELOG") && (pad.motor_small || pad.motor_large)) { static int rl = 0; if (rl++ < 300) LOG("vibracion t=%.2f pequeno=%d grande=%d\n", double(fields) / 50.0, pad.motor_small, pad.motor_large); }
 #ifdef SF3B_SDL
                 if (window) window->setRumble(pad.motor_small, pad.motor_large);
 #endif
@@ -3563,8 +8013,9 @@ int main(int argc, char** argv) {
                     auto st = window ? window->sticks() : std::array<std::uint8_t, 4>{128, 128, 128, 128};
                     if (repSticks) st = *repSticks;
                     for (int k = 0; k < 4; ++k) pad.sticks[k] = st[std::size_t(k)];
+                    if (g_mjMiraPropia && g_mjLatStick != 0x80 && !envC("SF3O_MJ_SIN_LATERAL")) pad.sticks[0] = std::uint8_t(g_mjLatStick);
 
-                    if (const char* e = std::getenv("SF3N_STICK")) {
+                    if (const char* e = envC("SF3N_STICK")) {
                         std::string str(e); std::size_t p = 0;
                         while (p < str.size()) {
                             auto q = str.find(',', p); if (q == std::string::npos) q = str.size();
@@ -3574,21 +8025,168 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+#ifdef SF3_MULTIJUGADOR
+                if (g_mjOn && (fields < g_mjQuietoHasta || g_mjReapFase != 0) && !envC("SF3O_MJ_REAP_CON_MANDO")) {
+                    std::uint16_t inyB = 0; for (const auto& [c0, c1, b] : g_padInyecta) if (fields >= c0 && fields < c1) inyB |= b;
+                    pad.buttons = std::uint16_t(0xffffu & ~unsigned(inyB)); for (int k = 0; k < 4; ++k) pad.sticks[k] = 0x80; }
+                if (static const bool sinBloqueo = envC("SF3O_TAPA_SIN_BLOQUEO") != nullptr; !sinBloqueo && window && window->modoMarionetas() && window->on_rep_play_.load() && window->on_cover_.load() != 0) {
+                    pad.buttons = 0xffffu; for (int k = 0; k < 4; ++k) pad.sticks[k] = 0x80;
+                }
+                g_diagPaso = "marca 1";
+
+                if (g_np.on && window && !window->on_net_play_.load()) { g_np = NetPlay{}; LOG("multijugador: fin de la red por entradas\n"); }
+if (g_np.on && window) {
+constexpr std::uint32_t kNetDelay = 4;
+                    auto& N = online::net();
+                    online::PadIn loc{}; loc.buttons = std::uint16_t(~pad.buttons);
+                    for (int k = 0; k < 4; ++k) loc.sticks[k] = pad.sticks[k];
+const bool porSala = g_np.vs || g_np.seats.size() > 2, juego = !g_np.vs || g_np.mySeat >= 0;
+if (g_np.vs && !juego) { static std::uint16_t antes = 0; const std::uint16_t nu = std::uint16_t(loc.buttons & ~antes); antes = loc.buttons; if (nu & 0x0c00u) window->split_want_ = window->split_want_.load() == 1 ? 0 : 1; }
+if (g_np.vs && window->fin_t0_.load() > 0) { loc.buttons = 0; for (auto& v : loc.sticks) v = 0x80; }
+online::PadIn mine{}, other{};
+                    for (int k = 0; k < 4; ++k) { mine.sticks[k] = other.sticks[k] = 0x80; }
+                    bool ok = true, aSala = false;
+        const auto w0g = std::chrono::steady_clock::now();
+                    {
+                        std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                        if (juego) N.inputLocal(g_np.frame + kNetDelay, loc);
+                    }
+                    if (g_np.frame >= kNetDelay) {
+                        const auto w0 = std::chrono::steady_clock::now();
+                        double lastResend = 0;
+                        for (;;) {
+                            {
+                                std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                                const double nowS = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                                N.poll(nowS);
+if (g_np.vs) N.lobbyTick(nowS, false);
+(void)N.inputLocalGet(g_np.frame, mine);
+if (porSala) {
+                                    bool todos = true;
+                                    for (std::size_t q = 0; q < g_np.seats.size() && todos; ++q) { if (int(q) == g_np.mySeat) continue; online::PadIn pi{}; if (!N.inputFrom(g_np.seats[q], g_np.frame, pi)) todos = false; }
+                                    if (todos) break;
+                                } else if (N.inputRemote(g_np.frame, other)) break;
+                                const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+                                if (waited - lastResend > 0.05) { lastResend = waited; if (juego) N.inputResend(g_np.frame + kNetDelay); if (g_np.vs) for (std::size_t q = 0; q < g_np.seats.size(); ++q) { online::PadIn pi{}; if (int(q) != g_np.mySeat && !N.inputFrom(g_np.seats[q], g_np.frame, pi)) N.inputPide(g_np.seats[q], g_np.frame); } }
+if (g_np.vs && (N.state().start == 0 || window->on_salir_req_.load())) { ok = false; aSala = true; break; }
+            if (g_np.vs && waited > 0.5 && window->vsFalta() >= 0) { ok = false; break; }
+                                if (waited > 10.0 || window->quit) { ok = false; break; }
+                            }
+                            std::this_thread::sleep_for(std::chrono::microseconds(500));
+                        }
+                    }
+                    if (static double esperaMax = 0; g_np.frame >= kNetDelay) {
+                        const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0g).count();
+                        if (w > 0.15) LOG("multijugador: esperando al otro PC %.0f ms (campo %u)\n", w * 1000.0, g_np.frame);
+                        esperaMax = std::max(esperaMax, w);
+                    }
+                    if (aSala) { g_np = NetPlay{}; window->on_net_play_ = false; LOG("multijugador: fin de la red por entradas (a la sala)\n"); }
+        else if (!ok) {
+          g_np.on = false; window->on_net_play_ = false;
+                        LOG("multijugador: versus: el otro jugador no responde (campo %u): la red se corta\n", g_np.frame);
+if (g_np.vs) { const int q = window->vsFalta(); window->vsCorte(q >= 0 ? window->vsNombre(q) + window->L3(" SALIÓ DE LA PARTIDA", " LEFT THE MATCH", " ВЫШЕЛ ИЗ МАТЧА") : window->L3("SE PERDIÓ LA CONEXIÓN", "CONNECTION LOST", "СОЕДИНЕНИЕ ПОТЕРЯНО")); } else
+window->notify("Se perdio la conexion con el otro jugador");
+                    } else {
+                        online::PadIn porAsiento[6]; for (auto& pa : porAsiento) { pa.buttons = 0; for (auto& v : pa.sticks) v = 0x80; }
+                        if (porSala) {
+                            for (std::size_t q = 0; q < g_np.seats.size() && q < 6; ++q) { if (int(q) == g_np.mySeat) porAsiento[q] = mine; else (void)N.inputFrom(g_np.seats[q], g_np.frame, porAsiento[q]); }
+                            for (int q = 2; q < int(g_np.seats.size()) && q < 8; ++q) { g_padExtra[q - 2].buttons = porAsiento[q].buttons; for (int k = 0; k < 4; ++k) g_padExtra[q - 2].sticks[k] = porAsiento[q].sticks[k]; }
+                        }
+                        const online::PadIn& p1 = porSala ? porAsiento[0] : (g_np.host ? mine : other);
+                        const online::PadIn& p2 = porSala ? porAsiento[1] : (g_np.host ? other : mine);
+                        pad.analog = true;
+                        pad.buttons = std::uint16_t(0xffff & ~p1.buttons);
+                        for (int k = 0; k < 4; ++k) pad.sticks[k] = p1.sticks[k];
+                        pad.p2.connected = true;
+                        pad.p2.buttons = std::uint16_t(0xffff & ~p2.buttons);
+                        for (int k = 0; k < 4; ++k) pad.p2.sticks[k] = p2.sticks[k];
+                        if (static FILE* el = envC("SF3O_ENTRADAS_LOG") ? std::fopen("entradas.txt", "w") : nullptr; el) {
+                            std::uint64_t rh = 1469598103934665603ull; const auto r = cpu.ram(); const auto* q = reinterpret_cast<const std::uint64_t*>(r.data());
+                            for (std::size_t i = 0; i < r.size() / 8; ++i) rh = (rh ^ q[i]) * 1099511628211ull;
+                            std::fprintf(el, "%u %04x %02x%02x%02x%02x %04x %02x%02x%02x%02x %016llx pc %08x t %llu\n", g_np.frame, p1.buttons, p1.sticks[0], p1.sticks[1], p1.sticks[2], p1.sticks[3], p2.buttons, p2.sticks[0], p2.sticks[1], p2.sticks[2], p2.sticks[3], (unsigned long long)rh, cpu.state().pc, (unsigned long long)m.currentTick()); std::fflush(el);
+                        }
+                        if (static const char* df = envC("SF3O_RAM_CAMPOS"); df) {
+                            std::string v = df; std::size_t a0 = 0;
+                            while (a0 < v.size()) { auto b0 = v.find(',', a0); if (b0 == std::string::npos) b0 = v.size(); if (std::strtoul(v.substr(a0, b0 - a0).c_str(), nullptr, 10) == g_np.frame) { char nm[64]; std::snprintf(nm, sizeof nm, "red_%u.bin", g_np.frame); if (FILE* f = std::fopen(nm, "wb")) { const auto r = cpu.ram(); std::fwrite(r.data(), 1, r.size(), f); std::fclose(f); } std::snprintf(nm, sizeof nm, "red_%u_extra.bin", g_np.frame); if (FILE* f = std::fopen(nm, "wb")) { const auto r = cpu.extraRam(); std::fwrite(r.data(), 1, r.size(), f); std::fclose(f); } std::snprintf(nm, sizeof nm, "red_%u.sf3s", g_np.frame); std::vector<char> sb; Ser so; so.out = &sb; serialize(so); if (FILE* f = std::fopen(nm, "wb")) { std::fwrite(sb.data(), 1, sb.size(), f); std::fclose(f); } } a0 = b0 + 1; }
+                        }
+                        if (g_np.frame % 120 == 0) {
+                            const auto r = cpu.ram();
+                            std::uint64_t h = 1469598103934665603ull;
+                            const auto* q = reinterpret_cast<const std::uint64_t*>(r.data());
+
+                            static const bool todo = envC("SF3N_SUMA_SIN_DIBUJO") == nullptr;
+                            std::vector<std::pair<std::uint32_t, std::uint32_t>> zs; if (!todo) zs = zonasDibujo(cpu);
+                            std::size_t zi = 0;
+                            for (std::size_t i = 0; i < r.size() / 8; ++i) {
+                                const std::size_t a = i * 8u;
+                                while (zi < zs.size() && zs[zi].second <= a) ++zi;
+                                if (zi < zs.size() && a + 8u > zs[zi].first && a < zs[zi].second) continue;
+                                h = (h ^ q[i]) * 1099511628211ull;
+                            }
+                            g_np.sums[g_np.frame] = h;
+                            {
+                                std::vector<std::uint64_t> ps(r.size() / 4096u);
+                                for (std::size_t pg = 0; pg < ps.size(); ++pg) { std::uint64_t ph = 1469598103934665603ull; for (std::size_t i = pg * 512u; i < pg * 512u + 512u; ++i) ph = (ph ^ q[i]) * 1099511628211ull; ps[pg] = ph; }
+                                g_pageSums[g_np.frame] = std::move(ps);
+                                while (g_pageSums.size() > 40) g_pageSums.erase(g_pageSums.begin());
+                            }
+                            std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                            if (juego) N.sendSum(g_np.frame, h);
+                        }
+                        {
+                            std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                            for (auto it = g_np.sums.begin(); it != g_np.sums.end();) {
+                                std::uint64_t rs = 0;
+                                if (porSala) {
+                                    auto ss = N.takeSums(it->first);
+                                    if (ss.empty()) { if (it->first + 3000 < g_np.frame) it = g_np.sums.erase(it); else ++it; continue; }
+                                    int malos = 0; for (const auto& [from, v] : ss) if (v != it->second) { if (!malos) volcarSeparacion(it->first, g_np.mySeat); ++malos; LOG("multijugador: versus: LAS PARTIDAS SE SEPARARON en el campo %u (con %08x)\n", it->first, from); }
+                                    if (malos) window->notify("Aviso: las partidas se han separado"); else if (it->first % 1200 == 0) LOG("multijugador: versus: iguales en el campo %u (%zu PC)\n", it->first, ss.size() + 1);
+                                    it = g_np.sums.erase(it); continue;
+                                }
+                                if (N.remoteSum(it->first, rs)) {
+                                    if (rs != it->second) { volcarSeparacion(it->first, g_np.host ? 0 : 1); LOG("multijugador: versus: LAS PARTIDAS SE SEPARARON en el campo %u\n", it->first); window->notify("Aviso: las dos partidas se han separado"); }
+                                    else if (it->first % 1200 == 0) LOG("multijugador: versus: iguales en el campo %u\n", it->first);
+                                    it = g_np.sums.erase(it);
+                                } else if (it->first + 3000 < g_np.frame) it = g_np.sums.erase(it); else ++it;
+                            }
+                            N.dropRemoteBefore(g_np.frame);
+                        }
+                        if (g_np.vs) {
+static int muertes[2] = {0, 0}; static bool vivo[2] = {false, false}; int k[2] = {0, 0}; if (g_np.frame == 0) for (int q = 0; q < 2; ++q) { muertes[q] = 0; vivo[q] = false; }
+auto r32v = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; }; auto okv = [](std::uint32_t a) { return (a >> 24) == 0x80u && (a & 3u) == 0; };
+for (int q = 0; q < 2; ++q) { const std::uint32_t per = r32v(q ? 0x8012dd30u : 0x8012d79cu); if (!okv(per)) continue; const std::uint32_t bl = r32v(per + 0x20u), stt = r32v(per + 0x18u);
+if (okv(bl)) if (const std::uint32_t mk = r32v(bl + 0x564u); okv(mk)) { if (const char* pp = envC("SF3O_PRUEBA_VS_PUNTOS")) { int f = 0, a = 0, b = 0; if (std::sscanf(pp, "%d,%d,%d", &f, &a, &b) == 3 && g_np.frame == std::uint32_t(f)) (void)cpu.write32(mk + 0x14u, std::uint32_t(q ? b : a)); }
+const std::uint32_t kk = r32v(mk + 0x14u); if (kk < 1000u) k[q] = int(kk); }
+if (okv(stt)) { std::uint16_t v = 0; (void)cpu.read16(stt + 8u, v); const bool vi = std::int16_t(v) > 0; if (vivo[q] && !vi) { ++muertes[q]; LOG("multijugador: vs clasico: muere el jugador %d (campo %u)\n", q + 1, g_np.frame); } vivo[q] = vi; } }
+window->vsPuntos(g_np.frame, k[0], k[1], muertes[0], muertes[1]); }
+++g_np.frame;
+}
+                }
+#endif
                 lastPadBytes = {std::uint8_t(~pad.buttons & 0xff), std::uint8_t((~pad.buttons >> 8) & 0xff), pad.sticks[0], pad.sticks[1], pad.sticks[2], pad.sticks[3]};
                 if (recCur.valid && !replaying) {
+#ifdef SF3B_SDL
+
+                    if (window) {
+                        static std::uint8_t lastCheats = 0xff;
+                        const std::uint8_t b = std::uint8_t((window->cheat_god_.load() ? 1 : 0) | (window->cheat_weapons_.load() ? 2 : 0) | (window->cheat_ammo_.load() ? 4 : 0) | (window->cheat_invis_.load() ? 8 : 0));
+                        if (recCur.log.empty() || b != lastCheats) { recCur.log.push_back('C'); recCur.log.push_back(b); lastCheats = b; }
+                    }
+#endif
                     recCur.log.push_back('F');
                     recCur.log.insert(recCur.log.end(), lastPadBytes.begin(), lastPadBytes.end());
                 }
             }
-            if (const char* e = std::getenv("SF3N_PKTDUMP")) {
+            if (const char* e = envC("SF3N_PKTDUMP")) {
                 const auto f0 = std::uint64_t(std::atof(e) * 50 + 0.5);
                 if (fields == f0 && !gpu.pkt_log_) gpu.pkt_log_ = std::fopen("gp0_campo.txt", "w");
                 else if (fields == f0 + 12 && gpu.pkt_log_) { std::fclose(gpu.pkt_log_); gpu.pkt_log_ = nullptr; }
             }
-            if (const char* e = std::getenv("SF3N_HUDDUMP"); e && fields == std::uint64_t(std::atof(e) * 50 + 0.5)) {
+            if (const char* e = envC("SF3N_HUDDUMP"); e && fields == std::uint64_t(std::atof(e) * 50 + 0.5)) {
                 for (const auto& p : gpu.hud) { LOG("HUD"); for (auto w : p) LOG(" %08x", w); LOG("\n"); }
             }
-            if (const char* e = std::getenv("SF3N_READWATCH_RANGO")) {
+            if (const char* e = envC("SF3N_READWATCH_RANGO")) {
                 static bool on = false;
                 unsigned lo = 0, hi = 0; double t0 = 0;
                 if (!on && std::sscanf(e, "%x:%x:%lf", &lo, &hi, &t0) == 3 && double(fields) / 50.0 >= t0) {
@@ -3599,7 +8197,7 @@ int main(int argc, char** argv) {
                     };
                 }
             }
-            if (const char* e = std::getenv("SF3N_READWATCH_STR")) {
+            if (const char* e = envC("SF3N_READWATCH_STR")) {
                 static std::string needle(e);
                 static std::uint64_t lastScan = 0;
                 if (fields - lastScan >= 25) {
@@ -3622,7 +8220,7 @@ int main(int argc, char** argv) {
 #ifdef SF3B_SDL
             if (window) window->game_field_ = fields;
 #endif
-            if (const char* e = std::getenv("SF3N_DUMPRAM")) {
+            if (const char* e = envC("SF3N_DUMPRAM")) {
                 static std::vector<std::uint64_t> at = [e] { std::vector<std::uint64_t> v; std::string t(e); std::size_t p = 0; while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size(); v.push_back(std::uint64_t(std::atof(t.substr(p, q - p).c_str()) * 50 + 0.5)); p = q + 1; } return v; }();
                 if (std::find(at.begin(), at.end(), fields) != at.end()) {
                     char nm[64]; std::snprintf(nm, sizeof nm, "ram_%06llu.bin", (unsigned long long)fields);
@@ -3633,7 +8231,7 @@ int main(int argc, char** argv) {
                     if (FILE* f = std::fopen(nm, "wb")) { auto r = cpu.armsRam(); std::fwrite(r.data(), 1, r.size(), f); std::fclose(f); }
                 }
             }
-            if (const char* e = std::getenv("SF3N_POKE16")) {
+            if (const char* e = envC("SF3N_POKE16")) {
                 std::string str(e); std::size_t p = 0;
                 while (p < str.size()) {
                     auto q = str.find(',', p); if (q == std::string::npos) q = str.size();
@@ -3645,7 +8243,7 @@ int main(int argc, char** argv) {
                     p = q + 1;
                 }
             }
-            if (const char* e = std::getenv("SF3N_FAKEMOUSE"); e && window) {
+            if (const char* e = envC("SF3N_FAKEMOUSE"); e && window) {
                 std::string str(e); std::size_t p = 0;
                 while (p < str.size()) {
                     auto q = str.find(',', p); if (q == std::string::npos) q = str.size();
@@ -3752,10 +8350,10 @@ int main(int argc, char** argv) {
                 } else loadState(bootLoad);
                 recNewSeg = true; recDiscardPrev = true;
             }
-            if (window && !replaying && std::getenv("SF3N_NO_GRABAR") == nullptr) {
-                static const std::uint64_t segFields = std::getenv("SF3N_SEG_SEG") ? std::uint64_t(std::atof(std::getenv("SF3N_SEG_SEG")) * 50) : 50 * 60;
+            if (window && !replaying && envC("SF3N_NO_GRABAR") == nullptr) {
+                static const std::uint64_t segFields = envC("SF3N_SEG_SEG") ? std::uint64_t(std::atof(envC("SF3N_SEG_SEG")) * 50) : 50 * 60;
                 if (recNewSeg || !recCur.valid || fields - recCur.start >= segFields) snapshotSegment();
-                static const double markAt = std::getenv("SF3N_MARCAR_AT") ? std::atof(std::getenv("SF3N_MARCAR_AT")) : -1;
+                static const double markAt = envC("SF3N_MARCAR_AT") ? std::atof(envC("SF3N_MARCAR_AT")) : -1;
                 if (window->takeMarkRequest() || (markAt > 0 && fields == std::uint64_t(markAt * 50))) {
                     std::time_t now = std::time(nullptr);
                     std::tm tm{};
@@ -3775,13 +8373,14 @@ int main(int argc, char** argv) {
                 }
             }
             if (window) {
-                if (const char* e = std::getenv("SF3N_SAVE_AT")) { if (fields == std::uint64_t(std::atof(e) * 50)) saveStateTo(statePath(1)); }
-                if (const char* e = std::getenv("SF3N_TESTSAVE")) {
+                if (envC("SF3O_DIAG_LATIDO") && fields % 250u == 0u) { std::uint32_t pc = cpu.state().pc; LOG("latido: campo %llu pc %08x\n", (unsigned long long)fields, pc); }
+                g_diagPaso = "marca 8"; if (const char* e = envC("SF3N_SAVE_AT")) { if (fields == std::uint64_t(std::atof(e) * 50)) saveStateTo(statePath(1)); }
+                if (const char* e = envC("SF3N_TESTSAVE")) {
                     const auto t = std::uint64_t(std::atof(e) * 50);
                     if (fields == t) window->requestSave(window->slotPath(1));
                     if (fields == t + 100) window->requestLoad(window->slotPath(1));
                 }
-                if (const int slot = window->takeSaveRequest()) { (void)slot; window->requestSave(window->quickPath()); }
+                g_diagPaso = "marca 2"; if (const int slot = window->takeSaveRequest()) { (void)slot; window->requestSave(window->quickPath()); }
                 if (const int slot = window->takeLoadRequest()) { (void)slot; window->requestLoad(window->quickPath()); }
                 if (const auto p = window->takeSavePath(); !p.empty()) {
                     const bool ok = saveStateTo(p);
@@ -3797,15 +8396,19 @@ int main(int argc, char** argv) {
                         top = a == 0x3c028012u && b == 0x8c4223b8u && lvl == 1 && act && !g_movie_skippable;
                     }
                     static bool prevTop = false;
-                    if (top != prevTop && std::getenv("SF3N_TITLELOG")) { std::uint8_t lvl = 0, act = 0; (void)cpu.read8(0x80157420u, lvl); (void)cpu.read8(0x8014af10u, act); LOG("titulo: %d (nivel %u video %u saltable %d) t=%.2f\n", int(top), lvl, act, int(g_movie_skippable), double(fields) / 50.0); }
-                    if (top && !prevTop && std::getenv("SF3N_SIN_OPCIONES") == nullptr) { if (saveStateTo(window->titlePath())) LOG("titulo: estado guardado (t=%.1fs)\n", double(fields) / 50.0); }
+                    if (top != prevTop && envC("SF3N_TITLELOG")) { std::uint8_t lvl = 0, act = 0; (void)cpu.read8(0x80157420u, lvl); (void)cpu.read8(0x8014af10u, act); LOG("titulo: %d (nivel %u video %u saltable %d) t=%.2f\n", int(top), lvl, act, int(g_movie_skippable), double(fields) / 50.0); }
+                    if (top && !prevTop && envC("SF3N_SIN_OPCIONES") == nullptr) { if (saveStateTo(window->titlePath())) LOG("titulo: estado guardado (t=%.1fs)\n", double(fields) / 50.0); }
                     prevTop = top;
-                    window->setTitleTop(top && std::getenv("SF3N_SIN_OPCIONES") == nullptr);
-                    { std::uint8_t nv = 0; (void)cpu.read8(0x80121a80u, nv); window->setNightVision(nv != 0); }
+                    window->setTitleTop(top && envC("SF3N_SIN_OPCIONES") == nullptr);
+                    { std::uint8_t nv = 0; (void)cpu.read8(0x80121a80u, nv);
+
+                      const bool sg1 = g_miraNoct && nat::superG1Puesta() && [&]{ std::uint8_t c = 0; (void)cpu.read8(0x8012D880u, c); return c == 35u; }(); int pm = -1;
+                      if (sg1) { std::uint32_t v = 0; (void)cpu.read32(g_miraNoct + 0x34u, v); pm = int(v); if (pm > 12) pm = 12; if (pm >= 0) apagaMiraNocturna(cpu, g_miraNoct); }
+                      window->mira_sf1_p_ = pm; window->setNightVision(nv != 0); }
                     {
                         std::uint32_t a = 0, b = 0; std::uint8_t lvl = 0, act = 0;
                         (void)cpu.read32(0x8015450cu, a); (void)cpu.read32(0x80154510u, b); (void)cpu.read8(0x80157420u, lvl); (void)cpu.read8(0x8014af10u, act);
-                        window->setTitleSub(a == 0x3c028012u && b == 0x8c4223b8u && lvl == 2 && act && !g_movie_skippable && std::getenv("SF3N_SIN_OPCIONES") == nullptr);
+                        window->setTitleSub(a == 0x3c028012u && b == 0x8c4223b8u && lvl == 2 && act && !g_movie_skippable && envC("SF3N_SIN_OPCIONES") == nullptr);
                         static int backTries = 0; static std::uint64_t backAt = 0; static bool backPend = false;
                         if (window->takeSubBack()) { window->injectPadSeqSoft({{0, 2}, {0x1000, 10}, {0, 4}}); backPend = true; backTries = 1; backAt = fields; }
                         if (backPend) {
@@ -3823,19 +8426,2144 @@ int main(int argc, char** argv) {
                     auto pressGo = [&](int go, int lvl) {
                         (void)cpu.write8(0x80157424u, std::uint8_t(go));
 
-                        static const int p0 = std::getenv("SF3N_TITULO_PULSA") ? std::atoi(std::getenv("SF3N_TITULO_PULSA")) : 10;
+                        static const int p0 = envC("SF3N_TITULO_PULSA") ? std::atoi(envC("SF3N_TITULO_PULSA")) : 10;
                         window->injectPadSeqSoft({{0, 2}, {0x4000, p0}, {0, 4}});
                         pendGo = go; pendLvl = lvl; pendAt = fields; ++pendTries;
                     };
                     if (const int go = window->takeTitleGo(); go >= 0) { pendTries = 0; pressGo(go, 1); LOG("titulo: %s\n", go ? "Cargar Juego" : "Juego Nuevo"); }
                     if (const int go = window->takeSubGo(); go >= 0) { pendTries = 0; pressGo(go, 2); LOG("titulo: submenu opcion %d\n", go); }
+#ifdef SF3_MULTIJUGADOR
+
+if (static bool enVs = false; window->vs_partida_.load() != enVs && (!enVs || currentFog.find("FOG2") == std::string::npos)) {
+enVs = !enVs;
+#ifdef _WIN32
+_putenv_s("SF3O_MINIJUEGO", enVs ? "" : "1");
+#else
+if (enVs) unsetenv("SF3O_MINIJUEGO"); else setenv("SF3O_MINIJUEGO", "1", 1);
+#endif
+envCambiado(); g_mjOn = g_mjPartida = false; window->on_mj_ = false; rebuildHooks();
+          g_textos.sinTocar = enVs; g_textos.fuenteX = -1; window->hud_traduce_ = nullptr; if (enVs && g_textos.active()) window->hud_traduce_ = [](std::vector<std::vector<std::uint32_t>>& P) { g_textos.traduceDibujo(P); }; if (enVs && !g_textos.active()) window->hud_traduce_ = [](std::vector<std::vector<std::uint32_t>>& P) { if (g_textos.fuenteX < 0) g_textos.traduceDibujo(P); };
+          if (!enVs) fuenteDevuelve(cpu); LOG("multijugador: modo de 2 jugadores del juego: %s\n", enVs ? "si" : "no"); }
+g_diagPaso = "marca 3"; if (!envC("SF3O_MINIJUEGO")) {
+                        static int st = 0; static std::uint64_t t = 0; static int tries = 0, n0 = 0, n1 = 0, starts = 0;
+                        auto& R = extraRoster();
+                        if (window->on_chars_.empty()) {
+                            std::vector<std::string> names;
+                            auto pretty = [](std::string s) { for (std::size_t i = 1; i < s.size(); ++i) s[i] = char(std::tolower(static_cast<unsigned char>(s[i]))); return s; };
+                            for (const auto& it : R.mpItems) names.push_back(!it.name.empty() ? it.name : it.native >= 0 && it.native < 27 ? pretty(ExtraRoster::kMpNative[it.native]) : std::string("?"));
+                            if (names.empty()) for (auto* nm : ExtraRoster::kMpNative) names.push_back(pretty(nm));
+                            window->on_chars_ = names;
+                            { std::string t; for (std::size_t q = 0; q < R.mpItems.size(); ++q) { char b2[96]; std::snprintf(b2, sizeof b2, " %zu=%s(%s)", q, names[q].c_str(), R.mpItems[q].native >= 0 ? "juego" : "anadido"); t += b2; } LOG("multijugador: personajes:%s\n", t.c_str()); }
+                        }
+                        auto w8 = [&](std::uint32_t a, int v) { (void)cpu.write8(a, std::uint8_t(v)); };
+                        auto w16 = [&](std::uint32_t a, std::uint16_t v) { (void)cpu.write16(a, v); };
+                        if (window->takeOnlineStart()) {
+                            g_p2conn = true;
+
+                            {   const int nj = window->on_jugadores_.load();
+                                auto pon = [](const char* k, const std::string& v) { if (envC(k)) return false;
+#ifdef _WIN32
+                                    _putenv_s(k, v.c_str());
+#else
+                                    setenv(k, v.c_str(), 1);
+#endif
+                                    envCambiado(); return true; };
+                                auto quita = [](const char* k) {
+#ifdef _WIN32
+                                    _putenv_s(k, "");
+#else
+                                    unsetenv(k);
+#endif
+                                    envCambiado();
+                                };
+                                static const char* kVars[4] = {"SF3N_PRUEBA_TERCERO", "SF3N_PRUEBA_EXTRAS", "SF3N_VISTAS_EXTRA", "SF3N_SIN_TURNO"};
+                                if (nj > 2 && !envC("SF3N_SIN_MODO_N") && (!window->modoReplicas() || window->modoMarionetas())) {
+                                    if (g_modoNPuesto) for (auto k : kVars) quita(k);
+                                    bool algo = false;
+                                    algo |= pon("SF3N_PRUEBA_TERCERO", "1"); algo |= pon("SF3N_PRUEBA_EXTRAS", std::to_string(std::min(nj - 2, 4)));
+
+                                    if (!window->modoMarionetas() || envC("SF3O_MARIONETAS_VISTAS")) { algo |= pon("SF3N_VISTAS_EXTRA", "1"); algo |= pon("SF3N_SIN_TURNO", "1"); }
+                                    g_nPadExtra = std::min(nj - 2, 4);
+                                    g_modoNPuesto = g_modoNPuesto || algo;
+                                    if (decomp_port::g_rc_mode == decomp_port::Mode::off) { decomp_port::g_rc_mode = decomp_port::Mode::use; sf3_rc_anidar = 0; g_modoNRc = true; LOG("rc: modo usar (modo de N jugadores)\n"); }
+                                    LOG("multijugador: modo de %d jugadores (%d extra)%s\n", nj, std::min(nj - 2, 4), algo ? "" : " (variables ya puestas)");
+                                    for (int q = 0; q < 6; ++q) {
+                                        const int sk = q < nj - 2 ? window->on_extra_skin_[q].load() : -1;
+                                        const std::string mn = sk >= 0 ? R.mpModelName(sk) : std::string();
+                                        window->setExtraModel(q, mn);
+                                        if (q < nj - 2) LOG("multijugador: jugador %d (extra %d): personaje %d -> modelo %s\n", q + 3, q + 1, sk, mn.empty() ? "(el del J2)" : mn.c_str());
+                                    }
+                                } else if (g_modoNPuesto) {
+                                    for (auto k : kVars) quita(k);
+                                    g_modoNPuesto = false;
+                                    if (g_modoNRc) { decomp_port::g_rc_mode = decomp_port::Mode::off; sf3_rc_anidar = 1; g_modoNRc = false; }
+                                    LOG("multijugador: partida de %d jugadores (sin modo de N)\n", nj);
+                                }
+                                g_envVistas = envC("SF3N_VISTAS_EXTRA") != nullptr && *envC("SF3N_VISTAS_EXTRA");
+                                g_envSoy = envC("SF3N_SOY_EXTRA") ? envC("SF3N_SOY_EXTRA") : g_envVistas ? "0" : nullptr;
+                                rebuildHooks();
+                            }
+                            if (window->modoReplicas()) { st = 1; t = fields; tries = 0; g_repSalida = false; LOG("multijugador: REPLICAS: cada PC arranca su arena (mapa %d, personaje %d, asiento %d)\n", window->on_arena_.load(), window->on_char_.load(), window->on_seat_.load()); }
+                            else if (window->on_net_host_.load()) { st = 1; t = fields; tries = 0; LOG("multijugador: versus: arrancar (mapa %d puntos %d cabeza %d blindaje %d personajes %d / %d)\n", window->on_arena_.load(), window->on_kills_.load(), int(window->on_head_.load()), window->vs_partida_.load() ? window->on_blindaje_.load() : window->on_health_.load(), window->vs_partida_.load() ? window->vs_char_[0].load() : window->on_char_.load(), window->vs_partida_.load() ? window->vs_char_[1].load() : window->on_p2_char_.load()); }
+                            else { st = 0; LOG("multijugador: versus: esperando el estado del anfitrion\n"); }
+                        }
+                        const bool sel = R.mpResident(cpu);
+                        if (static int lastSt = -1; st != lastSt) { LOG("multijugador: versus paso %d (seleccion %d)\n", st, int(sel)); lastSt = st; }
+                        auto fail = [&](const char* why) { st = 0; window->on_cover_ = 0; LOG("multijugador: versus: %s\n", why); if (window->vs_partida_.load()) { window->vsCorte(window->L3("NO SE PUDO EMPEZAR LA PARTIDA", "THE MATCH COULD NOT START", "НЕ УДАЛОСЬ НАЧАТЬ МАТЧ")); return; } window->notify(std::string("No se pudo empezar: ") + why); };
+                        switch (st) {
+                            case 1:
+                                if (sel) { st = 4; t = fields; }
+                                else if (window->titleSub()) { window->requestSubGo(1); st = 3; t = fields; }
+                                else if (window->titleTop()) { window->requestTitleGo(0); st = 2; t = fields; }
+                                else if (fields > t + 25 && tries == 0) { ++tries; const bool ok = loadState(window->titlePath()); LOG("multijugador: versus: al titulo (estado %s)\n", ok ? "cargado" : "no cargado"); recNewSeg = true; recDiscardPrev = true; t = fields; }
+                                else if (fields > t + 50 * 30) fail("no se llego al titulo");
+                                break;
+                            case 2: if (window->titleSub()) { window->requestSubGo(1); st = 3; t = fields; } else if (fields > t + 50 * 15) st = 1; break;
+                            case 3: if (sel) { st = 4; t = fields; } else if (fields > t + 50 * 20) st = 1; break;
+                            case 4:
+                                if (fields < t + 25) break;
+                                if (const char* cap2 = envC("SF3O_CAPTURAR_ARENAS_2J")) {
+
+                                    static int m2 = -1; static std::uint64_t t2 = 0;
+                                    w16(0x8015c794u, 0xffff); w16(0x8015c796u, 0xffff); w16(0x801223f4u, 0xffff);
+                                    if (m2 < 0) { m2 = 0; w8(0x8012d734u, 0); t2 = fields; LOG("capturar arenas 2J: empiezo\n"); break; }
+                                    if (fields < t2 + 60) break;
+                                    const auto dir = std::filesystem::path(pakfs::dataPath("sala_mapas")); std::error_code ec; std::filesystem::create_directories(dir, ec);
+                                    int sw = 0, sh = 0; const auto rgb = screenRgb(gpu.soft, sw, sh); char nm[64]; int x0 = 0, y0 = 0, x1 = 0, y1 = 0; const int cur = r8(0x8012d734u);
+                                    if (std::sscanf(cap2, "%d,%d,%d,%d", &x0, &y0, &x1, &y1) == 4 && x1 <= sw && y1 <= sh) {
+                                        std::snprintf(nm, sizeof nm, "ARENA%02d.bmp", m2 + 11); const bool ok = saveBmpRgb((dir / nm).string(), rgb, sw, x0, y0, x1, y1);
+                                        LOG("capturar arenas 2J: mapa %d (variable %d) -> %s %s\n", m2 + 11, cur, nm, ok ? "guardada" : "ERROR");
+                                    } else { std::snprintf(nm, sizeof nm, "pantalla_ARENA%02d.ppm", m2 + 11); dumpScreen(gpu.soft, (dir / nm).string()); LOG("capturar arenas 2J: mapa %d (variable %d) -> %s (%dx%d)\n", m2 + 11, cur, nm, sw, sh); }
+                                    if (++m2 >= 10) { LOG("capturar arenas 2J: fin\n"); window->quit = true; st = 0; break; }
+                                    if (envC("SF3O_CAPTURAR_2J_DERECHA")) window->injectPadSeqSoft({{0x0020, 8}, {0, 12}}); else w8(0x8012d734u, std::uint8_t(m2));
+                                    t2 = fields; break;
+                                }
+                                w16(0x8015c794u, 0xffff); w16(0x8015c796u, 0xffff); w16(0x801223f4u, 0xffff);
+                                w8(0x8012d734u, std::clamp(window->on_arena_.load() - (window->vs_partida_.load() ? 10 : 0), 0, 9));
+                                w8(0x8012d735u, window->modoReplicas() || (window->vs_partida_.load() && !envC("SF3O_VS_FIN_JUEGO")) ? 99 : std::clamp(window->on_kills_.load(), 1, 99));
+                                w8(0x8012d738u, window->on_head_.load() ? 1 : 0);
+                                { const int bl = std::clamp(window->vs_partida_.load() ? window->on_blindaje_.load() : window->on_health_.load(), 50, 200); w8(0x8012d6b6u, bl); w8(0x8012d6fau, bl); }
+                                n0 = n1 = 0; starts = 0; st = 5; t = fields; break;
+                            case 5: {
+                                if (!window->padSeqIdle() || !g_p2seq.empty() || fields < t + 6) break;
+                                const int n = std::max(1, R.mpTotal());
+                                auto vsC = [&](int q) { const int c = window->vs_char_[q].load(); return c >= 0 && c < int(window->on_char_vs_.size()) ? std::max(0, window->on_char_vs_[std::size_t(c)]) : 0; };
+const int want[2] = {std::clamp(window->vs_partida_.load() ? vsC(0) : window->on_char_.load(), 0, n - 1), std::clamp(window->vs_partida_.load() ? vsC(1) : (window->modoReplicas() && !window->modoMarionetas()) ? window->on_char_.load() : window->on_p2_char_.load(), 0, n - 1)};
+                                int* cnt[2] = {&n0, &n1};
+                                bool done = true;
+                                for (int q = 0; q < 2; ++q) {
+                                    if (R.mpItems.empty() || R.vp[q] == want[q] || *cnt[q] >= 2 * n + 2) continue;
+                                    done = false;
+                                    const int cur = R.vp[q] < 0 ? 0 : R.vp[q];
+                                    const int fwd = ((want[q] - cur) % n + n) % n;
+                                    const std::uint16_t b = (R.vp[q] >= 0 && fwd > n / 2) ? 0x0080 : 0x0020;
+                                    if (window->vs_partida_.load()) R.salta_[q] = want[q];
+if (q == 0) window->injectPadSeqSoft({{b, 4}, {0, 6}}); else g_p2seq.assign({{b, 4}, {0, 6}});
+                                    ++*cnt[q];
+                                }
+                                t = fields;
+                                if (done) { LOG("multijugador: versus: personajes %d / %d (%d y %d pulsaciones)\n", R.vp[0], R.vp[1], n0, n1); st = 6; }
+                                break;
+                            }
+                            case 6:
+                                if (!window->padSeqIdle() || !g_p2seq.empty() || fields < t + 10) break;
+                                window->injectPadSeqSoft({{0x0008, 8}, {0, 4}}); g_p2seq.assign({{0x0008, 8}, {0, 4}});
+                                ++starts; st = 7; t = fields; break;
+                            case 7:
+                                if (window->recentWorld() && currentFog.find("FOG2") != std::string::npos) { st = 8; t = fields; break; }
+                                if (fields < t + 45) break;
+                                if (++starts > 40) { fail("la arena no empieza"); break; }
+                                window->injectPadSeqSoft({{0x4000, 8}, {0, 4}}); g_p2seq.assign({{0x4000, 8}, {0, 4}}); t = fields;
+                                break;
+                            case 8:
+                                if (fields < t + 30) break;
+                                if (window->modoReplicas()) {
+                                    st = 0; window->on_rep_play_ = true; window->split_want_ = 0; window->on_cover_ = window->modoMarionetas() ? 1 : 0; g_repSalida = false; g_repInicio = fields; for (auto& b : g_marDispIni) b = false;
+                                    g_fraseInicio = false; g_fraseKills = 0; g_fraseCola.clear(); g_fraseUlt = 0;
+                                    if (window->modoMarionetas() && !g_marHooks) { g_marHooks = true; (void)cpu.write32(kAvHandle, 0xffffffffu); rebuildHooks(); LOG("multijugador: MARIONETAS: enganche de los balazos puesto\n"); }
+                                    LOG("multijugador: REPLICAS: arena lista (%s), a jugar\n", currentFog.c_str());
+                                } else {
+                                std::string j2txt; if (const char* j2p = envC("SF3O_PRUEBA_J2_EN")) j2txt = j2p;
+                                if (const char* dl = envC("SF3O_PRUEBA_J2_DELANTE")) {
+                                    std::uint32_t p1 = 0, pp1 = 0, a1 = 0, hd = 0, x1 = 0, y1 = 0, z1 = 0;
+                                    if (cpu.read32(0x8012d79cu, p1) && p1 && cpu.read32(p1 + 0xcu, pp1) && pp1 && cpu.read32(0x8012d890u, a1) && a1 && cpu.read32(a1 + 0x220u, hd) && cpu.read32(pp1, x1) && cpu.read32(pp1 + 4u, y1) && cpu.read32(pp1 + 8u, z1)) {
+                                        const double a = double(std::int32_t(hd)) * 6.283185307179586 / 4096.0, d = std::atof(dl);
+                                        char b[64]; std::snprintf(b, sizeof b, "%d,%d,%d", std::int32_t(x1) + int(sf3_lround(std::sin(a) * d)), std::int32_t(y1), std::int32_t(z1) + int(sf3_lround(std::cos(a) * d))); j2txt = b; } }
+                                if (const char* lo = envC("SF3O_PRUEBA_J2_LADO")) {
+                                    int dx = 0, dz = 0; std::uint32_t p1 = 0, pp1 = 0, x1 = 0, y1 = 0, z1 = 0;
+                                    if (std::sscanf(lo, "%d,%d", &dx, &dz) == 2 && cpu.read32(0x8012d79cu, p1) && p1 && cpu.read32(p1 + 0xcu, pp1) && pp1 && cpu.read32(pp1, x1) && cpu.read32(pp1 + 4u, y1) && cpu.read32(pp1 + 8u, z1)) {
+                                        char b[64]; std::snprintf(b, sizeof b, "%d,%d,%d", std::int32_t(x1) + dx, std::int32_t(y1), std::int32_t(z1) + dz); j2txt = b; } }
+                                if (!j2txt.empty()) {
+                                    const char* j2p = j2txt.c_str();
+                                    int x = 0, y = 0, z = 0; std::uint32_t per = 0, pp = 0, ob = 0;
+                                    if (std::sscanf(j2p, "%d,%d,%d", &x, &y, &z) == 3 && cpu.read32(0x8012dd30u, per) && per && cpu.read32(per + 0xcu, pp) && pp && cpu.read32(per + 8u, ob)) {
+                                        auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(x)); (void)cpu.write32(a + 4u, std::uint32_t(y)); (void)cpu.write32(a + 8u, std::uint32_t(z)); };
+                                        pon3(pp); pon3(pp + 0x40u); pon3(pp - 0x18u); if (ob) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        LOG("multijugador (prueba): J2 en %d %d %d\n", x, y, z); } }
+                                g_np.hostReady = true; st = 0; LOG("multijugador: versus: arena lista (%s)\n", currentFog.c_str());
+                                }
+                                break;
+                            default: break;
+                        }
+                    } else
+
+                    {
+                        static int st = 0; static std::uint64_t t = 0; static int left = 0;
+                        auto& R = extraRoster();
+                        if (window->on_chars_.empty()) {
+                            static const char* kNat[12] = {"Gabe", "Lian", "Gabe (desierto)", "Elsa Weissinger", "Gabe (selva)", "Lawrence Mujari", "Gabe (Londres)",
+                                                           "Teresa Lipan", "Chance (blindado)", "Lian (formal)", "Mendiga", "Gabe (ninja)"};
+                            std::vector<std::string> names;
+                            if (R.mgItems.empty()) for (auto* nm : kNat) names.push_back(nm);
+                            else for (const auto& it : R.mgItems) names.push_back(!it.name.empty() ? it.name : it.native >= 0 && it.native < 12 ? kNat[it.native] : "?");
+                            { std::vector<int> a; std::vector<char> us(R.mpItems.size(), 0); int no = 0; for (const auto& nm : names) { int k = -1; for (std::size_t q = 0; q < R.mpItems.size(); ++q) if (!us[q] && R.mpItems[q].name == nm) { k = int(q); us[q] = 1; break; } no += k < 0; a.push_back(k); } window->on_char_vs_ = a; LOG("multijugador: vs clasico: %zu personajes, %d no estan en el modo de 2 jugadores\n", a.size(), no); }
+if (R.mgRgb.size() == names.size()) window->on_char_rgb_ = R.mgRgb;
+                            window->on_chars_ = names;
+                        }
+                        auto w16 = [&](std::uint32_t a, std::uint16_t v) { (void)cpu.write16(a, v); };
+                        auto r8 = [&](std::uint32_t a) { std::uint8_t v = 0; (void)cpu.read8(a, v); return int(v); };
+                        if (window->takeOnlineStart()) {
+                            ++g_mjPartidaNum;
+
+                            g_mjYoMuerto = g_mjRevivir = false; g_mjReapFase = 0; g_mjQuietoHasta = 0; g_mjVivoDesde = 0; g_mjEstHasta = 0; g_mjDstCampo = 0; g_mjReapCampo = 0;
+                            g_mjEmpujaEn = g_mjAturdeOtra = g_mjEmpujado = 0; g_mjOjoEn = g_mjDiagOjoHasta = g_mjOjoFijoHasta = 0; g_mjModo2Hasta = g_mjArmaEn = g_mjCamaraHasta = 0;
+                            g_mjNegroIni = g_mjNegroFin = 0; g_mjMirarHasta = 0; g_mjProbando = 0; g_mjCuchF = 0; g_mjEscIni = 0; g_boomSupresaHasta = 0; g_mjExplCampo = ~0ull; g_explTblCampo = 0;
+                            g_fraseUlt = g_fraseProx = 0; g_lanzaTira = 0; g_r1Pulso = 0; g_ultBlancoCampo = 0; g_barraUlt = g_barraBaja = 0; g_marDisparo = g_marCabezaCampo = g_marAvisoCampo = g_marParpadeoCampo = g_marAsesinoCampo = 0;
+                            for (auto& gs : g_mjGas) gs = MjGas{};
+                            g_mjColocado = false; g_mjTapaDesde = fields; window->on_carga_fase_ = 0; if (!window->on_cover_.load()) window->on_cover_ = 1;
+                            if (window->inMission()) LOG("multijugador: EMPEZAR durante una partida: se espera al titulo\n");
+                            st = 1; t = fields; LOG("multijugador: arrancar (mapa %d tipo %d dificultad %d personaje %d)\n", window->on_arena_.load(), window->on_type_.load(), window->on_diff_.load(), window->on_char_.load());
+                        }
+                        g_diagPaso = "marca 5"; const bool selScreen = R.resident(cpu);
+                        if (static int lastSt = -1; st != lastSt) { LOG("multijugador: arranque paso %d (seleccion %d)\n", st, int(selScreen)); lastSt = st; }
+                        switch (st) {
+                            case 1:
+                                if (selScreen) { st = 4; t = fields; }
+                                else if (window->titleSub()) { static const int sub = envC("SF3O_SUB") ? std::atoi(envC("SF3O_SUB")) : 2; window->requestSubGo(sub); st = sub == 2 ? 3 : 0; t = fields; }
+                                else if (window->titleTop()) { window->requestTitleGo(0); st = 2; t = fields; }
+                                else if (fields > t + 50 * 120) { st = 0; LOG("multijugador: no se llego al titulo\n"); }
+                                if (((fields - t) % 100u) == 50u) { std::uint32_t a = 0, b = 0; std::uint8_t lvl = 0, act = 0; (void)cpu.read32(0x8015450cu, a); (void)cpu.read32(0x80154510u, b); (void)cpu.read8(0x80157420u, lvl); (void)cpu.read8(0x8014af10u, act);
+                                    LOG("multijugador: esperando el titulo: codigo %08x %08x nivel %u video %u saltable %d pc %08x\n", a, b, lvl, act, int(g_movie_skippable), cpu.state().pc); }
+                                break;
+                            case 2: if (window->titleSub()) { static const int sub = envC("SF3O_SUB") ? std::atoi(envC("SF3O_SUB")) : 2; window->requestSubGo(sub); st = sub == 2 ? 3 : 0; t = fields; } else if (fields > t + 50 * 3) { st = 1; LOG("multijugador: Juego Nuevo no entro: otra vez\n"); } break;
+                            case 3: if (selScreen) { st = 4; t = fields; } else if (fields > t + 50 * 20) st = 1; break;
+                            case 4:
+                                if (fields < t + 20) break;
+                                if (envC("SF3O_SOLO_SELECCION")) { st = 0; LOG("multijugador (prueba): parado en la seleccion\n"); break; }
+                                w16(0x8015c794u, 0xffff); w16(0x8015c796u, 0xffff); w16(0x801223f4u, 0xffff);
+                                for (std::uint32_t a = 0x8012d73cu; a <= 0x8012d740u; ++a) (void)cpu.write8(a, 5);
+                                {
+                                    const int cur = r8(0x8012d6f8u) % 5, want = window->on_type_.load();
+                                    left = ((want - cur) % 5 + 5) % 5;
+                                    std::vector<std::pair<std::uint16_t, int>> seq{{0, 6}};
+                                    for (int k = 0; k < left; ++k) { seq.push_back({0x0020, 8}); seq.push_back({0, 12}); }
+                                    window->injectPadSeqSoft(seq);
+                                    LOG("multijugador: tipo %d -> %d (%d pulsaciones)\n", cur, want, left);
+                                }
+                                st = 5; t = fields; break;
+                            case 5:
+                                if (!window->padSeqIdle() || fields < t + 10) break;
+                                {
+                                    const int cur = std::clamp(int(r8(0x8015c76cu)), 0, 4), want = window->on_diff_.load();
+                                    std::vector<std::pair<std::uint16_t, int>> seq{{0x0040, 8}, {0, 14}};
+                                    for (int k = cur; k < want; ++k) { seq.push_back({0x0020, 8}); seq.push_back({0, 12}); }
+                                    for (int k = cur; k > want; --k) { seq.push_back({0x0080, 8}); seq.push_back({0, 12}); }
+                                    window->injectPadSeqSoft(seq);
+                                    LOG("multijugador: dificultad %d -> %d\n", cur, want);
+                                }
+                                st = 6; t = fields; break;
+                            case 6:
+                                if (!window->padSeqIdle() || fields < t + 10) break;
+                                window->injectPadSeqSoft({{0x0010, 8}, {0, 14}, {0x0010, 8}, {0, 14}, {0x0010, 8}, {0, 14}});
+                                left = 0; st = 8; t = fields; break;
+                            case 8:
+                                if (!window->padSeqIdle() || fields < t + 8) break;
+                                {
+                                    static int first = -1;
+                                    const int cur = r8(0x8012d734u);
+                                    if (left == 0) first = cur;
+                                    if (envC("SF3O_ARENAS_LOG")) LOG("multijugador: arena en la lista: %d\n", cur);
+
+                                    if (const char* cap = envC("SF3O_CAPTURAR_ARENAS")) {
+                                        static std::set<int> hechas;
+                                        if (fields < t + 45) break;
+                                        if (!hechas.count(cur)) {
+                                            hechas.insert(cur);
+                                            const auto dir = std::filesystem::path(pakfs::dataPath("sala_mapas")); std::error_code ec; std::filesystem::create_directories(dir, ec);
+                                            int sw = 0, sh = 0; const auto rgb = screenRgb(gpu.soft, sw, sh);
+                                            char nm[64]; int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                                            if (std::sscanf(cap, "%d,%d,%d,%d", &x0, &y0, &x1, &y1) == 4 && x1 <= sw && y1 <= sh) {
+                                                std::snprintf(nm, sizeof nm, "ARENA%02d.bmp", cur + 1);
+                                                const bool ok = saveBmpRgb((dir / nm).string(), rgb, sw, x0, y0, x1, y1);
+                                                LOG("capturar arenas: arena %d -> %s %s (%dx%d de %dx%d)\n", cur + 1, nm, ok ? "guardada" : "ERROR", x1 - x0, y1 - y0, sw, sh);
+                                            } else {
+                                                std::snprintf(nm, sizeof nm, "pantalla_ARENA%02d.ppm", cur + 1); dumpScreen(gpu.soft, (dir / nm).string());
+                                                LOG("capturar arenas: arena %d -> %s (%dx%d)\n", cur + 1, nm, sw, sh);
+                                            }
+                                        }
+                                        if (hechas.size() >= 10 || left >= 24) { LOG("capturar arenas: fin (%zu arenas)\n", hechas.size()); window->quit = true; st = 0; break; }
+                                        window->injectPadSeqSoft({{0x0020, 8}, {0, 12}}); ++left; t = fields; break;
+                                    }
+                                    const bool back = left >= 3 && cur == first;
+                                    const int quiero = window->on_arena_.load() >= 10 ? 0 : window->on_arena_.load();
+                                    if (cur != quiero && left < 24 && !back) { window->injectPadSeqSoft({{0x0020, 8}, {0, 12}}); ++left; t = fields; break; }
+                                    if (back) LOG("multijugador: la arena %d no esta en este tipo de partida\n", window->on_arena_.load());
+                                }
+                                LOG("multijugador: arena %d (pedida %d, %d pulsaciones)\n", r8(0x8012d734u), window->on_arena_.load(), left);
+                                {
+                                    const int c = window->on_char_.load();
+                                    if (R.mgItems.empty()) (void)cpu.write8(R.A.idxP1, std::uint8_t(std::clamp(c, 0, 11)));
+                                    else if (c >= 0 && c < R.total()) {
+                                        R.v = c;
+                                        (void)cpu.write8(R.A.idxP1, std::uint8_t(R.gOf(c)));
+                                        if (R.virtOf(c)) R.wstr(cpu, R.stemAddr(c), R.mg[std::size_t(R.mgItems[std::size_t(c)].virt)].stem, 16);
+                                        R.applyName(cpu);
+                                    }
+                                }
+                                if (const int ar = envC("SF3O_MJ_ARENA_FORZADA") ? std::atoi(envC("SF3O_MJ_ARENA_FORZADA")) : window->on_arena_.load(); ar >= 10) {
+                                    g_mjArena2 = ar; LOG("multijugador: arena de 2 jugadores: el minijuego carga ARENA%02d en lugar de ARENA%02d\n", ar + 1, r8(0x8012d734u) + 1); }
+                                else g_mjArena2 = -1;
+                                if (!envC("SF3O_MJ2_HIBRIDO") && window->image) {
+                                    const int ka = std::clamp((g_mjArena2 >= 0 ? g_mjArena2 : window->on_arena_.load()) + 1, 1, 43); const std::uint64_t hu = window->mapaClave(ka); const auto it = g_mjFogHuella.find(ka);
+                                    if (it == g_mjFogHuella.end() || it->second != hu) { LOG("multijugador: ARENA%02d: otro mapa (huella %016llx, carpeta \"%s\"): se prepara\n", ka, (unsigned long long)hu, mjEditorCarpeta(ka).c_str()); mjMapaFog(*window->image, ka, true, hu); }
+                                    g_mjPuntosFog.clear(); window->mjMarcasOlvida(); }
+                                window->injectPadSeqSoft({{0, 15}, {0x4000, 12}, {0, 4}});
+                                LOG("multijugador: personaje puesto, X\n");
+                                st = 7; t = fields; break;
+                            case 7:
+                                if (window->recentWorld() && !selScreen && window->debug_cur_mission_.load() >= 19) { st = 0; window->on_carga_fase_ = 2; LOG("multijugador: partida empezada\n"); break; }
+                                if (window->padSeqIdle() && fields > t + 75) { window->injectPadSeqSoft({{0x4000, 12}, {0, 4}}); t = fields; LOG("multijugador: X (instrucciones)\n"); }
+                                if (fields > t + 50 * 60) st = 0;
+                                break;
+                            default: break;
+                        }
+                    }
+#endif
                     if (pendGo >= 0) {
                         if (titleLevel() != pendLvl) pendGo = -1;
                         else if (fields > pendAt + 8 && window->padSeqIdle()) { if (pendTries < 30) pressGo(pendGo, pendLvl); else pendGo = -1; }
                     }
+                    if (static const int dc = envC("SF3N_DIAG_CONTACTOS") ? std::max(1, std::atoi(envC("SF3N_DIAG_CONTACTOS"))) : 0; dc && fields % std::uint64_t(dc) == 0) {
+
+                        auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                        auto r16 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a & ~3u, v); return std::int32_t(std::int16_t(std::uint16_t(v >> ((a & 2u) * 8u)))); };
+                        auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80200000u; };
+                        for (int jj = 0; jj < 2; ++jj) {
+                            const std::uint32_t per = r32(jj ? 0x8012dd30u : 0x8012d79cu); if (!okp(per)) continue;
+                            const std::uint32_t obj = r32(per + 8u); if (!okp(obj)) continue;
+                            std::map<std::uint32_t, int> juego;
+                            int nj = 0, otros = 0;
+                            if (static int nchk = 0, nmal = 0; true) {
+                                for (std::uint32_t nd = r32(obj + 0x28u); okp(nd) && nchk < 100000; nd = r32(nd + 4u)) {
+                                    const std::uint32_t t = r32(nd + 0x1cu); if (t != 3u && t != 4u) continue;
+                                    const std::uint32_t s1 = r32(nd + 0xcu) - (t == 4u ? 4u : 0xfu); const std::uint32_t w3 = r32(s1 + 0xcu);
+                                    const std::uint16_t nx = std::uint16_t(std::int32_t(w3 << 24) >> 18), ny = std::uint16_t(std::int32_t((w3 & 0xff00u) << 16) >> 18), nz = std::uint16_t((std::int32_t(w3 << 8) >> 18) & 0xffc0);
+                                    ++nchk; const bool bien = r32(nd + 0x14u) == (std::uint32_t(nx) | (std::uint32_t(ny) << 16)) && (r32(nd + 0x18u) & 0xffffu) == nz && r32(nd + 0x10u) == nd + 0x14u && r32(nd + 8u) == 0u;
+                                    if (!bien && nmal++ < 10) LOG("CNODO distinto %08x: %08x %08x %08x %08x %08x (calc %04x %04x %04x)\n", nd, r32(nd + 8u), r32(nd + 0x10u), r32(nd + 0x14u), r32(nd + 0x18u), w3, nx, ny, nz);
+                                }
+                                if (fields % 1000u == 0u) LOG("CNODO comprobados %d, distintos %d\n", nchk, nmal); }
+                            for (std::uint32_t nd = r32(obj + 0x28u); okp(nd) && nj < 2000; nd = r32(nd + 4u), ++nj) {
+                                const std::uint32_t t = r32(nd + 0x1cu); if (t == 3u || t == 4u) juego[r32(nd + 0x20u)] = int(t) * 10 + (r16(nd + 0x1au) & 1); else ++otros; }
+                            const std::uint32_t pp = r32(per + 0xcu);
+                            const std::int32_t px = std::int32_t(r32(pp)), py = std::int32_t(r32(pp + 4u)), pz = std::int32_t(r32(pp + 8u));
+                            const std::int32_t ex = r16(per + 0x10u), ey = r16(per + 0x12u), ez = r16(per + 0x14u);
+                            const std::int32_t R = std::int32_t(r32(0x801219c0u));
+                            if (static bool tb = false; !tb && envC("SF3N_DIAG_CONTACTOS_TABLA") && !sf3_salas_vistas().empty()) { tb = true;
+                                for (const std::uint32_t sala : sf3_salas_vistas()) for (std::uint32_t a = 0x80010000u; a < 0x80200000u; a += 4u) if (r32(a) == sala) {
+                                    std::string h; for (int q = -4; q < 12; ++q) { char b[16]; std::snprintf(b, sizeof b, " %08x", r32(a + 4u * std::uint32_t(q))); h += b; } LOG("CTABLA sala %08x en %08x:%s\n", sala, a, h.c_str()); } }
+                            if (static int busc = 0; busc < 12 && envC("SF3N_DIAG_CONTACTOS_BUSCA")) { ++busc;
+                                for (std::uint32_t a = 0x80010000u; a < 0x80200000u; a += 4u) if (r32(a + 8u) == obj && (jj == 1 || (std::abs(r16(a + 0x10u) - px) < 400 && std::abs(r16(a + 0x14u) - pz) < 400)))
+                                    LOG("CBUSCA J%d obj %08x per %08x: %08x +10 %d %d %d +16 %d (pos %d %d %d)\n", jj + 1, obj, per, a, r16(a + 0x10u), r16(a + 0x12u), r16(a + 0x14u), r16(a + 0x16u), px, py, pz); }
+                            static const int centro = envC("SF3N_DIAG_CONTACTOS_CENTRO") ? std::atoi(envC("SF3N_DIAG_CONTACTOS_CENTRO")) : 0;
+                            const std::int32_t cx = centro ? ex : px, cy = centro ? ey : -py, cz = centro ? ez : pz;
+                            std::map<std::uint32_t, int> mio;
+                            std::set<std::uint32_t> trozos;
+                            for (const std::uint32_t sala : sf3_salas_vistas()) for (std::uint32_t q = 1; q < 64; ++q) { const std::uint32_t t = r32(sala + 4u * q); if (!okp(t)) break; trozos.insert(t); }
+                            for (const std::uint32_t emd : trozos) {
+                                const std::int32_t x0 = r16(emd + 8u), z0 = r16(emd + 0xau), x1 = r16(emd + 0xcu), z1 = r16(emd + 0xeu);
+                                if (cx < x0 - 0x130 || cx > x1 + 0x130 || cz < z0 - 0x130 || cz > z1 + 0x130) continue;
+                                const std::int32_t np = r16(emd + 4u); const std::uint32_t s2 = emd + r32(emd + 0x24u);
+                                for (std::int32_t k = 0; k < np && k < 4000; ++k) {
+                                    const std::uint32_t s1 = emd + 0x2cu + 0x10u * std::uint32_t(k);
+                                    const std::uint32_t w0 = r32(s1), w1 = r32(s1 + 4u), w2 = r32(s1 + 8u), w3 = r32(s1 + 0xcu);
+                                    if (!w3) continue;
+                                    if (envC("SF3N_DIAG_CONTACTOS_B26ON") && (w0 & 0x04000000u)) continue;
+                                    const bool cuad = std::int32_t(w0) < 0;
+                                    std::uint32_t off[4] = {(w1 >> 22) & 0x3fcu, (w2 >> 14) & 0x3fcu, (w2 >> 22) & 0x3fcu, (w2 << 2) & 0x3fcu};
+                                    int marca = -1;
+
+                                    const int ylim = envC("SF3N_DIAG_CONTACTOS_YLIM") ? std::atoi(envC("SF3N_DIAG_CONTACTOS_YLIM")) : r16(0x801219bcu);
+                                    static const int xzlim = envC("SF3N_DIAG_CONTACTOS_XZLIM") ? std::atoi(envC("SF3N_DIAG_CONTACTOS_XZLIM")) : 0x130;
+                                    bool todos = true;
+                                    for (int v = 0; v < 3 && ylim > 0; ++v) { const std::uint32_t va = s2 + off[v]; if (std::abs(r16(va) - cx) > xzlim || std::abs(r16(va + 4u) - cz) > xzlim || std::abs(r16(va + 2u) - cy) > ylim) { todos = false; break; } }
+                                    if (!todos) continue;
+                                    for (int v = 0; v < (cuad ? 4 : 3); ++v) {
+                                        const std::uint32_t va = s2 + off[v];
+                                        if (std::abs(r16(va) - cx) > R || std::abs(r16(va + 4u) - cz) > R) continue;
+                                        if (std::abs(r16(va + 2u) - cy) <= R) { marca = 0; break; }
+                                        marca = 1;
+                                    }
+                                    if (marca >= 0) mio[s2 + off[0]] = (cuad ? 4 : 3) * 10 + marca;
+                                    if (marca >= 0 && envC("SF3N_DIAG_CONTACTOS_VERT")) {
+                                        int mxz = 0, my = 0, mny = 1 << 30; for (int v = 0; v < (cuad ? 4 : 3); ++v) { const std::uint32_t va = s2 + off[v]; mxz = std::max({mxz, std::abs(r16(va) - cx), std::abs(r16(va + 4u) - cz)}); my = std::max(my, std::abs(r16(va + 2u) - cy)); mny = std::min(mny, r16(va + 2u) - cy); }
+                                        LOG("CVERT J%d %s trozo %08x %08x tipo %d marca %d maxXZ %d maxY %d minDY %d normal %08x w0 %08x\n", jj + 1, juego.count(s2 + off[0]) ? "JUEGO" : "soloC", emd, s2 + off[0], cuad ? 4 : 3, marca, mxz, my, mny, w3, w0);
+                                    }
+                                }
+                            }
+                            if (static int dumps = 0; dumps < 2 && jj == 0 && !juego.empty()) { ++dumps;
+                                for (const std::uint32_t emd : sf3_salas_vistas()) { std::string h; for (int q = 0; q < 0x2c; q += 4) { char b[16]; std::snprintf(b, sizeof b, " %08x", r32(emd + std::uint32_t(q))); h += b; } LOG("CONTACTOS sala %08x:%s\n", emd, h.c_str()); }
+                                int q = 0; for (std::uint32_t nd = r32(obj + 0x28u); okp(nd) && q < 6; nd = r32(nd + 4u), ++q) { std::string h; for (int o = 0; o < 0x30; o += 4) { char b[16]; std::snprintf(b, sizeof b, " %08x", r32(nd + std::uint32_t(o))); h += b; } LOG("CONTACTOS nodo %08x:%s\n", nd, h.c_str()); }
+                            }
+                            if (envC("SF3N_DIAG_CONTACTOS_SOLOJ")) for (const auto& [a, v] : juego) if (!mio.count(a)) {
+                                LOG("CSOLOJ J%d %08x tipo %d dx %d dy %d dz %d (pos %d %d %d)\n", jj + 1, a, v, r16(a) - cx, r16(a + 2u) - cy, r16(a + 4u) - cz, px, py, pz); }
+                            int ambos = 0, igualMarca = 0; for (const auto& [a, v] : juego) if (auto it = mio.find(a); it != mio.end()) { ++ambos; igualMarca += it->second == v; }
+                            LOG("CONTACTOS J%d campo %llu: juego %zu (otros %d) C %zu, en los dos %d (marca igual %d), solo juego %zu, solo C %zu; pos %d %d %d per+10 %d %d %d R %d trozos %zu\n", jj + 1, (unsigned long long)fields,
+                                juego.size(), otros, mio.size(), ambos, igualMarca, juego.size() - std::size_t(ambos), mio.size() - std::size_t(ambos), px, py, pz, ex, ey, ez, R, trozos.size());
+                        }
+                    }
+                    if (window) {
+                        std::uint32_t nx = 0; (void)cpu.read32(0x80768000u, nx); nx = std::min<std::uint32_t>(nx, 6u);
+                        if (!g_modoNPuesto) nx = 0;
+                        for (std::uint32_t q = 0; q < nx; ++q) { std::uint32_t per = 0, pp = 0, x = 0, z = 0; (void)cpu.read32(0x80768020u + 4u * q, per); if (per) (void)cpu.read32(per + 0xcu, pp); if (pp) { (void)cpu.read32(pp, x); (void)cpu.read32(pp + 8u, z); } window->extra_pos_[q][0] = std::int32_t(x); window->extra_pos_[q][1] = std::int32_t(z); }
+                        window->extra_n_ = int(nx);
+                    }
+#ifdef SF3_MULTIJUGADOR
+
+                    {   const bool mjPedido = envC("SF3O_MINIJUEGO") != nullptr;
+                        if (static const char* vv = envC("SF3O_MJ_VOLCAR"); vv) {
+                            static std::vector<std::uint64_t> at = [] { std::vector<std::uint64_t> v; std::string t(envC("SF3O_MJ_VOLCAR")); std::size_t p = 0; while (p < t.size()) { auto q = t.find(',', p); if (q == std::string::npos) q = t.size(); v.push_back(std::strtoull(t.substr(p, q - p).c_str(), nullptr, 10)); p = q + 1; } return v; }();
+                            if (std::find(at.begin(), at.end(), fields) != at.end()) { char nm[64]; std::snprintf(nm, sizeof nm, "mjram_%06llu.bin", (unsigned long long)fields);
+                                if (FILE* f = std::fopen(nm, "wb")) { auto r = cpu.ram(); std::fwrite(r.data(), 1, r.size(), f); std::fclose(f); } } }
+                        g_mjOn = mjPedido && window->inMission() && window->debug_cur_mission_.load() >= 19;
+                        window->on_mj_ = g_mjOn;
+                        if (g_mjOn) g_mjPartida = true; else if (window->titleTop() || window->titleSub()) g_mjPartida = false;
+                        if (g_mjOn) {
+                            auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                            auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+
+                            if (envC("SF3O_MJ_DIAG_ESCENA")) { static std::uint32_t escAnt = 0xffffffffu; static std::uint64_t escCampo = 0;
+                                const std::uint32_t esc = r32(0x80122334u); std::uint8_t activa = 0; (void)cpu.read8(0x80122420u, activa);
+                                static bool hecha = false;
+                                if (esc != escAnt) { escAnt = esc; escCampo = fields; hecha = false; }
+                                std::uint16_t espera = 0; (void)cpu.read16(0x80121e38u, espera);
+                                if (envC("SF3O_MJ_DIAG_ESCENA") && esc != 0xffffffffu && (fields % 10u) == 0u) LOG("MJ: escena %u activa %d espera %u\n", esc, int(activa), unsigned(espera));
+                                (void)hecha; (void)escCampo; }
+                            static std::uint64_t mjIni = 0; if (!mjIni) { mjIni = fields; LOG("MJ: partida del minijuego (mision %d) en el campo %llu\n", window->debug_cur_mission_.load(), (unsigned long long)fields); }
+                            {
+
+                                const bool escena = r32(0x80122334u) != 0xffffffffu && !envC("SF3O_MJ_CON_ESCENA") && envC("SF3O_MJ_TAPA");
+
+                                const bool tapaInicio = (!g_mjColocado || g_mjNegroIni) && g_mjTapaDesde && fields < g_mjTapaDesde + 50u * 45u && !envC("SF3O_MJ_SIN_TAPA_CARGA");
+                                if (tapaInicio && window->on_carga_fase_.load() == 0) window->on_carga_fase_ = 1;
+                                if (escena || tapaInicio) { if (window->on_cover_.load() == 0) window->on_cover_ = 1; }
+                                else if (window->on_cover_.load()) { window->on_cover_ = 0; if (g_mjTapaDesde) LOG("MJ: pantalla de carga fuera (%s, %.1f s) [campo %llu]\n", g_mjColocado ? "colocado" : "tope", double(fields - g_mjTapaDesde) / 50.0, (unsigned long long)fields); g_mjTapaDesde = 0; } }
+                            const std::uint32_t per1 = r32(0x8012d79cu);
+                            if (g_mjMunHud) { g_mjMunHud = false; if (const std::uint32_t vwA = r32(0x8011746cu); okp(vwA)) { const std::uint32_t aA[1] = {vwA}; bios.gameCall(0x8005e590u, aA, 1, pilaJuego(cpu, 0x200u), false); } }
+
+                            if (fields % 10u == 0u && okp(per1)) { const std::uint32_t pq = r32(per1 + 0xcu), ot = r32(0x80121bfcu), tt = r32(0x801222ecu), n = r32(0x8012db74u); std::uint16_t yo = 0;
+                                if (okp(pq) && okp(ot) && okp(tt) && n >= 1u && n <= 8u && cpu.read16(per1 + 2u, yo)) for (std::uint32_t q = 0; q < n; ++q) { std::uint16_t ob = 0xffff, ty = 0; (void)cpu.read16(0x8012db74u + 36u + 2u * q, ob);
+                                    if (ob >= r32(0x801222b4u)) continue; const std::uint32_t o = ot + 76u * ob, cl = r32(o); if (cl >= 1000u || !cpu.read16(tt + 20u * cl, ty) || (ty != 0x47u && ty != 0x48u)) continue;
+                                    const double lejos = std::hypot(double(std::int32_t(r32(pq))) - double(std::int32_t(r32(o + 0x18u))), double(std::int32_t(r32(pq + 8u))) - double(std::int32_t(r32(o + 0x20u)))); if (lejos < 600.0) continue;
+                                    const std::uint32_t aL[2] = {yo, ob}; bios.gameCall(0x800ad7e8u, aL, 2, pilaJuego(cpu, 0x200u), false); LOG("MJ: el objeto %u ya no esta a mi alcance (a %.0f) [campo %llu]\n", ob, lejos, (unsigned long long)fields); break; } }
+
+                            if (static const char* pe = envC("SF3O_PRUEBA_EMPUJON"); pe && okp(per1)) { static std::set<std::uint64_t> ya; const std::uint32_t pq = r32(per1 + 0xcu);
+                                for (const char* c = pe; c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) if (const std::uint64_t f = std::uint64_t(std::atof(c) * 50.0); fields >= f && fields < f + 5u && ya.insert(f).second && okp(pq)) { g_mjEmpujaEn = fields; g_mjEmpujaDe[0] = double(std::int32_t(r32(pq))) + 1000.0; g_mjEmpujaDe[2] = double(std::int32_t(r32(pq + 8u))); } }
+                            if (double oE[3]; window->popEmpujon(oE)) { g_mjEmpujaEn = fields; for (int i = 0; i < 3; ++i) g_mjEmpujaDe[i] = oE[i]; }
+                            if (const int da = window->demo_arma_.exchange(0); da > 0 && okp(per1)) { const std::uint32_t aD[3] = {per1, std::uint32_t(da), 0u}; bios.gameCall(0x8006606cu, aD, 3, pilaJuego(cpu, 0x180u), false); }
+                            if (const int mu = window->gir_muni_.exchange(0); mu > 0) { const std::uint32_t aM = 0x8012d7e0u + 4u * 36u; std::uint16_t re = 0; if (cpu.read16(aM, re)) (void)cpu.write16(aM, std::uint16_t(std::min(int(window->kGirReserva), int(std::int16_t(re)) + mu)));
+                                g_mjMunHud = true; const std::uint32_t aS[4] = {1u, 0x18u, 0u, 0u}; bios.gameCall(0x8008fa58u, aS, 4, pilaJuego(cpu, 0x200u), false);
+                                LOG("MJ: municion flotante: reserva %u -> %d [campo %llu]\n", unsigned(re), std::min(int(window->kGirReserva), int(std::int16_t(re)) + mu), (unsigned long long)fields); }
+                            if (window->lmsPartida() && okp(per1)) {
+                    constexpr std::uint32_t aG = 0x8012d7e0u + 4u * 32u, iG = 0x8012d7dcu; std::uint16_t hay = 0, inv = 0; (void)cpu.read16(aG + 2u, hay); (void)cpu.read16(iG, inv); static std::uint64_t vacia = 0;
+                    if (const int g = window->gir_gas_.exchange(0); g > 0) { hay = std::uint16_t(std::min(int(window->kGirGasMax), (inv & 1u ? int(hay) : 0) + g)); mjPonMun(cpu, 32u, hay, 0); (void)cpu.write16(iG, std::uint16_t(inv | 1u)); vacia = 0;
+                        g_mjMunHud = true; const std::uint32_t aS[4] = {1u, 0x18u, 0u, 0u}; bios.gameCall(0x8008fa58u, aS, 4, pilaJuego(cpu, 0x200u), false); LOG("MJ: granada de gas: llevo %u [campo %llu]\n", unsigned(hay), (unsigned long long)fields); }
+                    else if (!(inv & 1u) || hay) vacia = 0;
+                    else if (!vacia) vacia = fields;
+                    else if (fields - vacia >= 50u) { std::uint8_t cur = 0; (void)cpu.read8(0x8012d880u, cur); vacia = 0; (void)cpu.write16(iG, std::uint16_t(inv & ~1u)); if (cur == 32u) { const std::uint32_t aR[3] = {per1, 36u, 0u}; bios.gameCall(0x8006606cu, aR, 3, pilaJuego(cpu, 0x180u), false); } LOG("MJ: sin granadas de gas: al revolver (tenia la %u) [campo %llu]\n", unsigned(cur), (unsigned long long)fields); } }
+                if (static std::uint64_t mira = 0, tope = 0; mira && fields >= mira) { if (const std::uint32_t pq = okp(per1) ? r32(per1 + 0xcu) : 0u; okp(pq)) LOG("MJ: empujon: ahora en %d %d %d, accion %08x [campo %llu]\n", std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)), okp(r32(per1 + 0x10u)) ? r32(r32(per1 + 0x10u) + 0xcu) : 0u, (unsigned long long)fields); mira = fields < tope ? fields + 10u : 0u; }
+                            else if (g_mjEmpujaEn && fields >= g_mjEmpujaEn) { g_mjEmpujaEn = 0; g_mjEmpujado = fields; const std::uint32_t stE = okp(per1) ? r32(per1 + 0x18u) : 0u, pq = okp(per1) ? r32(per1 + 0xcu) : 0u, S = okp(per1) ? r32(per1 + 0x10u) : 0u; std::uint16_t vi = 0, ix = 0xffff;
+                                if (okp(stE) && okp(pq) && okp(S) && cpu.read16(stE + 8u, vi) && std::int16_t(vi) > 0 && !(r32(S) & 0x40000u) && cpu.read16(per1 + 2u, ix) && !envC("SF3O_MJ_UAS_SIN_EMPUJON")) {
+                                    const double dx = double(std::int32_t(r32(pq))) - g_mjEmpujaDe[0], dz = double(std::int32_t(r32(pq + 8u))) - g_mjEmpujaDe[2], n = std::hypot(dx, dz), fz = window->lmsPartida() ? 1.4 : 1.0, k = n > 1.0 ? 98304.0 * fz / n : 0.0;
+                                    for (std::uint32_t o : {0x60u, 0x64u, 0x68u}) (void)cpu.write32(pq + o, 0u);
+                                    (void)cpu.write32(pq + 0x70u, r32(pq + 0x70u) + std::uint32_t(std::int32_t(sf3_lround(dx * k)))); const std::int32_t yE = std::int32_t(r32(pq + 4u)), sE = window->dePieEn(std::int32_t(r32(pq)), yE, std::int32_t(r32(pq + 8u))); const bool enSuelo = sE != INT32_MIN && std::abs(sE - yE) <= 24;
+                                    if (enSuelo) (void)cpu.write32(pq + 0x74u, r32(pq + 0x74u) + std::uint32_t(0x10cc0 * std::min(1.15, fz)));
+                                    (void)cpu.write32(pq + 0x78u, r32(pq + 0x78u) + std::uint32_t(std::int32_t(sf3_lround(dz * k))));
+                                    const bool aturde = fields >= g_mjAturdeOtra && mjPonTambaleo(cpu); if (aturde) { g_mjAturdeOtra = fields + 75u; const std::uint32_t aT[2] = {std::uint32_t(ix), 147u}; bios.gameCall(0x80043dc4u, aT, 2, pilaJuego(cpu, 0x200u), false); }
+                                    if (static int ne = 0; ne++ < 40) { LOG("MJ: empujon de la UAS-12%s: estoy en %d %d %d, desde %.0f %.0f, accion %08x [campo %llu]\n", aturde ? " con tambaleo" : "", std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)), g_mjEmpujaDe[0], g_mjEmpujaDe[2], r32(S + 0xcu), (unsigned long long)fields); mira = fields + 10u; tope = fields + 50u; } } }
+
+                            if (okp(per1) && g_mjArmasPuestas && window->inMission() && !envC("SF3O_BLINDAJE_SIN_TOPE")) { const std::uint32_t stB = r32(per1 + 0x18u); std::uint16_t bl = 0, vi = 0; const std::uint16_t tope = mjBlindajeIni(*window);
+                                if (okp(stB) && cpu.read16(stB + 6u, bl) && cpu.read16(stB + 8u, vi) && std::int16_t(vi) > 0 && std::int16_t(bl) > std::int16_t(tope)) { (void)cpu.write16(stB + 6u, tope);
+                                    if (static int nl = 0; nl++ < 20) LOG("MJ: blindaje %u: por encima del de la sala, se queda en %u [campo %llu]\n", unsigned(bl), unsigned(tope), (unsigned long long)fields); } }
+                            if (okp(per1) && g_mjArmasPuestas && window->inMission() && !envC("SF3O_ARMAS_SIN") && (fields % 5u) == 0u) {
+                                const int cambiar = mjArmasSala(cpu, *window, false); if (cambiar >= 0) { { const std::uint32_t aE[3] = {per1, std::uint32_t(cambiar), 0u}; bios.gameCall(0x8006606cu, aE, 3, pilaJuego(cpu, 0x180u), false); }
+                                    if (static int nl = 0; nl++ < 10) LOG("MJ: arma de la mano deshabilitada: a la %d\n", cambiar); } }
+                            if (const char* mk = envC("SF3O_MJ_MARCAR")) {
+                                window->mj_debug_ = true;
+                                for (const char* c = mk; c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) { double sg = 0; int tp = 0;
+                                    if (std::sscanf(c, "%lf:%d", &sg, &tp) == 2 && fields == mjIni + std::uint64_t(sg * 50.0)) { if (tp == 9) window->mj_borrar_punto_ = true; else if (tp == 8) window->mj_probar_ = true; else if (tp == 6 || tp == 7) window->mjCambiaCont(tp == 6 ? -1 : 1); else { window->mj_tipo_ = tp & 3; window->mj_grabar_punto_ = true; } } } }
+                            {
+                                const std::string ar = mjArenaDe(currentFog); const std::uint32_t pq = okp(per1) ? r32(per1 + 0xcu) : 0u;
+                                if (!ar.empty() && window->mj_marcas_arena_ != ar) window->mjMarcasCarga(ar);
+                                std::int32_t x = 0, y = 0, z = 0; bool hay = false;
+                                if (okp(pq)) { x = std::int32_t(r32(pq)); z = std::int32_t(r32(pq + 8u)); y = std::int32_t(r32(pq + 4u)); const std::int32_t yp = window->dePieEn(x, y, z); if (yp != INT32_MIN && std::abs(yp - y) < 60) y = yp; hay = true;
+                                    window->mj_yo_[0] = x; window->mj_yo_[1] = y; window->mj_yo_[2] = z; }
+                                window->mj_yo_ok_ = hay;
+                                if (window->mj_grabar_punto_.exchange(false) && hay && !ar.empty()) {
+                                    const std::uint32_t plq = r32(0x8012d890u); const int h = okp(plq) ? (int(std::int32_t(r32(plq + 0x218u))) & 4095) : 0;
+                                    const char tp = BootWindow::kMjTipos[window->mj_tipo_.load() & 3];
+                                    const int ct = (tp == 'C' || tp == 'A') ? window->mj_cont_.load() : -1;
+                                    const int n = window->mjMarcaAnade(tp, x, y, z, h, ct);
+                                    if (tp == 'J') g_mjPuntosFog.clear();
+                                    char b[160]; if (tp == 'C' || tp == 'A') std::snprintf(b, sizeof b, "Marcado: %s con %s (%d de ese tipo en este mapa)", BootWindow::mjTipoNombre(tp), window->mjContNombre(tp, ct).c_str(), n);
+                                    else std::snprintf(b, sizeof b, "Marcado: %s (%d de ese tipo en este mapa)", BootWindow::mjTipoNombre(tp), n); window->notify(b);
+                                    LOG("MJ: F9: %s %c %d %d %d rumbo %d (%d de ese tipo)\n", ar.c_str(), tp, x, y, z, h, n); }
+                                if (window->mj_borrar_punto_.exchange(false) && hay) { BootWindow::MjMarca q{};
+                                    if (window->mjMarcaBorraCerca(x, y, z, q)) { if (q.tipo == 'J') g_mjPuntosFog.clear(); char b[128]; std::snprintf(b, sizeof b, "Borrado: %s", BootWindow::mjTipoNombre(q.tipo)); window->notify(b);
+                                        LOG("MJ: borrado %c %d %d %d\n", q.tipo, q.p[0], q.p[1], q.p[2]); }
+                                    else window->notify("No hay ningun punto cerca para borrar"); }
+                                {
+                                    std::lock_guard<std::mutex> lk(window->mj_armas_mtx_);
+                                    if (window->mj_armas_.empty()) for (int k = 1; k <= 39; ++k) { std::uint32_t np = 0; (void)cpu.read32(0x80132b70u + 36u * std::uint32_t(k), np); if (!okp(np)) continue;
+                                        std::string gn; bool bien = true; for (int i = 0; i < 20; ++i) { std::uint8_t c = 0; if (!cpu.read8(np + std::uint32_t(i), c) || !c) break; if (c < 32 || c > 126) { bien = false; break; } gn += char(c); }
+                                        if (const auto pt = gn.find('.'); pt != std::string::npos) gn.resize(pt); if (bien && gn.size() >= 2) window->mj_armas_.push_back({k, gn}); } }
+                                if (window->mj_probar_.exchange(false) && hay) {
+                                    const auto js = window->mjMarcasDe('J'); double bd = 1e18; const BootWindow::MjMarca* mb = nullptr;
+                                    for (const auto& m : js) { const double d = std::hypot(double(m.p[0] - x), double(m.p[2] - z)) + 0.5 * std::fabs(double(m.p[1] - y)); if (d < bd) { bd = d; mb = &m; } }
+                                    if (!mb) window->notify("No hay salidas de jugador marcadas en este mapa");
+                                    else { g_mjForzado = {{mb->p[0], mb->p[1], mb->p[2]}, mb->rumbo}; g_mjHayForzado = true; window->testHit(3000);
+                                        window->notify("Probando la salida mas cercana: reapareces en ella");
+                                        LOG("MJ: probar salida %d %d %d rumbo %d\n", mb->p[0], mb->p[1], mb->p[2], mb->rumbo); } }
+                                if (window->mj_debug_.load() && hay) {
+                                    static const void* ultCerca = nullptr; static std::string ultTxt; std::string txt;
+                                    { std::lock_guard<std::mutex> lk(window->mj_marcas_mtx_);
+                                      for (const auto& m : window->mj_marcas_) if ((m.tipo == 'C' || m.tipo == 'A') && std::hypot(double(m.p[0] - x), double(m.p[2] - z)) < 120.0 && std::abs(m.p[1] - y) < 120) { txt = std::string(BootWindow::mjTipoNombre(m.tipo)) + ": "; break; } }
+                                    if (!txt.empty()) { std::lock_guard<std::mutex> lk(window->mj_marcas_mtx_);
+                                      for (const auto& m : window->mj_marcas_) if ((m.tipo == 'C' || m.tipo == 'A') && std::hypot(double(m.p[0] - x), double(m.p[2] - z)) < 120.0 && std::abs(m.p[1] - y) < 120) { txt += std::to_string(m.p[0]) + "|" + std::to_string(m.cont); break; } }
+                                    if (txt != ultTxt) { ultTxt = txt; (void)ultCerca;
+                                        if (!txt.empty()) { const auto bar = txt.find('|'); const int ct = std::atoi(txt.c_str() + bar + 1); const char tp = txt[0] == 'C' ? 'C' : 'A';
+                                            window->notify(std::string(BootWindow::mjTipoNombre(tp)) + " con " + window->mjContNombre(tp, ct)); } } } }
+                            g_diagPaso = "marca 6";
+
+                            if (okp(per1)) { static std::uint32_t perVisto = 0; static std::uint64_t perCampo = 0; static int nVeces = 0;
+                                static std::vector<std::array<std::int32_t, 3>> mjSal;
+                                static std::uint64_t ponerEn = 0; static std::int32_t ultP[3] = {0, 0, 0};
+
+                                if (static int partidaVista = -1; partidaVista != g_mjPartidaNum) { partidaVista = g_mjPartidaNum; g_mjArmasPuestas = false; nVeces = 0; perVisto = 0; perCampo = 0; ponerEn = 0; mjSal.clear(); ultP[0] = INT32_MIN; }
+                                if (per1 != perVisto) { perVisto = per1; perCampo = fields; ponerEn = fields + (g_mjArena2 >= 10 ? 60u : 300u); ultP[0] = INT32_MIN;
+
+                                    if (nVeces == 0 && !envC("SF3O_MJ_SIN_NEGRO_INICIO") && !envC("SF3O_MJ_SIN_SALIDAS") && fields > 20u) { g_mjNegroIni = fields - 20u; g_mjNegroFin = fields + 600u; LOG("MJ: negro hasta estar en la salida\n"); } }
+                                if (g_mjPonerSalida) { g_mjPonerSalida = false; if (perCampo) { ponerEn = fields + (g_mjPonerYa ? 1u : 15u); g_mjEnSitio = true; LOG("MJ: revivido en el sitio: a una salida\n"); } }
+                                {
+                                    const std::uint32_t pq = r32(per1 + 0xcu);
+                                    if (okp(pq) && ponerEn > fields) { const std::int32_t a[3] = {std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u))};
+
+                                        if (ultP[0] != INT32_MIN && fields > perCampo + 2u && (!g_mjPonerYa || envC("SF3O_MJ_REAP_ESPERA_SALTO")) && std::hypot(double(a[0] - ultP[0]), double(a[2] - ultP[2])) > 250.0) ponerEn = fields + (envC("SF3O_MJ_ESPERA") ? std::uint64_t(std::atoi(envC("SF3O_MJ_ESPERA"))) : 60u);
+                                        ultP[0] = a[0]; ultP[1] = a[1]; ultP[2] = a[2]; } }
+                                if (envC("SF3O_MJ_DIAGY") && perCampo && (fields - perCampo) % 50u == 0u && fields - perCampo < 1500u) { const std::uint32_t pq = r32(per1 + 0xcu); if (okp(pq)) { const auto sc = window->salaEn(std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)));
+                                    LOG("MJ: J1 en %d %d %d (campo +%llu) sala %d %d estado %d | calculada g%d s%d.%d\n", std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)), (unsigned long long)(fields - perCampo), int(r32(pq + 0x3d8u)), int(r32(pq + 0x3dcu)), int(std::int16_t(r32(pq + 0x154u))), sc[0], sc[1], sc[2]); } }
+                                if (perCampo && (fields == perCampo + 30u || fields == perCampo + 200u || (ponerEn && ponerEn <= fields && (fields - ponerEn == 10u || fields - ponerEn == 30u || fields - ponerEn == 60u || fields - ponerEn == 100u || fields - ponerEn == 150u)))) { const std::uint32_t pq = r32(per1 + 0xcu); if (okp(pq)) { const auto sc = window->salaEn(std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)));
+                                    { const std::uint32_t cm = 0x80123660u, c9 = r32(cm + 0x9cu), cc = okp(c9) ? r32(c9 + 0xcu) : 0u;
+                                      LOG("MJ: camara sala %d ojo %d %d %d votos %d %d %d %d %d %d %d %d\n", int(std::int16_t(r32(cm + 0x1a0u) & 0xffffu)), okp(cc) ? int(std::int32_t(r32(cc + 0x14u))) : 0, okp(cc) ? int(std::int32_t(r32(cc + 0x18u))) : 0, okp(cc) ? int(std::int32_t(r32(cc + 0x1cu))) : 0,
+                                          int(r32(cm + 0x13cu) >> 8 & 0xff), int(r32(cm + 0x13cu) >> 16 & 0xff), int(r32(cm + 0x13cu) >> 24), int(r32(cm + 0x140u) & 0xff), int(r32(cm + 0x140u) >> 8 & 0xff), int(r32(cm + 0x140u) >> 16 & 0xff), int(r32(cm + 0x140u) >> 24), int(r32(cm + 0x144u) & 0xff)); }
+                                    LOG("MJ: J1 en %d %d %d (campo +%llu) sala %d %d estado %d vel %d %d %d | calculada g%d s%d.%d, +0x18 %d\n", std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)), (unsigned long long)(fields - perCampo), int(r32(pq + 0x3d8u)), int(r32(pq + 0x3dcu)), int(std::int16_t(r32(pq + 0x154u))), int(r32(pq + 0x10u)), int(r32(pq + 0x14u)), int(r32(pq + 0x18u)), sc[0], sc[1], sc[2], int(std::int16_t(r32(pq + 0x18u)))); } }
+                                else if (perCampo && fields == ponerEn && !envC("SF3O_MJ_SIN_SALIDAS") && !envC("SF3O_VALIDAR_SALIDAS") && !envC("SF3O_MJ_VALIDAR_PROPIOS")) {
+                                    const std::uint32_t pp = r32(per1 + 0xcu);
+                                    if (okp(pp) && !envC("SF3O_MJ_SIN_ESPERA_PIE") && !g_mjPonerYa) {
+                                        static std::uint64_t desde = 0; static int est = 0; static std::int32_t yUlt = INT32_MIN;
+                                        if (desde == 0 || fields > desde + 3000u) { desde = fields; est = 0; yUlt = INT32_MIN; }
+                                        const int es = int(std::int16_t(r32(pp + 0x154u))); const std::int32_t yy = std::int32_t(r32(pp + 4u));
+                                        const bool quieto = es == 2 && (yUlt == INT32_MIN || std::abs(yy - yUlt) <= 3); yUlt = yy;
+                                        if (envC("SF3O_DIAG_QUIETO")) LOG("MJ quieto?: estado %d y %d quieto %d est %d [campo %llu]\n", es, int(yy), int(quieto), est, (unsigned long long)fields);
+                                        if (fields < desde + 900u && (!quieto || ++est < 4)) { if (!quieto) est = 0; ponerEn = fields + 10u; goto mjSinPoner; }
+                                        if (fields >= desde + 900u) LOG("MJ: no llego a quedar de pie (estado %d): se coloca igualmente\n", es);
+                                        est = 0; desde = 0; yUlt = INT32_MIN; }
+                                    if (okp(pp)) { const std::int32_t p0[3] = {std::int32_t(r32(pp)), std::int32_t(r32(pp + 4u)), std::int32_t(r32(pp + 8u))};
+                                        static const bool viejas = envC("SF3O_MJ_SALIDAS_VIEJAS") != nullptr; static int reintentosP = 0;
+                                        if (!viejas && g_mjPuntosFog != currentFog && window->losListo()) { g_mjPuntos = mjPuntosArena(&*window, currentFog, p0, g_mjPuntosArchivo); g_mjPuntosFog = currentFog;
+                                            LOG("MJ: %zu puntos de salida propios en %s (%s)\n", g_mjPuntos.size(), mjArenaDe(currentFog).c_str(), g_mjPuntosArchivo ? window->mjMarcasRuta(mjArenaDe(currentFog)).c_str() : "salidas comprobadas");
+                                            for (std::size_t i = 0; i < g_mjPuntos.size(); ++i) LOG("MJ: punto %zu: %d %d %d rumbo %d\n", i, g_mjPuntos[i].p[0], g_mjPuntos[i].p[1], g_mjPuntos[i].p[2], g_mjPuntos[i].rumbo); }
+                                        const bool propios = !viejas && g_mjPuntosFog == currentFog && g_mjPuntos.size() >= 2;
+                                        if (propios) { mjSal.clear(); for (const auto& q : g_mjPuntos) mjSal.push_back({q.p[0], q.p[1], q.p[2]}); }
+                                        if (!viejas && g_mjPuntosFog != currentFog && reintentosP < 40) { ++reintentosP; ponerEn = fields + 15u; goto mjSinPoner; }
+                                        reintentosP = 0;
+                                        if (!propios && mjSal.size() < 4) { std::vector<std::array<std::int32_t, 3>> sem{{p0[0], p0[1], p0[2]}};
+
+                                            mjSal.clear();
+                                            for (double rr : {140.0, 280.0}) for (int d = 0; d < 8; ++d) { const double an = d * 0.785398 + (rr > 200 ? 0.39 : 0.0);
+                                                const std::int32_t x = p0[0] + std::int32_t(sf3_lround(rr * std::sin(an))), z = p0[2] + std::int32_t(sf3_lround(rr * std::cos(an)));
+                                                const std::int32_t y = window->dePieEn(x, p0[1], z);
+                                                const bool l1 = y != INT32_MIN && window->losJuego(p0[0], p0[1] + 40, p0[2], x, y + 40, z), l2 = y != INT32_MIN && window->losJuego(p0[0], p0[1] - 60, p0[2], x, y - 60, z);
+                                                if (envC("SF3O_MJ_DIAG")) LOG("MJ cand %d %d: y %d (de %d) vista %d %d\n", x, z, y, p0[1], int(l1), int(l2));
+                                                if (y == INT32_MIN || std::abs(y - p0[1]) > 30 || !l1 || !l2) continue;
+                                                int libres = 0; for (int e = 0; e < 8; ++e) { const double ae = e * 0.785398; const std::int32_t ex = x + std::int32_t(sf3_lround(130.0 * std::sin(ae))), ez = z + std::int32_t(sf3_lround(130.0 * std::cos(ae)));
+                                                    libres += window->losJuego(x, y - 60, z, ex, y - 60, ez) && window->losJuego(x, y - 140, z, ex, y - 140, ez) ? 1 : 0; }
+                                                if (envC("SF3O_MJ_DIAG")) LOG("MJ cand %d %d: libres %d/8\n", x, z, libres);
+                                                if (libres < 8) continue;
+                                                mjSal.push_back({x, y, z}); }
+                                            for (auto it = mjSal.begin(); it != mjSal.end();) { const std::int32_t y = window->dePieEn((*it)[0], (*it)[1], (*it)[2]); if (y == INT32_MIN) it = mjSal.erase(it); else { (*it)[1] = y; ++it; } }
+                                            {
+                                                std::vector<std::array<std::int32_t, 3>> resto = mjSal, ord{{p0[0], p0[1], p0[2]}};
+                                                auto dist = [](const std::array<std::int32_t, 3>& a, const std::array<std::int32_t, 3>& b) { return std::hypot(double(a[0] - b[0]), double(a[2] - b[2])) + 1.5 * std::fabs(double(a[1] - b[1])); };
+                                                resto.erase(std::remove_if(resto.begin(), resto.end(), [&](const auto& q) { return dist(q, ord[0]) < 60.0; }), resto.end());
+                                                while (!resto.empty()) { std::size_t m = 0; double dm = -1; for (std::size_t i = 0; i < resto.size(); ++i) { double d = 1e18; for (const auto& o : ord) d = std::min(d, dist(resto[i], o)); if (d > dm) { dm = d; m = i; } }
+                                                    ord.push_back(resto[m]); resto.erase(resto.begin() + std::ptrdiff_t(m)); }
+                                                mjSal = ord; }
+                                            LOG("MJ: %zu salidas alrededor de la del juego\n", mjSal.size()); }
+                                        static int reintentos = 0;
+                                        if (!propios && mjSal.size() < 4 && reintentos < 40) { ++reintentos; mjSal.clear(); ponerEn = fields + 15u; goto mjSinPoner; }
+                                        reintentos = 0;
+                                        std::array<std::int32_t, 3> dst{p0[0], p0[1], p0[2]};
+                                        int rumboPunto = -1;
+                                        if (g_mjHayForzado && nVeces > 0) { g_mjHayForzado = false;
+                                            dst = {g_mjForzado.p[0], g_mjForzado.p[1], g_mjForzado.p[2]}; rumboPunto = g_mjForzado.rumbo; g_mjProbando = fields + 150u; }
+                                        else if (propios) {
+                                            std::size_t k = 0;
+                                            if (nVeces == 0) k = std::size_t(envC("SF3O_PRUEBA_PUNTO") ? std::max(0, std::atoi(envC("SF3O_PRUEBA_PUNTO"))) : std::max(0, window->on_seat_.load())) % g_mjPuntos.size();
+                                            else { std::vector<std::array<double, 3>> otros;
+                                                { std::lock_guard<std::recursive_mutex> lk(online::mtx()); for (const auto& [id, r] : online::net().remotes()) if (r.h.nparts && (r.h.present & 1u)) otros.push_back({r.parts[9], -r.parts[10], r.parts[11]}); }
+#ifdef SF3_MULTIJUGADOR
+                                                if (window->demo_on_ && window->demo_cayo_ok_) otros.push_back({window->demo_cayo_[0], window->demo_cayo_[1], window->demo_cayo_[2]});
+#endif
+                                                double mejor = -1;
+                                                for (std::size_t i = 0; i < g_mjPuntos.size(); ++i) { const auto& q = g_mjPuntos[i].p;
+                                                    if (std::any_of(g_mjMalas.begin(), g_mjMalas.end(), [&](const auto& b) { return std::abs(b[0] - q[0]) < 120 && std::abs(b[2] - q[2]) < 120; })) continue;
+                                                    double dm = 1e9; for (const auto& o : otros) dm = std::min(dm, std::hypot(q[0] - o[0], q[2] - o[2]) + 1.5 * std::fabs(q[1] - o[1]));
+                                                    if (dm > 1e8) dm = 1e8 - double(((i + std::size_t(nVeces)) * 7u) % g_mjPuntos.size());
+                                                    if (dm > mejor) { mejor = dm; k = i; } } }
+
+#ifdef SF3_MULTIJUGADOR
+                                            if (nVeces == 0 && window->demo_on_) k = window->demoPunto(g_mjPuntos);
+#endif
+                                            dst = {g_mjPuntos[k].p[0], g_mjPuntos[k].p[1], g_mjPuntos[k].p[2]}; rumboPunto = g_mjPuntos[k].rumbo;
+                                            if (nVeces == 0 && envC("SF3O_PRUEBA_RUMBO")) rumboPunto = std::atoi(envC("SF3O_PRUEBA_RUMBO")) & 4095; }
+                                        else if (nVeces == 0) { const int seat = window->on_seat_.load(); if (seat > 0 && mjSal.size() > 1) dst = mjSal[1 + std::size_t(seat - 1) % (mjSal.size() - 1)]; }
+                                        else if (!envC("SF3O_MJ_TELEPORTAR_REAPARICION") && !g_mjEnSitio) {   }
+                                        else { std::vector<std::array<double, 3>> otros;
+                                            { std::lock_guard<std::recursive_mutex> lk(online::mtx()); for (const auto& [id, r] : online::net().remotes()) if (r.h.nparts && (r.h.present & 1u)) otros.push_back({r.parts[9], -r.parts[10], r.parts[11]}); }
+                                            double mejor = -1; for (const auto& q : mjSal) { if (std::any_of(g_mjMalas.begin(), g_mjMalas.end(), [&](const auto& b) { return std::abs(b[0] - q[0]) < 120 && std::abs(b[2] - q[2]) < 120; })) continue; double dm = 1e9; for (const auto& o : otros) dm = std::min(dm, std::hypot(q[0] - o[0], q[2] - o[2]) + 1.5 * std::fabs(q[1] - o[1]));
+                                                if (dm > mejor) { mejor = dm; dst = q; } } }
+                                        if (const char* fp = envC("SF3O_MJ_INICIO_PUNTO"); fp && nVeces == 0) { int a = 0, b = 0, c = 0; if (std::sscanf(fp, "%d,%d,%d", &a, &b, &c) == 3) dst = {a, b, c}; }
+                                        if (const char* fp = envC("SF3O_MJ_REAP_PUNTO"); fp && nVeces > 0) { int a = 0, b = 0, c = 0; if (std::sscanf(fp, "%d,%d,%d", &a, &b, &c) == 3) dst = {a, b, c}; }
+                                        if (nVeces == 0 || !(g_mjP0[0] | g_mjP0[1] | g_mjP0[2])) g_mjP0 = {p0[0], p0[1], p0[2]};
+                                        g_mjDst = dst; g_mjDstCampo = fields; g_mjEnSitio = false;
+                                        auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(dst[0])); (void)cpu.write32(a + 4u, std::uint32_t(dst[1] + 6)); (void)cpu.write32(a + 8u, std::uint32_t(dst[2])); };
+                                        const std::uint32_t ob = r32(per1 + 8u); pon3(pp); pon3(pp + 0x40u); pon3(pp - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pp + vo + k, 0u);
+                                        const std::uint32_t bl = r32(per1 + 0x20u), c0 = okp(bl) ? r32(bl + 0xf8u) : 0u, cam = okp(c0) ? r32(c0) : 0u;
+
+                                        if (okp(cam) && !envC("SF3O_MJ_SIN_SALA_CAMARA")) {
+                                            const std::uint32_t gp = cpu.state().gpr[28], nS = r32(gp + 0xa78u), tab = r32(gp + 0xa98u);
+                                            int elegida = -1; std::int64_t area = INT64_MAX; std::string cands;
+                                            if (okp(tab) && nS > 0 && nS < 200) for (std::uint32_t i = 0; i < nS; ++i) {
+                                                const std::uint32_t rs = r32(tab + 64u * i), bb = okp(rs) ? r32(rs + 0x10u) : 0u; if (!okp(bb)) continue;
+                                                const std::int32_t x0 = std::int32_t(r32(bb)), z0 = std::int32_t(r32(bb + 8u)), x1 = std::int32_t(r32(bb + 0x10u)), z1 = std::int32_t(r32(bb + 0x18u));
+                                                if (dst[0] < x0 || dst[0] > x1 || dst[2] < z0 || dst[2] > z1) continue;
+                                                const std::int64_t ar = std::int64_t(x1 - x0) * std::int64_t(z1 - z0); cands += " " + std::to_string(i);
+                                                if (ar < area) { area = ar; elegida = int(i); } }
+
+                                        if (const int sr = window->salaEn(dst[0], dst[1], dst[2])[1]; sr >= 0 && sr != elegida && okp(tab) && nS < 200u && std::uint32_t(sr) < nS && okp(r32(tab + 64u * std::uint32_t(sr)))) { cands += " [suelo " + std::to_string(sr) + "]"; elegida = sr; }
+                                            const int antes = int(std::int16_t(r32(cam + 0x1a0u) & 0xffffu));
+
+                                            if (elegida >= 0) { if (envC("SF3O_MJ_SALA_INDICE")) { (void)cpu.write16(cam + 0x1a0u, std::uint16_t(elegida)); (void)cpu.write32(cam + 0x1a4u, r32(tab + 64u * std::uint32_t(elegida))); }
+                                                for (std::uint32_t i = 0; i < nS; ++i) (void)cpu.write8(cam + 0x13du + i, i == std::uint32_t(elegida) ? 0x7fu : 0u); }
+
+                                        g_mjSalaFalta = elegida >= 0 && r32(r32(tab + 64u * std::uint32_t(elegida))) == 0u ? elegida : -1;
+                                        if (g_mjSalaFalta >= 0) { const std::uint32_t as[3] = {std::uint32_t(elegida), 0u, 0u}; const bool puede = ((r32(gp + 0x5f8u) >> 16) & 0xffu) != 0u; if (puede) bios.gameCall(0x800a5ebcu, as, 3, pilaJuego(cpu, 0x300u), false);
+                                            LOG("MJ: la sala %d no esta en memoria: %s [campo %llu]\n", elegida, puede ? "pedida" : "el juego aun no deja cargar, se pide despues", (unsigned long long)fields); }
+                                        LOG("MJ: sala de la camara %d -> %d (salas que contienen el punto:%s; gp %08x, %u salas)\n", antes, elegida, cands.c_str(), gp, nS); }
+
+                                        if (okp(cam) && !envC("SF3O_MJ_SIN_OJO_CAMARA")) for (std::uint32_t o : {0x30u, 0x50u}) {
+                                            (void)cpu.write32(cam + o, std::uint32_t(dst[0])); (void)cpu.write32(cam + o + 4u, std::uint32_t(-dst[1])); (void)cpu.write32(cam + o + 8u, std::uint32_t(dst[2])); }
+
+                                        if (const std::uint32_t co = okp(cam) ? r32(cam) : 0u; okp(co) && !envC("SF3O_MJ_SIN_OJO_CAMARA")) {
+
+                                            const bool detras = !envC("SF3O_MJ_OJO_ENCIMA");
+                                            if (detras && okp(ob) && !envC("SF3O_MJ_SIN_CAMARA_NATIVA")) { const std::uint32_t a2[2] = {cam, ob}; bios.gameCall(0x800160e8u, a2, 2, pilaJuego(cpu, 0x100u), false); }
+                                            const int yo = envC("SF3O_MJ_OJO_ALTO") ? std::atoi(envC("SF3O_MJ_OJO_ALTO")) : (detras ? -88 : 300);
+                                            std::int32_t ex = dst[0], ez = dst[2];
+                                            if (detras) { const std::uint32_t plq = r32(0x8012d890u); const int hq = rumboPunto >= 0 ? rumboPunto : okp(plq) ? int(std::int32_t(r32(plq + 0x218u))) : 0;
+                                                const double ah = double(hq + 2048) * 6.283185307179586 / 4096.0, dd = envC("SF3O_MJ_OJO_DIST") ? std::atof(envC("SF3O_MJ_OJO_DIST")) : 300.0;
+                                                ex += std::int32_t(sf3_lround(std::sin(ah) * dd)); ez += std::int32_t(sf3_lround(std::cos(ah) * dd)); }
+                                            (void)cpu.write32(co + 0x14u, std::uint32_t(ex)); (void)cpu.write32(co + 0x18u, std::uint32_t(-dst[1] + yo)); (void)cpu.write32(co + 0x1cu, std::uint32_t(ez));
+                                            (void)cpu.write32(co + 0x34u, std::uint32_t(ex)); (void)cpu.write32(co + 0x38u, std::uint32_t(dst[1] - yo)); (void)cpu.write32(co + 0x3cu, std::uint32_t(ez));
+                                            (void)cpu.write32(co + 0x40u, std::uint32_t(dst[1] - yo));
+                                            if (detras) { const std::uint32_t plq2 = r32(0x8012d890u); mjOjoDetras(cpu, dst[0], dst[1] + 6, dst[2], rumboPunto >= 0 ? rumboPunto : okp(plq2) ? int(std::int32_t(r32(plq2 + 0x218u))) : 0); }
+                                            LOG("MJ: ojo de la camara (objeto %08x) %s del destino (%d %d %d)\n", co, detras ? "detras" : "encima", ex, dst[1] - yo, ez); }
+                                        if (okp(cam) && okp(ob) && envC("SF3O_MJ_CAMARA")) { const std::uint32_t a2[2] = {cam, ob}; bios.gameCall(0x800160e8u, a2, 2, pilaJuego(cpu, 0x100u), false); }
+                                        {
+                                            std::array<std::int32_t, 3> m{p0[0], p0[1], p0[2]};
+                                            if (nVeces == 0) { if (window->on_seat_.load() == 0 && mjSal.size() > 1) m = mjSal[1]; }
+                                            else { double dm = 1e18; std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                                                for (const auto& [id, r] : online::net().remotes()) if (r.h.nparts && (r.h.present & 1u)) { const double d = std::hypot(r.parts[9] - dst[0], r.parts[11] - dst[2]);
+                                                    if (d < dm) { dm = d; m = {std::int32_t(r.parts[9]), std::int32_t(-r.parts[10]), std::int32_t(r.parts[11])}; } } }
+                                            if (nVeces > 0 && m[0] == dst[0] && m[2] == dst[2]) m[2] += 1000;
+                                            if (!envC("SF3O_MJ_MIRAR_RIVAL")) {
+                                                const std::uint32_t plq = r32(0x8012d890u); const int hq = rumboPunto >= 0 ? rumboPunto : okp(plq) ? int(std::int32_t(r32(plq + 0x218u))) : 0;
+                                                const double ah = double(hq) * 6.283185307179586 / 4096.0;
+                                                m = {dst[0] + std::int32_t(sf3_lround(std::sin(ah) * 1000.0)), dst[1], dst[2] + std::int32_t(sf3_lround(std::cos(ah) * 1000.0))}; }
+                                            if (m[0] != dst[0] || m[2] != dst[2]) { g_mjMirar = {m[0], m[1], m[2]}; g_mjMirarHasta = fields + std::uint64_t(envC("SF3O_MJ_MIRAR") ? std::atoi(envC("SF3O_MJ_MIRAR")) : 45); } }
+                                        LOG("MJ: %s en %d %d %d rumbo %d (asiento %d)\n", nVeces == 0 ? "empiezo" : "reaparezco", dst[0], dst[1], dst[2], rumboPunto, window->on_seat_.load());
+
+                                        if (nVeces == 0) { g_mjColocado = true; window->partidaEmpieza();
+                                            const std::uint32_t stB = r32(per1 + 0x18u); if (okp(stB)) { const std::uint16_t bl = mjBlindajeIni(*window); (void)cpu.write16(stB + 6u, bl); LOG("MJ: blindaje %u (%d%%)\n", unsigned(bl), window->on_blindaje_.load()); }
+                                            if (!envC("SF3O_ARMAS_SIN")) { g_mjArmasPuestas = true; const int cambiar = mjArmasSala(cpu, *window, true); if (cambiar >= 0) { const std::uint32_t aE[3] = {per1, std::uint32_t(cambiar), 0u}; bios.gameCall(0x8006606cu, aE, 3, pilaJuego(cpu, 0x180u), false); } std::uint16_t m0 = 0, m1 = 0, m2 = 0; (void)cpu.read16(0x8012D7D8u, m0); (void)cpu.read16(0x8012D7DAu, m1); (void)cpu.read16(0x8012D7DCu, m2);
+                                                LOG("MJ: armas de la sala %04x %04x %04x (cambiar a %d)\n", m0, m1, m2, cambiar); { const std::uint32_t vwA = r32(0x8011746cu); if (okp(vwA) && !envC("SF3O_HUD_ARMAS_VIEJO")) { const std::uint32_t aA[1] = {vwA}; bios.gameCall(0x8005e590u, aA, 1, pilaJuego(cpu, 0x200u), false); } }
+ } }
+
+                                        if (nVeces > 0 && g_mjNegroIni && !g_mjPonerYa) g_mjNegroFin = fields + 12u;
+                                        else if (nVeces == 0 && g_mjNegroIni && !g_mjPonerYa) g_mjNegroFin = fields + 18u;
+                                        g_mjPonerYa = false; if (!envC("SF3O_MJ_OJO_VIAJA")) g_mjOjoFijoHasta = fields + 90u; if (envC("SF3O_MJ_DIAG_OJO")) g_mjDiagOjoHasta = fields + std::uint64_t(std::atoi(envC("SF3O_MJ_DIAG_OJO")));
+                                        ++nVeces; } }
+                                mjSinPoner:; }
+                            if (envC("SF3O_MJ_LOCKDIAG") && okp(per1) && fields % 10u == 0u) { const std::uint32_t bl = r32(per1 + 0x20u), fl = r32(per1 + 0x14u); std::uint32_t f0 = 0, tg = 0; if (okp(fl)) { f0 = r32(fl); tg = f0 & 0xffffu; }
+                                if (okp(bl)) LOG("MJ lock: precision %d b580 %02x %02x %02x h584 %08x flags %08x tgt %d mano %08x arma %d\n", okp(fl) ? int(std::int16_t(r32(fl + 0x3cu) >> 16)) : 0, unsigned(r32(bl + 0x580u) & 0xff), unsigned((r32(bl + 0x580u) >> 8) & 0xff), unsigned((r32(bl + 0x580u) >> 16) & 0xff), r32(bl + 0x584u), f0, int(std::int16_t(tg)), r32(bl + 0x21cu), int(r32(bl + 0xe4u)));
+if (okp(bl) && okp(fl)) { const std::uint32_t ar = r32(bl + 0xe4u); LOG("MJ lock2: cb %08x %08x %08x %08x %08x %08x arma %u base %08x t7c %08x hist:", r32(fl + 4u), r32(fl + 8u), r32(fl + 12u), r32(fl + 16u), r32(fl + 20u), r32(fl + 24u), ar, r32(0x80132b88u + ar * 36u), r32(0x80132b7cu + ar * 36u)); for (std::uint32_t o = 0x20u; o < 0x3eu; o += 2u) LOG(" %d", int(std::int16_t(r32(fl + (o & ~3u)) >> ((o & 2u) ? 16 : 0)))); LOG("\n"); }
+                                if (okp(bl) && okp(fl) && std::int16_t(tg) >= 0) { const std::uint32_t tper = r32(r32(0x80121c00u) + (tg & 0xffffu) * 4u), tob = okp(tper) ? r32(tper + 8u) : 0u, mp = okp(tob) ? r32(tob + 0xcu) : 0u, ppp = r32(per1 + 0xcu); LOG("MJ lock3: tper %08x tob %08x mp %08x mpos %d %d %d ppos %d %d %d fl1c %08x r0 %d\n", tper, tob, mp, okp(mp) ? int(r32(mp + 0x14u)) : 0, okp(mp) ? int(r32(mp + 0x18u)) : 0, okp(mp) ? int(r32(mp + 0x1cu)) : 0, okp(ppp) ? int(r32(ppp)) : 0, okp(ppp) ? int(r32(ppp + 4u)) : 0, okp(ppp) ? int(r32(ppp + 8u)) : 0, r32(fl + 0x1cu), okp(r32(fl + 0x1cu)) ? int(std::int16_t(r32(r32(fl + 0x1cu)))) : 0); } }
+                            if (envC("SF3O_MJ_PERDIAG") && okp(per1) && fields == mjIni + 400u) { LOG("MJ per1 %08x:", per1); for (std::uint32_t o = 0; o < 0x40u; o += 4u) LOG(" %08x", r32(per1 + o)); LOG("\n");
+                                for (std::uint32_t o : {8u, 0xcu, 0x14u, 0x18u, 0x1cu, 0x20u}) { const std::uint32_t q = r32(per1 + o); LOG("MJ per1+%x -> %08x:", o, q); if (okp(q)) for (std::uint32_t k = 0; k < 0x40u; k += 4u) LOG(" %08x", r32(q + k)); LOG("\n"); }
+                                LOG("MJ tabla %08x n %u objs %08x ntab-fin: ", r32(0x80121c00u), r32(0x801222b4u), r32(0x80121bfcu)); for (std::uint32_t i = 0; i < 4u; ++i) LOG(" %08x", r32(r32(0x80121c00u) + 4u * (r32(0x801222b4u) + i))); LOG("\n"); }
+                            if (const char* pc2 = envC("SF3O_MJ_CAIDA"); pc2 && okp(per1) && fields == mjIni + std::uint64_t(std::atof(pc2) * 50.0)) { const std::uint32_t pq = r32(per1 + 0xcu);
+                                if (okp(pq)) { for (std::uint32_t o : {0u, 0x40u}) (void)cpu.write32(pq + o + 4u, std::uint32_t(std::int32_t(r32(pq + o + 4u)) - 1500)); LOG("MJ (prueba): caigo a traves del suelo\n"); } }
+                            if (const char* ps = envC("SF3O_MJ_SPAWN"); ps && okp(per1)) {
+                                static bool hecho = false; static std::uint32_t idxs[8]; static int ni = 0; static std::uint64_t cuando = 0;
+                                if (!hecho && cuando == 0) { std::string t = ps; std::size_t q = t.find(':'); cuando = mjIni + std::uint64_t(std::atof(t.substr(0, q).c_str()) * 50.0);
+                                    for (std::size_t p0 = q + 1; p0 < t.size() && ni < 8;) { std::size_t e = t.find(',', p0); if (e == std::string::npos) e = t.size(); idxs[ni++] = std::uint32_t(std::atoi(t.substr(p0, e - p0).c_str())); p0 = e + 1; } }
+                                if (!hecho && cuando && fields >= cuando) { hecho = true;
+                                    for (int i = 0; i < ni; ++i) { std::uint32_t ar[1] = {idxs[i]}; bios.gameCall(0x80089434u, ar, 1, pilaJuego(cpu, 0x200u), false); LOG("MJ (prueba): guardia %u activado\n", idxs[i]); } }
+                                if (hecho && envC("SF3O_MJ_GUARDIA_C27")) { const std::uint32_t tb = r32(0x80121c00u), gp = okp(tb) ? r32(tb + 4u * idxs[0]) : 0u; if (okp(gp)) (void)cpu.write8(gp + 0x27u, std::uint8_t(std::strtoul(envC("SF3O_MJ_GUARDIA_C27"), nullptr, 16))); }
+                                if (hecho && envC("SF3O_MJ_GUARDIA_OB0")) { const std::uint32_t tb = r32(0x80121c00u), gp = okp(tb) ? r32(tb + 4u * idxs[0]) : 0u, ob = okp(gp) ? r32(gp + 8u) : 0u; if (okp(ob) && r32(ob) == 0u) (void)cpu.write32(ob, std::uint32_t(std::strtoul(envC("SF3O_MJ_GUARDIA_OB0"), nullptr, 16))); }
+                                if (hecho && envC("SF3O_MJ_GUARDIA_FLAGS")) { const std::uint32_t tb = r32(0x80121c00u), gp = okp(tb) ? r32(tb + 4u * idxs[0]) : 0u, fl = okp(gp) ? r32(gp + 0x14u) : 0u;
+                                    if (okp(fl)) (void)cpu.write32(fl, r32(fl) | std::uint32_t(std::strtoul(envC("SF3O_MJ_GUARDIA_FLAGS"), nullptr, 16))); }
+                                if (hecho && envC("SF3O_MJ_GUARDIA_POS")) { int dx = 0, dz = 0; std::sscanf(envC("SF3O_MJ_GUARDIA_POS"), "%d:%d", &dx, &dz);
+                                    const std::uint32_t tb = r32(0x80121c00u), gp = okp(tb) ? r32(tb + 4u * idxs[0]) : 0u, pj = r32(per1 + 0xcu);
+                                    if (okp(gp) && okp(pj)) { const std::uint32_t pp = r32(gp + 0xcu), ob = r32(gp + 8u); const int mjDY = envC("SF3O_MJ_GUARDIA_DY") ? std::atoi(envC("SF3O_MJ_GUARDIA_DY")) : 0, mjOS = envC("SF3O_MJ_GUARDIA_OBS") ? std::atoi(envC("SF3O_MJ_GUARDIA_OBS")) : 1;
+                                        const std::int32_t v[3] = {std::int32_t(r32(pj)) + dx, std::int32_t(r32(pj + 4u)) + mjDY, std::int32_t(r32(pj + 8u)) + dz};
+                                        if (okp(pp)) { const std::int32_t pdy = envC("SF3O_MJ_GUARDIA_PDY") ? std::atoi(envC("SF3O_MJ_GUARDIA_PDY")) : 0; auto pon3p = [&](std::uint32_t a2) { for (int k = 0; k < 3; ++k) (void)cpu.write32(a2 + 4u * std::uint32_t(k), std::uint32_t(v[k] + (k == 1 ? pdy : 0))); }; pon3p(pp); pon3p(pp + 0x40u); pon3p(pp - 0x18u); for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pp + vo + k, 0u); }
+                                        if (okp(ob) && mjOS != 0) { const std::int32_t odyv = envC("SF3O_MJ_GUARDIA_ODY") ? std::atoi(envC("SF3O_MJ_GUARDIA_ODY")) : 0; const std::int32_t vs[3] = {v[0], v[1] * mjOS + odyv, v[2]}; auto pon3s = [&](std::uint32_t a2) { for (int k = 0; k < 3; ++k) (void)cpu.write32(a2 + 4u * std::uint32_t(k), std::uint32_t(vs[k])); }; pon3s(ob - 0x54u); pon3s(ob - 0x24u); if (envC("SF3O_MJ_GUARDIA_ROT0")) for (std::uint32_t mo : {0x54u, 0x24u}) for (std::uint32_t k = 0; k < 0x14u; k += 4u) (void)cpu.write32(ob - mo - 0x14u + k, 0u); } } }
+                                if (hecho && envC("SF3O_MJ_FIJPRUEBA") && fields % 50u == 0u) { const std::uint32_t tb = r32(0x80121c00u), gp = okp(tb) ? r32(tb + 4u * idxs[0]) : 0u;
+                                    std::uint32_t a1[3] = {per1, idxs[0], 1}; const std::uint32_t rv = bios.gameCall(0x8004d8a4u, a1, 3, pilaJuego(cpu, 0x200u), false);
+                                    std::uint32_t a2[1] = {gp}; const std::uint32_t r114 = bios.gameCall(0x8007a114u, a2, 1, pilaJuego(cpu, 0x200u), false);
+                                    std::uint32_t a3[1] = {per1}; const std::uint32_t rsel = bios.gameCall(0x8004dd74u, a3, 1, pilaJuego(cpu, 0x200u), false);
+                                    { std::uint8_t c26 = 0, c27 = 0; (void)cpu.read8(gp + 0x26u, c26); (void)cpu.read8(gp + 0x27u, c27); LOG("MJ fijprueba: validez(d8a4) %u oculto(7a114) %u seleccion(dd74) %d clase J1 %u guardia c26 %02x c27 %02x\n", rv & 0xffu, r114, int(rsel), unsigned(r32(per1 + 0x24u) >> 16 & 0xffu), unsigned(c26), unsigned(c27)); } }
+                                if (hecho && fields % 50u == 0u) for (int i = 0; i < ni; ++i) { const std::uint32_t tb = r32(0x80121c00u), gp = okp(tb) ? r32(tb + 4u * idxs[i]) : 0u; if (!okp(gp)) continue;
+                                    const std::uint32_t pp = r32(gp + 0xcu), fl = r32(gp + 0x14u), stt = r32(gp + 0x18u), sx = r32(gp + 0x1cu), bl = r32(gp + 0x20u), ob = r32(gp + 8u);
+                                    { const std::uint32_t sx2 = r32(gp + 0x1cu), og = r32(0x80121bfcu) + idxs[i] * 76u; LOG("MJ guardia+ %u: ranuras %d %d %d %d %d | forzado %d | estado+4 %08x +6 %04x +8 %08x +c %08x | obj+28 %08x obj+2c %08x\n", idxs[i], int(r32(0x80138460u)), int(r32(0x80138464u)), int(r32(0x80138468u)), int(r32(0x8013846cu)), int(r32(0x80138470u)), int(std::int16_t(r32(0x8012246cu))), okp(sx2) ? r32(sx2 + 4u) : 0u, okp(sx2) ? (r32(sx2) >> 16) : 0u, okp(sx2) ? r32(sx2 + 8u) : 0u, okp(sx2) ? r32(sx2 + 0xcu) : 0u, r32(og + 0x28u), r32(og + 0x2cu)); }
+                                    LOG("MJ guardia %u: per %08x ob %08x pos %08x (%d %d %d) fl %08x/%08x st %08x (vida %d blind %d) estado %08x/%08x bloque %08x\n", idxs[i], gp, ob, pp, okp(pp) ? int(r32(pp)) : 0, okp(pp) ? int(r32(pp + 4u)) : 0, okp(pp) ? int(r32(pp + 8u)) : 0, fl, okp(fl) ? r32(fl) : 0u, stt, okp(stt) ? int(std::int16_t(r32(stt + 8u))) : 0, okp(stt) ? int(std::int16_t(r32(stt + 6u))) : 0, sx, okp(sx) ? r32(sx) : 0u, bl); } }
+                            if (g_mjOn && okp(per1) && !envC("SF3O_MJ_SIN_PROXY")) {
+                                static std::uint32_t pxPer = 0; static std::uint64_t pxCuando = 0, pxAct = 0; static bool pxOk = false; static std::uint64_t pxUlt = 0;
+                                static std::uint32_t pxIdx[4] = {5u, 8u, 7u, 9u}; static int pxFallos[10] = {}; if (static bool pxI = false; !pxI && (pxI = true) && envC("SF3O_MJ_PROX_IDX")) std::sscanf(envC("SF3O_MJ_PROX_IDX"), "%u,%u,%u,%u", &pxIdx[0], &pxIdx[1], &pxIdx[2], &pxIdx[3]); const int pxEn = 3;
+                                const std::uint32_t tb = r32(0x80121c00u);
+                                if (static int pn = -1; pn != g_mjPartidaNum) { pn = g_mjPartidaNum; pxPer = 0; pxAct = pxUlt = 0; }
+                                if (per1 != pxPer) { pxPer = per1; pxOk = false; pxCuando = fields + 100u; g_mjProxActivo = false; }
+                                auto pxGp = [&](int i) -> std::uint32_t { const std::uint32_t g = okp(tb) ? r32(tb + 4u * pxIdx[i]) : 0u; return okp(g) ? g : 0u; };
+                                if (pxOk) for (int i = 0; i < pxEn; ++i) { const std::uint32_t g = pxGp(i), sx = g ? r32(g + 0x1cu) : 0u; if (!g || !okp(sx) || !(r32(sx) & 0x80u) || !okp(r32(g + 0xcu)) || !okp(r32(g + 8u))) { const bool carga = !g; const bool inmediato = !carga && fields < pxAct + 100u; if (inmediato && ++pxFallos[pxIdx[i]] >= 2) { static const std::uint32_t pool[10] = {5u, 8u, 7u, 9u, 4u, 3u, 2u, 1u, 6u, 0u}; for (std::uint32_t c : pool) { bool uso = false; for (int j = 0; j < pxEn; ++j) uso |= pxIdx[j] == c; if (!uso && pxFallos[c] < 2) { LOG("MJ proxy: guardia %u descartado, uso el %u\n", pxIdx[i], c); pxIdx[i] = c; break; } } } pxOk = false; pxCuando = fields + (carga ? 150u : 30u); g_mjProxActivo = false; LOG("MJ proxy: guardia %u inactivo (g %08x sx %08x w %08x pp %08x ob %08x), se vuelve a activar\n", pxIdx[i], g, sx, okp(sx) ? r32(sx) : 0u, g ? r32(g + 0xcu) : 0u, g ? r32(g + 8u) : 0u); break; } }
+                                if (!pxOk && fields >= pxCuando && okp(tb)) { int n = 0;
+                                    for (int i = 0; i < pxEn; ++i) { const std::uint32_t g0 = pxGp(i), sx0 = g0 ? r32(g0 + 0x1cu) : 0u; if (g0 && okp(sx0) && (r32(sx0) & 0x80u)) { ++n; continue; } std::uint32_t ar[1] = {pxIdx[i]}; bios.gameCall(0x80089434u, ar, 1, pilaJuego(cpu, 0x200u), false); if (pxGp(i)) ++n; }
+                                    pxAct = fields; pxOk = n == pxEn; if (!pxOk) pxCuando = fields + 50u; LOG("MJ proxy: %d/%d guardias activados\n", n, pxEn); }
+                                if (pxOk) {
+                                    struct Rv { double x, y, z; }; Rv rv[4]; std::uint32_t rid[4] = {0, 0, 0, 0}; int nr = 0;
+                                    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); for (const auto& [id, r] : online::net().remotes()) { if (nr >= pxEn) break; if (r.h.nparts && (r.h.present & 1u) && r.parts.size() >= 12u) { rid[nr] = id; rv[nr++] = {r.parts[9], r.parts[10], r.parts[11]}; } } }
+                                    static const int pxApar = envC("SF3O_MJ_PROX_APAR") ? std::atoi(envC("SF3O_MJ_PROX_APAR")) : 0;
+                                    static const int pyo = envC("SF3O_MJ_PROX_DY") ? std::atoi(envC("SF3O_MJ_PROX_DY")) : -54;
+                                    const std::uint32_t pj = r32(per1 + 0xcu), ob1 = r32(per1 + 8u), ob0j = envC("SF3O_MJ_PROX_OB0") ? std::uint32_t(std::strtoul(envC("SF3O_MJ_PROX_OB0"), nullptr, 16)) : (okp(ob1) ? r32(ob1) : 0u);
+                                    for (int i = 0; i < pxEn; ++i) { const std::uint32_t gp = pxGp(i); if (!gp) continue;
+                                        const std::uint32_t pp = r32(gp + 0xcu), ob = r32(gp + 8u), st = r32(gp + 0x18u), fl = r32(gp + 0x14u); g_mjProxOb[i] = ob; if (const char* oz = envC("SF3O_MJ_PROX_OBJZERO")) { for (std::uint32_t off = 0; off < 0x4cu; off += 4u) if (std::strtoul(oz, nullptr, 16) & (1ul << (off / 4u))) (void)cpu.write32(r32(0x80121bfcu) + pxIdx[i] * 76u + off, 0u); } if (const char* oc = envC("SF3O_MJ_PROX_OBJCLR")) { const std::uint32_t ox = r32(0x80121bfcu) + pxIdx[i] * 76u + 0x28u; (void)cpu.write32(ox, r32(ox) & ~std::uint32_t(std::strtoul(oc, nullptr, 16))); }
+                                        std::uint8_t c27 = 0; (void)cpu.read8(gp + 0x27u, c27);
+                                        if (const char* c26 = envC("SF3O_MJ_PROX_C26")) (void)cpu.write8(gp + 0x26u, std::uint8_t(std::strtoul(c26, nullptr, 16)));
+                                        const bool asig = i < nr;
+                                        (void)cpu.write8(gp + 0x27u, envC("SF3O_MJ_PROX_C27") ? std::uint8_t(std::strtoul(envC("SF3O_MJ_PROX_C27"), nullptr, 16)) : std::uint8_t(c27 & ~2u));
+                                        if (okp(st)) (void)cpu.write16(st + 8u, 100u);
+                                        if (okp(ob) && ob0j && (r32(ob) == 0u || envC("SF3O_MJ_PROX_OB0"))) (void)cpu.write32(ob, ob0j);
+                                        if (okp(fl)) (void)cpu.write32(fl, asig ? (r32(fl) | 0x80000u) : (r32(fl) & ~0x80000u));
+                                        std::int32_t v[3]; if (asig) { v[0] = std::int32_t(sf3_lround(rv[i].x)); v[1] = std::int32_t(sf3_lround(-rv[i].y)) + pyo; v[2] = std::int32_t(sf3_lround(rv[i].z)); }
+                                        else if (nr > 0) { v[0] = std::int32_t(sf3_lround(rv[0].x)); v[1] = std::int32_t(sf3_lround(-rv[0].y)) + pyo; v[2] = std::int32_t(sf3_lround(rv[0].z)); }
+                                        else if (okp(pj)) { v[0] = std::int32_t(r32(pj)) + pxApar; v[1] = std::int32_t(r32(pj + 4u)); v[2] = std::int32_t(r32(pj + 8u)); } else continue;   for (int q = 0; q < 3; ++q) g_mjPxPos[i][q] = v[q]; g_mjPxPosOk[i] = asig;
+                                        auto pon = [&](std::uint32_t a2, int sg) { (void)cpu.write32(a2, std::uint32_t(v[0])); (void)cpu.write32(a2 + 4u, std::uint32_t(v[1] * sg)); (void)cpu.write32(a2 + 8u, std::uint32_t(v[2])); };
+                                        if (okp(pp) && okp(pj) && !envC("SF3O_MJ_PROX_SIN_SALAJ")) { (void)cpu.write16(pp + 0x18u, std::uint16_t(r32(pj + 0x18u) & 0xffffu)); for (std::uint32_t so : {0x3d8u, 0x3dcu}) (void)cpu.write32(pp + so, r32(pj + so)); }
+                                        if (okp(pp) && envC("SF3O_MJ_PROX_SALA")) { const std::uint32_t sl = std::uint32_t(std::atoi(envC("SF3O_MJ_PROX_SALA"))); (void)cpu.write32(pp + 0x3d8u, sl); (void)cpu.write32(pp + 0x3dcu, sl); }
+                                        if (okp(pp)) { pon(pp, 1); pon(pp + 0x40u, 1); pon(pp - 0x18u, 1); for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pp + vo + k, 0u); }
+                                        if (okp(ob)) { pon(ob - 0x54u, -1); pon(ob - 0x24u, -1); g_mjProxRealY[i] = std::int32_t(r32(ob - 0x50u));  g_mjHid = false; { static int oc[2] = {0, 0}; if (static bool ocI = false; !ocI && (ocI = true) && envC("SF3O_MJ_PROX_OCOPY")) std::sscanf(envC("SF3O_MJ_PROX_OCOPY"), "%d,%d", &oc[0], &oc[1]); (void)cpu.write32(ob - 0x54u + 4u, std::uint32_t(std::int32_t(r32(ob - 0x50u)) + oc[0])); (void)cpu.write32(ob - 0x24u + 4u, std::uint32_t(std::int32_t(r32(ob - 0x20u)) + oc[1])); } for (std::uint32_t mo : {0x54u, 0x24u}) for (std::uint32_t k = 0; k < 0x14u; k += 4u) (void)cpu.write32(ob - mo - 0x14u + k, 0u); } }
+                                    {
+                                        g_mjPer1 = per1; for (int k = 0; k < 4; ++k) g_mjPxAll[k] = pxIdx[k]; static int selPrev = -1;
+                                        const std::uint32_t pl2 = r32(0x8012d890u); const bool r1 = (pad.buttons & 0x0800u) == 0u;   int nueva = -1;
+                                        if (r1 && nr > 0 && okp(pl2) && okp(pj)) {
+                                            const double yw = double(std::int32_t(r32(pl2 + 0x220u))) * 6.283185307179586 / 4096.0; const double me[3] = {double(std::int32_t(r32(pj))), -double(std::int32_t(r32(pj + 4u))), double(std::int32_t(r32(pj + 8u)))};
+                                            double mejor = 1e18;
+                                            for (int i = 0; i < nr; ++i) { const double v[3] = {rv[i].x - me[0], rv[i].y - me[1], rv[i].z - me[2]}; const double dd = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); if (dd < 1.0 || dd > 9000.0) continue;
+                                                double da = std::atan2(v[0], v[2]) - yw; while (da > 3.14159265) da -= 6.2831853; while (da < -3.14159265) da += 6.2831853;
+                                                static const double conoN = envC("SF3O_MJ_CONO_NUEVO") ? std::atof(envC("SF3O_MJ_CONO_NUEVO")) : 75.0, conoK = envC("SF3O_MJ_CONO_MANT") ? std::atof(envC("SF3O_MJ_CONO_MANT")) : 110.0;
+                                                const double lim = (selPrev == i ? conoK : conoN) * 3.14159265 / 180.0; if (std::fabs(da) > lim) continue;
+                                                const double o[3] = {me[0], me[1] - 60.0, me[2]}, t[3] = {rv[i].x, rv[i].y, rv[i].z}; if (!window->mjVisible(o, t)) continue;
+                                                const double sc = dd * (1.0 + 2.0 * std::fabs(da)) * (selPrev == i ? 0.6 : 1.0); if (sc < mejor) { mejor = sc; nueva = i; } } }
+
+                                        if (nueva < 0 && r1 && nr > 0 && window->rep_lock_ok_.load() && !envC("SF3O_MJ_SIN_MARCA")) {
+                                            const double mx = double(window->rep_lock_pos_[0].load()), my = double(window->rep_lock_pos_[1].load()), mz = double(window->rep_lock_pos_[2].load()); double mejorM = 120.0;
+                                            for (int i = 0; i < nr; ++i) { const double d2 = std::sqrt((rv[i].x - mx) * (rv[i].x - mx) + (rv[i].y - my) * (rv[i].y - my) + (rv[i].z - mz) * (rv[i].z - mz)); if (d2 < mejorM) { mejorM = d2; nueva = i; } }
+                                            if (nueva >= 0) if (static unsigned nlm = 0; nlm++ < 60u) LOG("MJ eleccion: rival %d por la marca (el calculo del juego no lo elegia) [campo %llu]\n", nueva, (unsigned long long)fields); }
+                                        if (nueva != selPrev) { selPrev = nueva; if (static unsigned nls = 0; nls++ < 300u) LOG("MJ eleccion: rival %d (R1 %d) [campo %llu]\n", nueva, int(r1), (unsigned long long)fields); }
+                                        g_mjSel = nueva; g_mjSelIdx = nueva >= 0 ? pxIdx[nueva] : 0xffffffffu; }
+                                    g_mjProxActivo = nr > 0;
+                                    {
+                                        std::uint32_t idF = 0; const std::uint32_t flJ = r32(per1 + 0x14u), blJ = r32(per1 + 0x20u);
+                                        if (okp(flJ) && okp(blJ) && (r32(blJ + 0x580u) & 0xffu) != 0u && (r32(flJ) & 0x8000u) == 0u) { const std::uint32_t ti = r32(flJ) & 0xffffu; for (int i = 0; i < nr; ++i) if (pxIdx[i] == ti) idF = rid[i]; }
+                                        window->setMjLock(idF);
+                                        if (okp(per1) && !envC("SF3O_MJ_SIN_VERPROPIO")) { const std::uint32_t obP = r32(per1 + 8u); if (okp(obP)) { const std::uint32_t w2 = r32(obP + 8u); if (!(w2 & 0x20000000u)) { (void)cpu.write32(obP + 8u, w2 | 0x20000000u); if (static int nv = 0; nv++ < 20) LOG("MJ: mi personaje no se dibujaba (obj+8 %08x): bit 0x20000000 puesto [campo %llu]\n", w2, (unsigned long long)fields); } } }
+                                        if (static const bool dj = envC("SF3O_MJ_DUMPJ1") != nullptr; dj && fields % 100u == 0u && okp(per1)) { const std::uint32_t ob = r32(per1 + 8u), fl = r32(per1 + 0x14u), st = r32(per1 + 0x18u), bl = r32(per1 + 0x20u);
+                                            char b[1600]; int n = 0; n += std::snprintf(b + n, sizeof(b) - n, "per:"); for (std::uint32_t o = 0; o < 0x40u; o += 4u) n += std::snprintf(b + n, sizeof(b) - n, " %08x", r32(per1 + o));
+                                            n += std::snprintf(b + n, sizeof(b) - n, " | fl:"); if (okp(fl)) for (std::uint32_t o = 0; o < 0x20u; o += 4u) n += std::snprintf(b + n, sizeof(b) - n, " %08x", r32(fl + o));
+                                            n += std::snprintf(b + n, sizeof(b) - n, " | st:"); if (okp(st)) for (std::uint32_t o = 0; o < 0x20u; o += 4u) n += std::snprintf(b + n, sizeof(b) - n, " %08x", r32(st + o));
+                                            n += std::snprintf(b + n, sizeof(b) - n, " | ob:"); if (okp(ob)) for (std::uint32_t o = 0; o < 0x40u; o += 4u) n += std::snprintf(b + n, sizeof(b) - n, " %08x", r32(ob + o));
+                                            n += std::snprintf(b + n, sizeof(b) - n, " | bl:"); if (okp(bl)) for (std::uint32_t o : {0x0u, 0x4u, 0x8u, 0x1cu, 0x21cu, 0x580u, 0x584u, 0xe4u, 0xf0u, 0xf8u}) n += std::snprintf(b + n, sizeof(b) - n, " %x=%08x", o, r32(bl + o));
+                                            LOG("MJ J1: campo %llu %s\n", (unsigned long long)fields, b); }
+                                        if (static const bool fl2 = envC("SF3O_MJ_FIJLOG2") != nullptr; fl2 && fields % 50u == 0u) { static unsigned nl2 = 0; if (nl2++ < 3000u) { const std::uint32_t g0 = pxGp(0), pp0 = g0 ? r32(g0 + 0xcu) : 0u; LOG("MJ pad: campo %llu botones %04x nr %d tgt %d b580 %u prec %d | rival0 %d %d %d | proxy0 per %08x pp %08x pos %d %d %d\n", (unsigned long long)fields, unsigned(pad.buttons), nr, okp(flJ) ? int(std::int16_t(r32(flJ) & 0xffffu)) : -9, okp(blJ) ? unsigned(r32(blJ + 0x580u) & 0xffu) : 0u, okp(flJ) ? int(std::int16_t(r32(flJ + 0x3cu) >> 16)) : -9, nr > 0 ? int(rv[0].x) : 0, nr > 0 ? int(rv[0].y) : 0, nr > 0 ? int(rv[0].z) : 0, g0, pp0, okp(pp0) ? int(std::int32_t(r32(pp0))) : 0, okp(pp0) ? int(std::int32_t(r32(pp0 + 4u))) : 0, okp(pp0) ? int(std::int32_t(r32(pp0 + 8u))) : 0); } }
+                                        if (static unsigned nlf = 0; envC("SF3O_MJ_FIJLOG") ? true : (nlf < 400u)) { if (!(pad.buttons & 0x0800u) && fields % (((pad.buttons & 0x8000u) == 0u) ? 6u : 30u) == 0u && nr > 0 && nlf++ < 4000u) { const std::uint32_t pj2 = r32(per1 + 0xcu); const double ddx = okp(pj2) ? double(std::int32_t(r32(pj2))) - rv[0].x : 0.0, ddz = okp(pj2) ? double(std::int32_t(r32(pj2 + 8u))) - rv[0].z : 0.0;
+                                            { int errA = 9999; const std::uint32_t pl3 = r32(0x8012d890u); if (okp(pl3) && okp(pj2)) { int d = int(sf3_lround(std::atan2(rv[0].x - double(std::int32_t(r32(pj2))), rv[0].z - double(std::int32_t(r32(pj2 + 8u)))) * 4096.0 / 6.283185307179586)) - int(std::int32_t(r32(pl3 + 0x220u))); d %= 4096; if (d > 2048) d -= 4096; if (d < -2048) d += 4096; errA = d; }
+                                            LOG("MJ fijar: R1 tgt %d b580 %u dist %.0f rango %u rivales %d err %d disparo %d [campo %llu]\n", okp(flJ) ? int(std::int16_t(r32(flJ) & 0xffffu)) : -9, okp(blJ) ? unsigned(r32(blJ + 0x580u) & 0xffu) : 0u, std::sqrt(ddx * ddx + ddz * ddz), unsigned(r32(0x80122384u) & 0xffffu), nr, errA, int((pad.buttons & 0x8000u) == 0u), (unsigned long long)fields); } } } }
+                                    if (envC("SF3O_MJ_PROXDIAG") && fields >= pxUlt + 100u) { pxUlt = fields; { const std::uint32_t g0 = pxGp(0), p0 = g0 ? r32(g0 + 0xcu) : 0u, o0 = g0 ? r32(g0 + 8u) : 0u; LOG("MJ proxy pos: J1 %d %d %d | rival %.0f %.0f %.0f | guardia pp %d %d %d mat %d %d %d\n", okp(pj) ? int(r32(pj)) : 0, okp(pj) ? int(r32(pj + 4u)) : 0, okp(pj) ? int(r32(pj + 8u)) : 0, nr ? rv[0].x : 0.0, nr ? rv[0].y : 0.0, nr ? rv[0].z : 0.0, okp(p0) ? int(r32(p0)) : 0, okp(p0) ? int(r32(p0 + 4u)) : 0, okp(p0) ? int(r32(p0 + 8u)) : 0, okp(o0) ? int(r32(o0 - 0x54u)) : 0, okp(o0) ? int(r32(o0 - 0x50u)) : 0, okp(o0) ? int(r32(o0 - 0x4cu)) : 0); } LOG("MJ proxy: rivales %d, J1 pos y %d, parte0 y %.0f, J1 vida %d/%d\n", nr, okp(pj) ? int(r32(pj + 4u)) : 0, nr ? rv[0].y : 0.0, int(std::int16_t(r32(r32(per1 + 0x18u) + 8u))), int(std::int16_t(r32(r32(per1 + 0x18u) + 6u)))); } }
+                            } else { g_mjProxActivo = false; g_mjSel = -1; g_mjSelIdx = 0xffffffffu; }
+                            if (const char* sq = envC("SF3O_MJ_SEQ"); sq && okp(per1)) {
+                                static std::uint64_t cur = 0, f0 = 0; static bool puesto = false; cur = fields;
+                                if (!puesto) { puesto = true; std::uint32_t lo = 0, hi = 0; unsigned long long ff = 0; std::sscanf(sq, "%x-%x:%llu", &lo, &hi, &ff); f0 = ff; sf::psx::g_read_watch_lo = lo & 0x1fffffu; sf::psx::g_read_watch_hi = hi & 0x1fffffu;
+                                    sf::psx::g_read_watch = [](std::uint32_t a, std::uint32_t pc, std::uint32_t ra) { if (cur >= f0 && cur < f0 + 2) { static std::uint32_t ult = 0; if (pc != ult) { ult = pc; if (std::uint32_t(pc) < 0x80200000u) LOG("SEQ %llu pc %08x ra %08x a %08x\n", (unsigned long long)cur, pc, ra, 0x80000000u + a); } } }; } }
+                            if (const char* pk = envC("SF3O_MJ_PEEK"); pk && fields % std::uint64_t(std::max(1, envC("SF3O_MJ_PEEK_CADA") ? std::atoi(envC("SF3O_MJ_PEEK_CADA")) : 50)) == 0u && fields > mjIni + 300u) {
+                                std::string t = pk; std::string out; for (std::size_t p0 = 0; p0 < t.size();) { std::size_t e = t.find(',', p0); if (e == std::string::npos) e = t.size(); const std::string it = t.substr(p0, e - p0); p0 = e + 1;
+                                    std::size_t cn = it.find(':'); const std::uint32_t d0 = std::uint32_t(std::strtoul(it.c_str(), nullptr, 16)); const int n = cn == std::string::npos ? 1 : std::atoi(it.c_str() + cn + 1);
+                                    char b[40]; std::snprintf(b, sizeof b, "[%08x]", d0); out += b; for (int k = 0; k < n; ++k) { std::snprintf(b, sizeof b, " %08x", r32(d0 + 4u * std::uint32_t(k))); out += b; } out += " | "; }
+                                LOG("MJ peek: %s\n", out.c_str()); }
+                            if (g_mjProbando && fields == g_mjProbando && okp(per1)) {
+                                g_mjProbando = 0; const std::uint32_t pq = r32(per1 + 0xcu);
+                                if (okp(pq)) { const int es = int(std::int16_t(r32(pq + 0x154u))); const std::int32_t y = std::int32_t(r32(pq + 4u));
+                                    const double dh = std::hypot(double(std::int32_t(r32(pq)) - g_mjForzado.p[0]), double(std::int32_t(r32(pq + 8u)) - g_mjForzado.p[2]));
+                                    const bool ok = es == 2 && dh < 80.0 && std::abs(y - g_mjForzado.p[1]) < 40;
+                                    window->notify(ok ? "Salida BUENA: de pie y firme" : "Salida MALA: se hunde o cae aqui. Borrala (9) y marca otra");
+                                    { const std::uint32_t plq = r32(0x8012d890u); LOG("MJ: prueba de salida %d %d %d: %s (y %d, a %.0f, estado %d, rumbo %d de %d)\n", g_mjForzado.p[0], g_mjForzado.p[1], g_mjForzado.p[2], ok ? "BUENA" : "MALA", y, dh, es, okp(plq) ? int(std::int32_t(r32(plq + 0x218u)) & 4095) : -1, g_mjForzado.rumbo); } } }
+
+                            auto mjPideSala = [&](std::int32_t x, std::int32_t y, std::int32_t z) -> int { if (!g_mjOn || g_mjArena2 >= 10) return -1;
+                                const std::uint32_t gp = cpu.state().gpr[28], tab = r32(gp + 0xa98u), nS = r32(gp + 0xa78u); if (!okp(tab) || nS >= 200u) return -1;
+                                const int sr = window->salaEn(x, y, z)[1]; if (sr < 0 || std::uint32_t(sr) >= nS) return -1; const std::uint32_t rs = r32(tab + 64u * std::uint32_t(sr)); if (!okp(rs) || r32(rs) != 0u) return -1;
+                                if (((r32(gp + 0x5f8u) >> 16) & 0xffu) != 0u) { const std::uint32_t as[3] = {std::uint32_t(sr), 0u, 0u}; bios.gameCall(0x800a5ebcu, as, 3, pilaJuego(cpu, 0x300u), false); }
+                                return sr; };
+                            { static std::uint64_t de = 0, ult = 0, visto = 0; static int n = 0; static std::array<std::int32_t, 3> dd{};
+                            if (g_mjDstCampo != visto) { visto = g_mjDstCampo; dd = g_mjDst; de = g_mjSalaFalta >= 0 ? g_mjDstCampo : 0; ult = 0; n = 0; }
+                                if (de && g_mjSalaFalta >= 0) { const std::uint32_t gp = cpu.state().gpr[28], tab = r32(gp + 0xa98u), rs = okp(tab) ? r32(tab + 64u * std::uint32_t(g_mjSalaFalta)) : 0u;
+                                    if (okp(rs) && r32(rs) != 0u) { LOG("MJ: sala %d cargada en %.1f s [campo %llu]\n", g_mjSalaFalta, double(fields - de) / 50.0, (unsigned long long)fields); g_mjSalaFalta = -1; }
+                                    else if (okp(rs) && fields > de && (fields - de) % 25u == 0u && ((r32(gp + 0x5f8u) >> 16) & 0xffu) != 0u) { const std::uint32_t as[3] = {std::uint32_t(g_mjSalaFalta), 0u, 0u}; bios.gameCall(0x800a5ebcu, as, 3, pilaJuego(cpu, 0x300u), false); } }
+                            if (de && (fields >= de + 300u || (g_mjSalaFalta < 0 && !ult && fields > de + 60u))) de = 0;
+                            if (de && ult && fields > ult + 40u) { LOG("MJ: la sala de la salida ya tiene suelo: sujeto %.1f s (%d veces) [campo %llu]\n", double(ult - de) / 50.0, n, (unsigned long long)fields); de = 0; }
+                            if (de && okp(per1) && g_mjOn && fields > de && fields < de + 250u && !envC("SF3O_MJ_SIN_SUJETAR")) {
+                                const std::uint32_t pq = r32(per1 + 0xcu), st = r32(per1 + 0x18u);
+                                if (okp(pq) && okp(st) && std::int16_t(r32(st + 8u)) > 0 && std::int32_t(r32(pq + 4u)) < dd[1] - 14 && std::hypot(double(std::int32_t(r32(pq)) - dd[0]), double(std::int32_t(r32(pq + 8u)) - dd[2])) < 60.0) {
+                                    const std::int32_t fl = window->dePieEn(dd[0], dd[1], dd[2]);
+                                    if (fl != INT32_MIN && std::abs(fl - dd[1]) <= 60 && std::int32_t(r32(pq + 4u)) < fl - 14) {
+                                        auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(dd[0])); (void)cpu.write32(a + 4u, std::uint32_t(std::max(dd[1], fl) + 6)); (void)cpu.write32(a + 8u, std::uint32_t(dd[2])); };
+                                        const std::uint32_t ob = r32(per1 + 8u); pon3(pq); pon3(pq + 0x40u); pon3(pq - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pq + vo + k, 0u);
+                                        if (n++ == 0) LOG("MJ: la sala de la salida aun no tiene suelo (%d %d %d): sujeto al jugador [campo %llu]\n", dd[0], dd[1], dd[2], (unsigned long long)fields);
+                                        ult = fields; g_mjDstCampo = visto = fields; if (g_mjNegroIni) g_mjNegroFin = std::max(g_mjNegroFin, fields + 34u); } } } }
+
+            auto mjVacio = [&](std::int32_t x, std::int32_t yDesde, std::int32_t z) { return !envC("SF3O_MJ_VACIO_VIEJO") && window->sueloDebajo(x, yDesde, z) == INT32_MIN; };
+            auto mjCaeVacio = [&](std::int32_t x, std::int32_t y, std::int32_t z) { static std::uint64_t ult = 0; static int pn = -1; if (pn != g_mjPartidaNum) { pn = g_mjPartidaNum; ult = 0; } if (g_mjYoMuerto || (ult && fields < ult + 100u)) return; ult = fields;
+                window->testHit(3000); LOG("MJ: al vacio en %d %d %d: muero [campo %llu]\n", x, y, z, (unsigned long long)fields); };
+            if (static const char* pv = envC("SF3O_MJ_AL_VACIO"); pv && okp(per1) && g_mjOn && fields == mjIni + std::uint64_t(std::atof(pv) * 50.0)) {
+                const std::uint32_t pq = r32(per1 + 0xcu); const std::int32_t x = std::int32_t(r32(pq)), y = std::int32_t(r32(pq + 4u)), z = std::int32_t(r32(pq + 8u)); bool hecho = false;
+                for (int d = 150; d < 6000 && !hecho; d += 75) for (int k = 0; k < 24 && !hecho; ++k) { const std::int32_t nx = x + std::int32_t(d * std::sin(k * 0.2618)), nz = z + std::int32_t(d * std::cos(k * 0.2618)); if (!mjVacio(nx, y, nz)) continue; hecho = true;
+                    auto pon = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(nx)); (void)cpu.write32(a + 8u, std::uint32_t(nz)); }; const std::uint32_t ob = r32(per1 + 8u); pon(pq); pon(pq + 0x40u); pon(pq - 0x18u); if (okp(ob)) { pon(ob - 0x54u); pon(ob - 0x24u); }
+                    LOG("MJ: (prueba) de %d %d %d al vacio en %d %d [campo %llu]\n", x, y, z, nx, nz, (unsigned long long)fields); }
+                if (!hecho) LOG("MJ: (prueba) no hay vacio cerca de %d %d %d\n", x, y, z); }
+                                    if (static const char* pe = envC("SF3O_MJ_PONME_EN"); pe && okp(per1) && g_mjOn) { double sg = 0; int px = 0, py = 0, pz = 0;
+                                        if (std::sscanf(pe, "%lf,%d,%d,%d", &sg, &px, &py, &pz) == 4 && fields == mjIni + std::uint64_t(sg * 50.0)) { const std::uint32_t pq = r32(per1 + 0xcu), ob = r32(per1 + 8u);
+                                            auto pon = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(px)); (void)cpu.write32(a + 4u, std::uint32_t(py)); (void)cpu.write32(a + 8u, std::uint32_t(pz)); }; pon(pq); pon(pq + 0x40u); pon(pq - 0x18u); if (okp(ob)) { pon(ob - 0x54u); pon(ob - 0x24u); }
+                                            LOG("MJ: (prueba) puesto en %d %d %d: suelo debajo %d [campo %llu]\n", px, py, pz, window->sueloDebajo(px, py, pz), (unsigned long long)fields); } }
+
+                            if (okp(per1) && g_mjOn && g_mjDstCampo && fields > g_mjDstCampo + 8u && fields < g_mjDstCampo + 600u && g_mjEmpujado < g_mjDstCampo   && !envC("SF3O_MJ_SIN_RED_SUELO") && (g_mjP0[0] | g_mjP0[1] | g_mjP0[2])) {
+                                const std::uint32_t pq = r32(per1 + 0xcu), st = r32(per1 + 0x18u);
+                                if (okp(pq) && okp(st) && std::int16_t(r32(st + 8u)) > 0) { const std::int32_t y = std::int32_t(r32(pq + 4u));
+                                    const std::int32_t vx = std::int32_t(r32(pq)), vz = std::int32_t(r32(pq + 8u)); const bool alVacio = y < g_mjDst[1] - 45 && std::hypot(double(vx) - g_mjDst[0], double(vz) - g_mjDst[2]) > 120.0 && mjVacio(vx, g_mjDst[1], vz);
+                if (alVacio) { if (y < g_mjDst[1] - 600) mjCaeVacio(vx, y, vz); }
+                else if (y < g_mjDst[1] - 45 && (g_mjDst[0] != g_mjP0[0] || g_mjDst[2] != g_mjP0[2]) && (envC("SF3O_MJ_RED_SUELO_V336") || window->sueloDebajo(std::int32_t(r32(pq)), y, std::int32_t(r32(pq + 8u))) == INT32_MIN)) {
+
+                                    static std::array<std::int32_t, 3> otraV{0, 0, 0}; static int otraN = 0; if (otraV != g_mjDst) { otraV = g_mjDst; otraN = 0; }
+                                    const auto caiEn = g_mjDst; const int faltaD = envC("SF3O_MJ_SIN_SUJETAR") ? -1 : mjPideSala(g_mjDst[0], g_mjDst[1], g_mjDst[2]); const bool alMismo = faltaD >= 0 && ++otraN <= 3; const auto vuelta = alMismo ? g_mjDst : g_mjP0;
+                                    if (!alMismo) g_mjMalas.push_back(g_mjDst);
+                                        auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(vuelta[0])); (void)cpu.write32(a + 4u, std::uint32_t(vuelta[1] + 6)); (void)cpu.write32(a + 8u, std::uint32_t(vuelta[2])); };
+                                        const std::uint32_t ob = r32(per1 + 8u); pon3(pq); pon3(pq + 0x40u); pon3(pq - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pq + vo + k, 0u);
+                                        LOG("MJ: caida tras aparecer en %d %d %d (y %d): %s %d %d %d\n", caiEn[0], caiEn[1], caiEn[2], y, alMismo ? "faltaba su sala, vuelvo a" : "punto descartado, vuelvo a la salida", vuelta[0], vuelta[1], vuelta[2]);
+                                    g_mjSalaFalta = alMismo ? faltaD : mjPideSala(vuelta[0], vuelta[1], vuelta[2]); if (g_mjSalaFalta >= 0) g_mjDstCampo = fields;
+                                        g_mjDst = vuelta; } } }
+
+                            if (okp(per1) && g_mjOn && g_mjColocado && g_mjArena2 < 10 && g_mjReapFase == 0 && (!g_mjYoMuerto || fields < g_mjQuietoHasta) && fields % 10u == 0u && !envC("SF3O_MJ_SIN_SALA_PISADA")) {
+                                const std::uint32_t pq = r32(per1 + 0xcu); static int ultS = -1; static std::uint64_t ultC = 0; if (ultC > fields) ultC = 0;
+
+                                if (static std::int32_t antX = 0, antZ = 0; okp(pq)) { const std::int32_t x = std::int32_t(r32(pq)), y = std::int32_t(r32(pq + 4u)), z = std::int32_t(r32(pq + 8u)); const double dx = double(x) - antX, dz = double(z) - antZ, dm = std::hypot(dx, dz); antX = x; antZ = z;
+                                    if (dm > 8.0 && dm < 400.0) for (double av : {250.0, 500.0, 900.0}) { const std::int32_t ax = x + std::int32_t(dx / dm * av), az = z + std::int32_t(dz / dm * av);
+                                        if (const int sv = mjPideSala(ax, y, az); sv >= 0) { static int ultV = -1; if (sv != ultV) { ultV = sv; LOG("MJ: sala %d por delante (a %.0f) sin cargar: pedida [campo %llu]\n", sv, av, (unsigned long long)fields); } break; } } }
+                                if (okp(pq) && fields > ultC + 25u) {
+                                    if (const int sr = mjPideSala(std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u))); sr >= 0) { ultC = fields;
+                                        if (sr != ultS) { ultS = sr; LOG("MJ: la sala %d que piso no estaba en memoria: pedida (%d %d %d) [campo %llu]\n", sr, int(r32(pq)), int(r32(pq + 4u)), int(r32(pq + 8u)), (unsigned long long)fields); } }
+                                    else { const std::uint32_t gp = cpu.state().gpr[28], tab = r32(gp + 0xa98u), nS = r32(gp + 0xa78u), tv = r32(0x80122430u); const int sa = window->salaEn(std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)))[1];
+                                        const int sc = int(std::int16_t(r32(0x80123800u) & 0xffffu));
+                                        if (static int dgA = -9, dgC = -9; envC("SF3O_MJ_SALADIAG") && okp(tv) && okp(tab) && sa >= 0 && (sa != dgA || sc != dgC)) { dgA = sa; dgC = sc; std::string t; for (int w : {sa, sc}) { t += " | " + std::to_string(w) + ":"; if (w >= 0) for (std::uint32_t k = 0; k < 14u; ++k) { std::uint8_t v = 0xffu; (void)cpu.read8(tv + 16u * std::uint32_t(w) + 0x90u + k, v); if (v == 0xffu) break; t += " " + std::to_string(int(v)); if (v < nS && okp(r32(tab + 64u * v)) && r32(r32(tab + 64u * v)) != 0u) t += "*"; } }
+                                            LOG("MJ saladiag: piso %d, camara %d, 5fa %u, vecinas (* = cargada)%s [campo %llu]\n", sa, sc, (r32(gp + 0x5f8u) >> 16) & 0xffu, t.c_str(), (unsigned long long)fields); }
+                                        if (okp(tab) && okp(tv) && nS < 200u && sa >= 0 && std::uint32_t(sa) < nS && (sc < 0 || sc == sa) && ((r32(gp + 0x5f8u) >> 16) & 0xffu) != 0u) { std::string t;
+                                            std::vector<std::uint32_t> ve; auto mete = [&](std::uint32_t v) { if (v < nS && v != std::uint32_t(sa) && std::find(ve.begin(), ve.end(), v) == ve.end()) ve.push_back(v); };
+                                            auto lista = [&](std::uint32_t de, auto&& f) { for (std::uint32_t k = 0; k < 14u; ++k) { std::uint8_t v = 0xffu; (void)cpu.read8(tv + 16u * de + 0x90u + k, v); if (v == 0xffu) break; if (v != 0xfeu) f(std::uint32_t(v)); } };
+                                            lista(std::uint32_t(sa), mete);
+
+                                            if (ve.empty()) { for (std::uint32_t i = 0; i < nS; ++i) lista(i, [&](std::uint32_t v) { if (v == std::uint32_t(sa)) mete(i); });
+                                                const std::int32_t x = std::int32_t(r32(pq)), y = std::int32_t(r32(pq + 4u)), z = std::int32_t(r32(pq + 8u));
+                                                for (std::int32_t d : {700, 1400}) for (int k = 0; k < 8; ++k) { static const int cx[8] = {1, 1, 0, -1, -1, -1, 0, 1}, cz[8] = {0, 1, 1, 1, 0, -1, -1, -1}; if (const int sv = window->salaEn(x + d * cx[k], y, z + d * cz[k])[1]; sv >= 0) mete(std::uint32_t(sv)); } }
+                                            for (std::uint32_t v : ve) {
+                                                const std::uint32_t rv = r32(tab + 64u * v); if (!okp(rv) || r32(rv) != 0u) continue;
+                                                const std::uint32_t as[3] = {v, 0u, 0u}; bios.gameCall(0x800a5ebcu, as, 3, pilaJuego(cpu, 0x300u), false); t += " " + std::to_string(int(v)); }
+                                            if (static std::string ultT; !t.empty()) { ultC = fields; if (t != ultT) { ultT = t; LOG("MJ: vecinas de la sala %d (camara %d) sin cargar, pedidas:%s [campo %llu]\n", sa, sc, t.c_str(), (unsigned long long)fields); } } } } } }
+                            if (okp(per1) && (g_mjOn || g_mjPartida) && !envC("SF3O_MJ_SIN_RED_SUELO") && fields % 4u == 0u) {
+                                static std::uint32_t perRed = 0; static std::int32_t firme[3] = {0, 0, 0}; static bool hayFirme = false; static std::uint64_t redDesde = 0, redUlt = 0;
+                                if (static int pn = -1; pn != g_mjPartidaNum) { pn = g_mjPartidaNum; perRed = 0; redUlt = 0; }
+                                if (per1 != perRed) { perRed = per1; hayFirme = false; redDesde = fields + 360u; }
+                                const std::uint32_t pq = r32(per1 + 0xcu), st = r32(per1 + 0x18u);
+                                if (okp(pq) && okp(st) && fields > redDesde && [&] { std::uint16_t hv = 0; (void)cpu.read16(st + 8u, hv); return std::int16_t(hv) > 0; }()) {
+                                    const std::int32_t x = std::int32_t(r32(pq)), y = std::int32_t(r32(pq + 4u)), z = std::int32_t(r32(pq + 8u));
+                                    const std::int32_t fl = window->dePieEn(x, y, z);
+                                    if (fl != INT32_MIN && std::abs(fl - y) <= 24) { firme[0] = x; firme[1] = fl; firme[2] = z; hayFirme = true; }
+                                    else if (hayFirme && firme[1] - y > 45 && mjVacio(x, firme[1], z)) { if (firme[1] - y > 600) mjCaeVacio(x, y, z); }
+                    else if (hayFirme && firme[1] - y > (fl == INT32_MIN ? 350 : 700) && fields > redUlt + 20u && (envC("SF3O_MJ_RED_SUELO_V336") || window->sueloDebajo(x, y, z) == INT32_MIN)) {
+                                        redUlt = fields;
+                                        auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(firme[0])); (void)cpu.write32(a + 4u, std::uint32_t(firme[1] + 6)); (void)cpu.write32(a + 8u, std::uint32_t(firme[2])); };
+                                        const std::uint32_t ob = r32(per1 + 8u); pon3(pq); pon3(pq + 0x40u); pon3(pq - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pq + vo + k, 0u);
+                                        LOG("MJ: red suelo: caia (y %d, suelo %d), vuelvo a %d %d %d\n", y, fl, firme[0], firme[1], firme[2]);
+                                        if (const int f2 = mjPideSala(firme[0], firme[1], firme[2]); f2 >= 0) { g_mjDst = {firme[0], firme[1], firme[2]}; g_mjDstCampo = fields; g_mjSalaFalta = f2; LOG("MJ: a ese sitio le falta la sala %d: pedida, sujeto hasta que cargue\n", f2); } } } }
+
+                            if (static const bool vp = envC("SF3O_MJ_VALIDAR_PROPIOS") != nullptr; vp && okp(per1)) {
+                                static std::vector<std::array<std::int32_t, 3>> lista; static std::size_t vi = 0; static std::uint64_t base = 0, t0 = 0; static std::uint32_t ultPer = 0;
+                                static std::int32_t orig[3] = {0, 0, 0}; static int fase = 0; static bool fin = false, hayOrig = false; static std::int32_t yPrev = 0; static int buenas = 0;
+                                const std::uint32_t pq = r32(per1 + 0xcu);
+                                auto ponA = [&](const std::int32_t* q) { auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(q[0])); (void)cpu.write32(a + 4u, std::uint32_t(q[1] + 6)); (void)cpu.write32(a + 8u, std::uint32_t(q[2])); };
+                                    const std::uint32_t ob = r32(per1 + 8u); pon3(pq); pon3(pq + 0x40u); pon3(pq - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                    for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pq + vo + k, 0u); };
+                                if (per1 != ultPer) { ultPer = per1; base = fields + 330u; fase = 0; if (!lista.empty() && !fin && vi < lista.size()) { LOG("VPROP MALA %d %d %d murio\n", lista[vi][0], lista[vi][1], lista[vi][2]); ++vi; } }
+                                if (!fin && okp(pq) && fields >= base) {
+                                    const int es = int(std::int16_t(r32(pq + 0x154u))); const std::int32_t y = std::int32_t(r32(pq + 4u));
+                                    if (!hayOrig) { orig[0] = std::int32_t(r32(pq)); orig[1] = std::int32_t(r32(pq + 4u)); orig[2] = std::int32_t(r32(pq + 8u)); hayOrig = true; }
+                                    if (lista.empty()) { if (!window->losListo()) base = fields + 20u; else { lista = mjCandidatos(&*window, currentFog, true); LOG("VPROP: %zu candidatos (%s) salida del juego %d %d %d\n", lista.size(), currentFog.c_str(), orig[0], orig[1], orig[2]); if (lista.empty()) fin = true; } }
+                                    else if (vi >= lista.size()) { fin = true; LOG("VPROP FIN %s: %d buenas de %zu\n", currentFog.c_str(), buenas, lista.size()); }
+                                    else if (fase == 0) { ponA(orig); fase = 1; t0 = fields; }
+                                    else if (fase == 1) { if ((es == 2 && std::abs(y - yPrev) <= 3 && fields > t0 + 20u) || fields > t0 + 300u) { ponA(lista[vi].data()); fase = 2; t0 = fields; } }
+                                    else if (fase == 2 && fields == t0 + 120u) {
+                                        const auto& q = lista[vi]; const std::uint32_t st = r32(per1 + 0x18u); std::uint16_t hv = 0; if (okp(st)) (void)cpu.read16(st + 8u, hv);
+                                        const double dh = std::hypot(double(std::int32_t(r32(pq)) - q[0]), double(std::int32_t(r32(pq + 8u)) - q[2]));
+                                        const bool ok = es == 2 && dh < 60.0 && std::abs(y - q[1]) < 30 && std::abs(y - yPrev) <= 3 && std::int16_t(hv) > 0;
+                                        buenas += ok ? 1 : 0;
+                                        LOG("VPROP %s %d %d %d -> y %d dh %.0f estado %d\n", ok ? "BUENA" : "MALA", q[0], q[1], q[2], y, dh, es); ++vi; fase = 0; }
+                                    if (envC("SF3O_MJ_VDUMP") && ((fase == 2 && fields == t0 + 119u) || (fase == 1 && fields == t0 + 19u))) {
+                                        const std::uint32_t ob = r32(per1 + 8u), bl = r32(per1 + 0x20u); std::string t;
+                                        auto dmp = [&](const char* nm, std::uint32_t b0, int d0, int d1) { if (!okp(b0)) return; t += nm; for (int d = d0; d < d1; d += 4) { char c[16]; std::snprintf(c, sizeof c, " %x", r32(b0 + std::uint32_t(d))); t += c; } t += "\n"; };
+                                        dmp("PQ", pq, -0x40, 0x600); dmp("PER", per1, 0, 0x80); dmp("OB", ob, -0x80, 0x100); dmp("BL", bl, 0, 0x600);
+                                        LOG("VDUMP %s %d %d %d\n%s", fase == 1 ? "ORIGEN" : "PUNTO", fase == 1 ? orig[0] : lista[vi][0], fase == 1 ? orig[1] : lista[vi][1], fase == 1 ? orig[2] : lista[vi][2], t.c_str()); }
+                                    yPrev = y; }
+                            }
+
+                            if (static const bool val = envC("SF3O_VALIDAR_SALIDAS") != nullptr; val && okp(per1)) {
+                                static std::vector<std::array<std::int32_t, 3>> lista; static std::size_t vi = 0; static std::uint64_t base = 0, ultPer = 0; static std::int32_t obj[3], y36 = 0; static bool fin = false;
+                                const std::uint32_t pq = r32(per1 + 0xcu);
+                                if (per1 != ultPer) { ultPer = per1; base = fields + 330u; if (!lista.empty() && !fin) { LOG("VALIDAR MALA %d %d %d -> murio (reinicio)\n", obj[0], obj[1], obj[2]); ++vi; } }
+                                if (!fin && okp(pq) && fields >= base) {
+                                    const std::uint64_t f = (fields - base) % 50u;
+                                    if (lista.empty()) { std::vector<std::array<std::int32_t, 3>> sem{{std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u))}};
+                                        { lista = window->salidasGeneradas(sem, 120, nullptr);
+                                        for (auto it = lista.begin(); it != lista.end();) { const std::int32_t y = window->dePieEn((*it)[0], (*it)[1], (*it)[2]); if (y == INT32_MIN) it = lista.erase(it); else { (*it)[1] = y; ++it; } }
+                                        lista.insert(lista.begin(), sem[0]); } LOG("VALIDAR: %zu puntos (%s)\n", lista.size(), currentFog.c_str()); }
+                                    if (vi >= lista.size()) { fin = true; LOG("VALIDAR FIN %s\n", currentFog.c_str()); }
+                                    else if (f == 0) { const auto& q = lista[vi]; obj[0] = q[0]; obj[1] = q[1]; obj[2] = q[2]; g_mjSalaAntes[0] = int(std::int16_t(r32(pq + 0x18u))); g_mjSalaAntes[1] = int(std::int16_t(r32(pq + 0x3d8u)));
+                                        auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(q[0])); (void)cpu.write32(a + 4u, std::uint32_t(q[1] + 10)); (void)cpu.write32(a + 8u, std::uint32_t(q[2])); };
+                                        const std::uint32_t ob = r32(per1 + 8u); pon3(pq); pon3(pq + 0x40u); pon3(pq - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pq + vo + k, 0u); }
+                                    else if (f == 36u) y36 = std::int32_t(r32(pq + 4u));
+                                    else if (f == 46u) { const std::int32_t a[3] = {std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u))};
+                                        const std::uint32_t st = r32(per1 + 0x18u); std::uint16_t hv = 0; if (okp(st)) (void)cpu.read16(st + 6u, hv);
+                                        const double dh = std::hypot(double(a[0] - obj[0]), double(a[2] - obj[2])); const int dy = a[1] - obj[1];
+                                        const bool ok = dh < 60.0 && std::abs(dy) < 45 && std::abs(a[1] - y36) < 6 && std::int16_t(hv) > 0;
+                                        LOG("VALIDAR %s %d %d %d -> %d %d %d (dh %.0f dy %d) sala %d %d %d %d antes %d %d\n", ok ? "BUENA" : "MALA", obj[0], obj[1], obj[2], a[0], a[1], a[2], dh, dy,
+                                            int(std::int16_t(r32(pq + 0x18u))), int(std::int16_t(r32(pq + 0x154u))), int(std::int16_t(r32(pq + 0x3d8u))), int(std::int16_t(r32(pq + 0x3dcu))), g_mjSalaAntes[0], g_mjSalaAntes[1]); ++vi; } }
+                            }
+
+                            const bool mjMira = g_mjOn && fields < g_mjMirarHasta;
+                            if (g_mjOn && envC("SF3O_MJ_DIAG") && g_mjMirarHasta && fields >= g_mjMirarHasta && fields < g_mjMirarHasta + 120u && fields % 10u == 0u) { const std::uint32_t pl2 = r32(0x8012d890u);
+                                if (okp(pl2)) LOG("MJ tras mirar +%d: c %d h %d camara %d\n", int(fields - g_mjMirarHasta), int(std::int32_t(r32(pl2 - 0x21cu))), int(std::int32_t(r32(pl2 + 0x218u))), g_cam_C ? int(std::int32_t(r32(g_cam_C + 0x8ecu))) : -1); }
+                            if (g_mjOn && envC("SF3O_MJ_DIAG") && g_mjMirarHasta && (fields + 30u == g_mjMirarHasta || fields == g_mjMirarHasta + 80u)) { const std::uint32_t pq = r32(per1 + 0xcu), ob = r32(per1 + 8u);
+                                for (std::uint32_t base : {pq, ob, per1}) if (okp(base)) for (std::int32_t d = -0x600; d < 0x600; d += 4) { const std::int32_t v = std::int32_t(r32(base + std::uint32_t(d)));
+                                    if (v == 1 || v == 2049 || v == -4095 || v == 1277 || v == 1277 - 4096 || v == 1277 + 2048) LOG("MJ esc %s %08x%+d v %d\n", fields < g_mjMirarHasta ? "antes" : "despues", base, d, v); } }
+                            mjHudRestaura(cpu);
+
+                            if (g_mjOn && window && okp(per1) && !envC("SF3O_MJ_PREC_VIEJA")) {
+                                static std::uint32_t qT0 = 0, qLast = 0xffffffffu; static int lockCampos = 0;
+                                const std::uint32_t fl = r32(per1 + 0x14u), bl = r32(per1 + 0x20u), pq = r32(per1 + 0xcu), now = r32(0x80122354u);
+                                const std::uint32_t bw = r32(per1 + 0x10u);
+                                auto bit = [&](unsigned n) -> bool { if (!okp(bw & ~3u)) return false; const unsigned o = (bw & 3u) * 8u + n; return (r32((bw & ~3u) + 4u * (o >> 5)) >> (o & 31u)) & 1u; };
+                                const bool b1 = bit(1), b10 = bit(10), b12 = bit(12), b20 = bit(20), b24 = bit(24); window->mj_mov_bits_ = (bit(3) ? 1 : 0) | (b10 ? 2 : 0);
+                                if (!b1 || (b20 ? 1u : 0u) != qLast || b10 || b12 || b24) { qLast = b20 ? 1u : 0u; qT0 = now; }
+                                const bool fijo = window->rep_lock_r1_.load() && window->rep_lock_ok_.load();
+                                lockCampos = fijo ? lockCampos + 1 : 0;
+                                if (fijo && envC("SF3O_MJ_B580")) { const std::uint32_t blq = r32(per1 + 0x20u); if (okp(blq)) (void)cpu.write8(blq + 0x580u, std::uint8_t(std::atoi(envC("SF3O_MJ_B580")))); }
+                                { static int hPrev = 0; const std::uint32_t plq = r32(0x8012d890u); const int hq = okp(plq) ? int(std::int32_t(r32(plq + 0x218u))) : 0;
+                                  int dh = (hq - hPrev) % 4096; if (dh < 0) dh += 4096; if (dh > 2048) dh = 4096 - dh; hPrev = hq;
+                                  if (lockCampos == 1 || dh > 2) { qLast = b20 ? 1u : 0u; qT0 = now; } }
+                                if (fijo && okp(fl) && okp(bl) && okp(pq)) {
+                                    const std::uint32_t P = r32(fl + 0x1cu);
+                                    auto ph = [&](std::uint32_t o) { return okp(P) ? int(std::int16_t(r32(P + (o & ~3u)) >> ((o & 2u) * 8u))) : 0; };
+                                    const std::int32_t c0[3] = {window->rep_lock_pos_[0].load(), window->rep_lock_pos_[1].load(), window->rep_lock_pos_[2].load()};
+                                    const std::int32_t c1[3] = {window->rep_lock_cab_[0].load(), window->rep_lock_cab_[1].load(), window->rep_lock_cab_[2].load()};
+                                    const double tx = (c0[0] * 3.0 + c1[0]) / 4.0, ty = -(c0[1] * 3.0 + c1[1]) / 4.0, tz = (c0[2] * 3.0 + c1[2]) / 4.0;
+                                    const double dx = tx - double(std::int32_t(r32(pq))), dy = ty - double(std::int32_t(r32(pq + 4u))), dz = tz - double(std::int32_t(r32(pq + 8u)));
+                                    const int dist = int(std::sqrt(dx * dx + dy * dy + dz * dz));
+                                    int sl[15] = {};
+                                    sl[0] = dist < 0xc0 ? 1000 : ((ph(0) - dist) >> 5);
+                                    if (b20 && b1) sl[10] = ph(0x2c);
+                                    if (lockCampos <= 10) sl[7] = ph(0x28);
+                                    { std::uint32_t q = (now - qT0) >> 2; if (q > 100u) q = 100u; int v = int(std::int16_t(ph(0x14) * int(q))); if (v > ph(0x16)) v = ph(0x16); sl[6] = v; }
+                                    { const std::uint32_t pl = r32(0x8012d890u); const int h = okp(pl) ? int(std::int32_t(r32(pl - 0x21cu))) : 0;
+                                      const int t = int(sf3_lround(std::atan2(dx, dz) * 4096.0 / 6.283185307179586)); int s0 = (t - h) % 4096; if (s0 < 0) s0 += 4096; if (s0 > 2048) s0 = 4096 - s0;
+                                      const std::uint32_t wq = r32(bl + 0xe4u) & 63u; const unsigned cls = (r32(0x80132b7cu + wq * 36u) >> 27) & 7u;
+                                      sl[2] = s0 < 0x71 ? (0x71 - s0) >> 1 : (s0 > 0x400 ? (0x400 - s0) >> 5 : 0); if (cls == 2u && s0 > 1000) sl[2] = -3000; }
+
+                                    { static double angPrev = 1e9; const double angB = std::atan2(dx, dz) * 4096.0 / 6.283185307179586; const int mvB = window->rep_lock_mov_.load();
+                                      if (!envC("SF3O_MJ_PREC_SIN_BLANCO_MOV")) {
+                                        if ((mvB & 1) && lockCampos > 1) { int g = int(sf3_lround(std::fabs(angB - angPrev))) % 4096; if (g > 2048) g = 4096 - g; if (g > 1024) g = 2048 - g; sl[1] = -((g * 120) >> 11); }
+                                        if (mvB & 2) sl[8] = -3000; }
+                                      angPrev = angB; }
+                                    const std::uint32_t w = r32(bl + 0xe4u) & 63u;
+                                    int pr = int(r32(0x80132b88u + w * 36u) & 0x3fu) - 40; for (int k = 0; k < 15; ++k) pr += sl[k];
+                                    if (pr < 0) pr = 0;
+                                    if (w == 0x1du || w == 0x1eu) pr = 0;
+                                    else if (pr < 15 && ((r32(0x80132b7cu + w * 36u) >> 27) & 7u) == 1u) pr = 15;
+                                    window->setMjPrec(std::min(pr, 1000));
+                                    if (static const bool pd = envC("SF3O_MJ_PRECDIAG") != nullptr; pd && (fields % 10u) == 0u) LOG("MJ prec: %d dist %d reloj %u sl %d %d %d %d %d (blanco %d %d bits %d) quieto %d agach %d mis bits 3:%d 10:%d [campo %llu]\n", pr, dist, now, sl[0], sl[10], sl[7], sl[6], sl[2], sl[1], sl[8], window->rep_lock_mov_.load(), int(b1), int(b20), int(bit(3)), int(b10), (unsigned long long)fields);
+                                }
+                            }
+                            if (static const bool pl = envC("SF3O_MJ_POSLOG") != nullptr; pl && g_mjOn && (fields % 5u) == 0u && okp(per1)) { const std::uint32_t pq = r32(per1 + 0xcu); if (okp(pq)) { const std::uint32_t bw = r32(per1 + 0x10u); const std::uint32_t bb = bw & ~3u, bo = (bw & 3u) * 8u; std::uint64_t bits = okp(bb) ? ((std::uint64_t(r32(bb + 4u)) << 32 | r32(bb)) >> bo) : 0; const std::uint32_t plh = r32(0x8012d890u); LOG("MJ pos %d %d %d botones %04x bits %08x rumbo %d palanca %02x fijo %d r1 %d ok %d natprec %d natfl %08x [campo %llu]\n", int(std::int32_t(r32(pq))), int(std::int32_t(r32(pq + 4u))), int(std::int32_t(r32(pq + 8u))), unsigned(pad.buttons), unsigned(bits & 0xffffffffu), okp(plh) ? int(std::int32_t(r32(plh + 0x218u))) : -1, unsigned(pad.sticks[0]), int(g_mjMiraPropia), int(window->rep_lock_r1_.load()), int(window->rep_lock_ok_.load()), [&]{ const std::uint32_t f = r32(per1 + 0x14u); return okp(f) ? int(std::int16_t(r32(f + 0x3cu) >> 16)) : -1; }(), [&]{ const std::uint32_t f = r32(per1 + 0x14u); return okp(f) ? r32(f) : 0u; }(), (unsigned long long)fields); } }
+                            window->rep_lock_r1_ = g_mjOn && !(pad.buttons & 0x0800u) && !g_mjProxActivo && (envC("SF3O_MJ_DOS_MIRAS") || ((pad.buttons & 0x0400u) && r32(0x8012d9b8u) == 0u));
+                            if (okp(per1) && (mjMira || (window->rep_lock_ok_.load() && !g_mjProxActivo && window->rep_lock_r1_.load())) && !envC("SF3O_SIN_FIJAR")) {
+                                double dx = double(window->rep_lock_pos_[0].load() - window->rep_me_[0].load()), dy = double(window->rep_lock_pos_[1].load() - window->rep_me_[1].load()), dz = double(window->rep_lock_pos_[2].load() - window->rep_me_[2].load());
+                                if (mjMira) { const std::uint32_t pq = r32(per1 + 0xcu); if (okp(pq)) { dx = double(g_mjMirar[0] - std::int32_t(r32(pq))); dy = 0.0; dz = double(g_mjMirar[2] - std::int32_t(r32(pq + 8u))); } }
+                                const int t = int(sf3_lround(std::atan2(dx, dz) * 4096.0 / 6.283185307179586));
+                                const int pt = int(sf3_lround(std::atan2(dy, std::hypot(dx, dz)) * 4096.0 / 6.283185307179586));
+                                auto wrap = [](int d) { d %= 4096; if (d > 2048) d -= 4096; if (d < -2048) d += 4096; return d; };
+                                const std::uint32_t pl = r32(0x8012d890u);
+                                const int h = int(std::int32_t(r32(pl + 0x218u))), c1 = int(std::int32_t(r32(pl - 0x21cu)));
+                                const int c2 = int(std::int32_t(r32(pl - 0x10cu))), c3 = int(std::int32_t(r32(pl - 0xccu)));
+                                if (static bool hecho = false; mjMira && envC("SF3O_MJ_DIAG") && !hecho && (hecho = true)) { const std::uint32_t pq = r32(per1 + 0xcu), ob = r32(per1 + 8u);
+                                    for (std::uint32_t base : {pq, ob, pl, per1}) if (okp(base)) for (std::int32_t d = -0x400; d < 0x400; d += 2) { std::uint16_t v = 0; (void)cpu.read16(base + std::uint32_t(d), v);
+                                        if (v == 0x800u || v == 0xf800u) LOG("MJ 2048 en %08x%+d (=%08x) v %04x\n", base, d, base + std::uint32_t(d), v); } }
+
+                                if (mjMira) { const std::uint32_t pq = r32(per1 + 0xcu); if (okp(pq)) { const char* ex = envC("SF3O_MJ_MIRAR_EXTRA"); const int sel = ex ? std::atoi(ex) : 0;
+                                    if (sel & 1) (void)cpu.write32(pq + 0x1a8u, std::uint32_t(t)); if (sel & 2) (void)cpu.write32(pq + 0x1bcu, std::uint32_t(t)); } }
+                                if (mjMira && g_cam_C && okp(g_cam_C)) { const std::uint32_t o = g_cam_C + 0x8e0u, cy = r32(o + 0xcu); const int tt = int(std::int32_t(cy)) + wrap(t - int(std::int32_t(cy)));
+                                    if (envC("SF3O_MJ_DIAG")) LOG("MJ mira t %d c %d %d %d h %d camara %d %d\n", t, c1, c2, c3, h, int(std::int32_t(cy)), int(std::int32_t(r32(o + 0x5cu))));
+                                    for (std::uint32_t k : {0x0cu, 0x3cu, 0x5cu}) (void)cpu.write32(o + k, std::uint32_t(tt)); (void)cpu.write32(o + 0x1cu, 0u); (void)cpu.write32(o + 0x2cu, 0u); }
+                                if (okp(pl) && pl >= 0x80000400u && (mjMira || g_mjOn || (std::abs(wrap(c1 - c2)) <= 4 && std::abs(wrap(c1 - c3)) <= 4)) && std::abs(c1) < 0x100000 && (mjMira || g_mjOn || std::abs(wrap(c1 - h)) <= 1300)) {
+                                    static const int giroMax = envC("SF3O_MJ_GIRO") ? std::atoi(envC("SF3O_MJ_GIRO")) : 256;
+                                    auto lim = [&](int d) { return g_mjOn && giroMax > 0 && !mjMira ? std::clamp(d, -giroMax, giroMax) : d; };
+                                    const int tc = c1 + lim(wrap(t - c1)), th = h + lim(wrap(t - h));
+                                    static const int fm = envC("SF3O_MJ_FIJ_MASK") ? std::atoi(envC("SF3O_MJ_FIJ_MASK")) : 31;
+
+                                    const int fmE = (mjMira || envC("SF3O_MJ_GIRAR_AL_FIJAR")) ? fm : (fm & ~9);
+                                    const bool deslizo = g_mjOn && g_mjMiraPropia && pad.sticks[0] != 0x80u && !envC("SF3O_MJ_C3_SIEMPRE");
+                                    static const int dmode = envC("SF3O_MJ_DESLIZO_MODO") ? std::atoi(envC("SF3O_MJ_DESLIZO_MODO")) : 0;
+                                    if ((fmE & 1) && (!deslizo || dmode == 1)) { if (!(fm & 32)) (void)cpu.write32(pl - 0x21cu, std::uint32_t(std::int32_t(tc))); if (!(fm & 64)) (void)cpu.write32(pl - 0x10cu, std::uint32_t(std::int32_t(tc))); if (!(fm & 128)) (void)cpu.write32(pl - 0xccu, std::uint32_t(std::int32_t(tc))); }
+                                    if ((fmE & 2) && !(deslizo && dmode == 1)) { if (!(fm & 256)) (void)cpu.write32(pl + 0x218u, std::uint32_t(std::int32_t(th))); if (!(fm & 512)) (void)cpu.write32(pl + 0x220u, std::uint32_t(std::int32_t(th))); if (!(fm & 1024)) (void)cpu.write32(pl + 0x228u, std::uint32_t(std::int32_t(th))); }
+
+                                    if (!mjMira && g_cam_C && okp(g_cam_C) && !envC("SF3O_MJ_FIJADO_CAMARA_LIBRE")) { const std::uint32_t o = g_cam_C + 0x8e0u; const int cy0 = int(std::int32_t(r32(o + 0xcu)));
+                                        const int tt = cy0 + wrap(th - cy0); for (std::uint32_t k : {0x0cu, 0x3cu, 0x5cu}) (void)cpu.write32(o + k, std::uint32_t(tt)); (void)cpu.write32(o + 0x1cu, 0u); (void)cpu.write32(o + 0x2cu, 0u);
+
+                                        if (!envC("SF3O_MJ_FIJADO_CON_ALABEO")) for (std::uint32_t k : {0x10u, 0x20u, 0x30u, 0x40u, 0x60u}) (void)cpu.write32(o + k, 0u); }
+                                    const double a = double(t) * 6.283185307179586 / 4096.0;
+                                    const int sn = int(sf3_lround(std::sin(a) * 4096.0)), cs = int(sf3_lround(std::cos(a) * 4096.0));
+                                    if (fmE & 4) { (void)cpu.write32(pl + 0x234u, std::uint32_t(std::int32_t(sn))); (void)cpu.write32(pl + 0x23cu, std::uint32_t(std::int32_t(cs))); }
+                                    if (fmE & 8) { (void)cpu.write16(pl + 0x2d4u, std::uint16_t(std::int16_t(sn))); (void)cpu.write16(pl + 0x2d8u, std::uint16_t(std::int16_t(cs))); }
+
+                                    if (mjMira && !envC("SF3O_MJ_SIN_DIRECCION")) { const std::uint32_t bwq = r32(per1 + 0x10u) & ~3u; const std::uint32_t pqq = r32(per1 + 0xcu);
+                                        if (okp(bwq) && okp(pqq) && std::int32_t(r32(bwq + 0x11cu)) == std::int32_t(r32(pqq))) { (void)cpu.write32(bwq + 0x110u, std::uint32_t(sn)); (void)cpu.write32(bwq + 0x118u, std::uint32_t(cs)); }
+
+                                        auto unidad = [](std::int32_t s, std::int32_t c) { const double l = std::hypot(double(s), double(c)); return l > 3900.0 && l < 4300.0; };
+                                        const std::uint32_t obq = r32(per1 + 8u);
+                                        if (okp(obq)) for (std::uint32_t m : {obq - 0xe0u, obq - 0xb0u}) {
+                                            auto g16 = [&](std::uint32_t o) { return std::int32_t(std::int16_t(r16(m + o))); };
+                                            if (g16(8) == 4096 && unidad(g16(4), g16(0)) && g16(16) == g16(0) && g16(12) == -g16(4)) {
+                                                (void)cpu.write16(m + 0u, std::uint16_t(std::int16_t(cs))); (void)cpu.write16(m + 4u, std::uint16_t(std::int16_t(sn)));
+                                                (void)cpu.write16(m + 12u, std::uint16_t(std::int16_t(-sn))); (void)cpu.write16(m + 16u, std::uint16_t(std::int16_t(cs))); } }
+                                        for (std::uint32_t v : {0x8012b604u, 0x8012b690u}) if (unidad(std::int32_t(r32(v)), std::int32_t(r32(v + 8u)))) { (void)cpu.write32(v, std::uint32_t(sn)); (void)cpu.write32(v + 8u, std::uint32_t(cs)); } }
+                                    if ((fmE & 16) && !(deslizo && envC("SF3O_MJ_SIN_PITCH_DESLIZO"))) (void)cpu.write32(pl + 0x224u, std::uint32_t(std::int32_t(pt)));
+                                    if (static std::uint64_t ul = 0; fields >= ul + 100) { ul = fields; LOG("MJ: fijado (rumbo %d cabeceo %d)\n", t, pt); } }
+                            }
+                            if (g_mjOn && window && okp(per1)) { std::remove_cvref_t<decltype(*window)>::MjBaja bj;
+                                if (!envC("SF3O_BAJA_SIN_BARRA")) mjBarraBaja(cpu, fields);
+                                while (window->popMjBaja(bj)) if (!envC("SF3O_AVISOS_VIEJOS")) mjAvisoBaja(bios, cpu, bj, fields);
+                            }
+
+                            if (g_mjOn && window && okp(per1)) { std::array<int, 7> e{};
+                                while (window->popMjImpacto(e)) {
+                                    const std::uint32_t sp = pilaJuego(cpu, 0x300u), pt = sp + 0x200u, dv = sp + 0x210u;
+                                    for (int i = 0; i < 3; ++i) { (void)cpu.write32(pt + 4u * std::uint32_t(i), std::uint32_t(e[std::size_t(i)])); (void)cpu.write32(dv + 4u * std::uint32_t(i), std::uint32_t(e[std::size_t(3 + i)])); }
+                                    (void)cpu.write32(pt + 12u, 0u); (void)cpu.write32(dv + 12u, 0u);
+                                    const std::uint32_t yo = std::uint32_t(std::int32_t(std::int16_t(r32(per1) >> 16)));
+
+                                    const std::uint32_t a4[4] = {yo, 0xffffffffu, pt, dv};
+                                    (void)bios.gameCall(envC("SF3O_MJ_IMPACTO_1J") ? 0x80072048u : 0x80071c64u, a4, 4, sp, false);
+                                    if (!envC("SF3O_MJ_IMPACTO_SIN_SONIDO")) { const std::uint32_t s4[4] = {2u, 19u + (std::uint32_t(std::rand()) & 3u), 0u, pt}; (void)bios.gameCall(0x8008fa58u, s4, 4, sp, false); }
+                                    if (static const bool il = envC("SF3O_MJ_IMPACTO_DIAG") != nullptr; il) LOG("MJ impacto: en %d %d %d dir %d %d %d (cabeza %d, yo %d) [campo %llu]\n", e[0], e[1], e[2], e[3], e[4], e[5], e[6], int(std::int32_t(yo)), (unsigned long long)fields);
+                                } }
+
+                            if (g_mjOn && window && okp(per1) && !envC("SF3O_MJ_SIN_AVISO_CABEZA")) {
+                                static std::uint32_t avisoYo = 0xffffffffu, avisoMe = 0xffffffffu; static bool antesYo = false, antesMe = false;
+                                constexpr std::uint32_t ficha = 0x80004600u, fob = 0x80004640u, fmat = 0x80004660u, fcaja = 0x80004680u, fent = 0x80004700u;
+                                double cab[3]{};
+                                const bool yoApunto = window->mjApuntoCabeza(cab);
+                                bool meApuntan = false; { std::lock_guard<std::recursive_mutex> lk(online::mtx()); meApuntan = nat::nowSeconds() - online::net().aimedAtMe() < 0.25; }
+                                const std::uint32_t sp = pilaJuego(cpu, 0x300u);
+                                auto vivo = [&](std::uint32_t h) { if (h == 0xffffffffu) return false; const std::uint32_t a1[1] = {h}; return bios.gameCall(0x800a9e44u, a1, 1, sp, false) != 0u; };
+                                auto avisa = [&](std::uint32_t& h, std::uint32_t quien) {
+                                    if (vivo(h)) { const std::uint32_t a2[2] = {h, 8u}; (void)bios.gameCall(0x800aa4f4u, a2, 2, sp, false); }
+                                    else { const std::uint32_t tr = g_idioma == "es" ? g_textos.colocar(cpu, "Disparo a la cabeza") : g_idioma == "ru" ? g_textos.colocar(cpu, rufont::utf8ToRu("ВЫСТРЕЛ В ГОЛОВУ")) : 0u;
+                                        const std::uint32_t a4[4] = {r32(0x8012d88cu), quien, tr ? tr : r32(0x8013c368u), 8u}; h = bios.gameCall(0x80063900u, a4, 4, sp, false); } };
+                                auto quita = [&](std::uint32_t& h) { if (h != 0xffffffffu && vivo(h)) { const std::uint32_t a1[1] = {h}; (void)bios.gameCall(0x800a9d58u, a1, 1, sp, false); } h = 0xffffffffu; };
+                                const std::uint32_t tabla = r32(0x80121bfcu);
+                                const std::int64_t dif = std::int64_t(fent) - std::int64_t(tabla);
+                                const std::int64_t ixE = dif >= 0 ? (dif + 75) / 76 : -((-dif) / 76);
+                                const std::uint32_t ent = std::uint32_t(std::int64_t(tabla) + ixE * 76);
+                                const bool entOk = okp(tabla) && ixE >= -32768 && ixE <= 32767 && ent >= fent && ent + 76u <= 0x800047a0u;
+                                if (yoApunto && entOk) {
+                                    for (std::uint32_t a = ficha; a < 0x800047a0u; a += 4u) (void)cpu.write32(a, 0u);
+                                    (void)cpu.write32(ficha, std::uint32_t(std::uint16_t(std::int16_t(ixE))) << 16);
+                                    { const std::int32_t ixJ1 = std::int16_t(r32(per1) >> 16); (void)cpu.write32(ent, r32(tabla + std::uint32_t(ixJ1) * 76u)); }
+                                    (void)cpu.write32(ent + 0x18u, std::uint32_t(std::int32_t(sf3_lround(cab[0])))); (void)cpu.write32(ent + 0x1cu, std::uint32_t(std::int32_t(sf3_lround(-cab[1])))); (void)cpu.write32(ent + 0x20u, std::uint32_t(std::int32_t(sf3_lround(cab[2]))));
+                                    (void)cpu.write32(ficha + 8u, fob);
+                                    (void)cpu.write32(fob, 1u); (void)cpu.write32(fob + 0xcu, fmat); (void)cpu.write32(fob + 0x10u, fcaja);
+                                    (void)cpu.write32(fmat + 0x0u, 0x1000u); (void)cpu.write32(fmat + 0x8u, 0x1000u); (void)cpu.write32(fmat + 0x10u, 0x1000u);
+                                    for (int i = 0; i < 3; ++i) (void)cpu.write32(fmat + 0x14u + 4u * std::uint32_t(i), std::uint32_t(std::int32_t(sf3_lround(cab[i]))));
+                                    avisa(avisoYo, ficha);
+                                } else if (avisoYo != 0xffffffffu) quita(avisoYo);
+                                if (yoApunto && !entOk) { static int na = 0; if (na++ < 3) LOG("MJ aviso cabeza: tabla de entidades %08x sin entrada en RAM libre\n", tabla); }
+                                if (meApuntan) avisa(avisoMe, per1); else if (avisoMe != 0xffffffffu) quita(avisoMe);
+                                if (static const bool ad = envC("SF3O_MJ_AVISO_DIAG") != nullptr; ad && (yoApunto != antesYo || meApuntan != antesMe))
+                                    LOG("MJ aviso cabeza: yo apunto %d (aviso %08x cabeza %.0f %.0f %.0f), me apuntan %d (aviso %08x) [campo %llu]\n", int(yoApunto), avisoYo, cab[0], cab[1], cab[2], int(meApuntan), avisoMe, (unsigned long long)fields);
+                                if (static const bool ad2 = envC("SF3O_MJ_AVISO_DIAG2") != nullptr; ad2 && yoApunto && fields % 20u == 0u)
+                                    for (std::uint32_t k = 0; k < 6u; ++k) { const std::uint32_t sl = 0x8011768cu + k * 56u; if (r32(sl + 4u) != ficha && r32(sl + 4u) != per1) continue;
+                                        LOG("MJ aviso slot %u per %08x:", k, r32(sl + 4u)); for (std::uint32_t o = 0; o < 56u; o += 4u) LOG(" %08x", r32(sl + o)); { const int ix = int(std::int16_t(r32(ficha) >> 16)); const std::uint32_t sala = r32(std::uint32_t(std::int64_t(r32(0x80121bfcu)) + std::int64_t(ix) * 76)); const std::uint32_t pz = r32(r32(0x801222ecu) + sala * 20u + 4u);
+                                          LOG(" | idx %d sala %u byte %02x J2 %08x ob %08x *ob %08x mat %08x t %d %d %d cam %08x [campo %llu]\n", ix, sala, okp(pz) ? (r32(pz) & 0xffu) : 0xeeu, r32(0x8012dd30u), r32(ficha + 8u), r32(fob), r32(fob + 0xcu), int(r32(fmat + 0x14u)), int(r32(fmat + 0x18u)), int(r32(fmat + 0x1cu)), r32(0x8012d894u), (unsigned long long)fields); } }                                antesYo = yoApunto; antesMe = meApuntan;
+                            }
+                            if (const char* ps = envC("SF3O_MJ_PRUEBA_SALA"); ps && okp(per1)) {
+                                static std::uint64_t base = 0; static int r = 0; static std::int32_t q[3]; const std::uint32_t pq = r32(per1 + 0xcu);
+                                if (!base) { base = mjIni + 700u; std::sscanf(ps, "%d,%d,%d", &q[0], &q[1], &q[2]); }
+                                if (fields >= base && r < 32 && okp(pq)) { const std::uint64_t f = (fields - base) % 40u;
+                                    if (f == 0) { auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(q[0])); (void)cpu.write32(a + 4u, std::uint32_t(q[1] + 10)); (void)cpu.write32(a + 8u, std::uint32_t(q[2])); };
+                                        const std::uint32_t ob = r32(per1 + 8u); pon3(pq); pon3(pq + 0x40u); pon3(pq - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pq + vo + k, 0u);
+                                        (void)cpu.write32(pq + 0x3d8u, std::uint32_t(r)); (void)cpu.write32(pq + 0x3dcu, std::uint32_t(r)); }
+                                    else if (f == 30u) { LOG("SALA %d: y %d (de %d) sala %d %d estado %d\n", r, std::int32_t(r32(pq + 4u)), q[1], int(r32(pq + 0x3d8u)), int(r32(pq + 0x3dcu)), int(std::int16_t(r32(pq + 0x154u)))); ++r; } }
+                            }
+                            if ((fields == mjIni + 250u || fields == mjIni + 1500u || fields == mjIni + 2500u) && envC("SF3O_MJ_DIAG")) {
+                                const std::uint32_t objs = r32(0x80121bfcu), n = r32(0x801222b4u), tab = r32(0x80121c00u);
+                                LOG("MJ: %u objetos (tabla %08x, personajes %08x), J1 %08x\n", n, objs, tab, per1);
+                                for (std::uint32_t q = 0; q < n && q < 400u; ++q) { const std::uint32_t t = r32(objs + q * 76u); const std::uint32_t per = okp(tab) ? r32(tab + 4u * q) : 0u;
+                                    std::uint8_t ty = 0; (void)cpu.read8(objs + q * 76u + 0x2au, ty);
+                                    std::uint32_t st = okp(per) ? r32(per + 0x18u) : 0u; std::uint16_t a6 = 0, a8 = 0; if (okp(st)) { (void)cpu.read16(st + 6u, a6); (void)cpu.read16(st + 8u, a8); }
+                                    std::uint32_t pp = okp(per) ? r32(per + 0xcu) : 0u;
+                                    { const std::uint32_t fp = okp(per) ? r32(per + 0x14u) : 0u; std::uint8_t c26 = 0, c27 = 0; if (okp(per)) { (void)cpu.read8(per + 0x26u, c26); (void)cpu.read8(per + 0x27u, c27); }
+                                      LOG("MJ obj+ %u: flags %08x c26 %02x c27 %02x ob %08x\n", q, okp(fp) ? r32(fp) : 0u, unsigned(c26), unsigned(c27), okp(per) ? r32(per + 8u) : 0u); }
+                                    LOG("MJ obj %u: clase %u tipo %u pos %d %d %d per %08x vida %d/%d en %d %d %d\n", q, t, unsigned(ty), std::int32_t(r32(objs + q * 76u + 0x18u)), std::int32_t(r32(objs + q * 76u + 0x1cu)), std::int32_t(r32(objs + q * 76u + 0x20u)),
+                                        per, int(std::int16_t(a6)), int(std::int16_t(a8)), okp(pp) ? std::int32_t(r32(pp)) : 0, okp(pp) ? std::int32_t(r32(pp + 4u)) : 0, okp(pp) ? std::int32_t(r32(pp + 8u)) : 0); }
+                            }
+                            {
+                                online::BoomMsg bm; int nb = 0;
+                                if (g_mjReponeNum != g_mjPartidaNum) { g_mjReponeNum = g_mjPartidaNum; g_mjRepone.clear(); g_mjEspecial.clear(); }
+                                for (auto it = g_mjRepone.begin(); it != g_mjRepone.end();) {
+                                    if (fields < it->second) { ++it; continue; }
+                                    const std::uint32_t tb = r32(0x80121c00u), in = okp(tb) ? r32(tb + 4u * std::uint32_t(it->first)) : 0u; std::uint8_t b0 = 0; std::uint16_t i2 = 0xffff;
+                                    if (okp(in)) { (void)cpu.read8(in, b0); (void)cpu.read16(in + 2u, i2); }
+                                    if (okp(in) && i2 == std::uint16_t(it->first) && (b0 & 0x20u)) { const std::uint32_t aq[1] = {in}; bios.gameCall(0x800adfa0u, aq, 1, pilaJuego(cpu, 0x300u), false); std::uint8_t b1 = 0; (void)cpu.read8(in, b1);
+                                        LOG("MJ: el objeto %d del mapa vuelve a estar disponible (%02x -> %02x) [campo %llu]\n", it->first, unsigned(b0), unsigned(b1), (unsigned long long)fields); }
+                                    g_mjEspecial.erase(it->first);
+                                    if (const auto su = g_mjEspSuelta.find(it->first); su != g_mjEspSuelta.end() && window && okp(in) && i2 == std::uint16_t(it->first))
+                                        if (const std::uint8_t a = mjEspecialSuelta(*window, it->first, ++su->second); a) { const std::uint32_t nodo = r32(in + 8u), mo = r32(0x80132b70u + 36u * a + 4u);
+                                            if (okp(nodo) && okp(mo)) { (void)cpu.write8(in + 1u, a); (void)cpu.write32(nodo + 0x10u, mo); LOG("MJ: especial suelta %d: ahora arma %u\n", it->first, unsigned(a)); } }
+it = g_mjRepone.erase(it); }
+                                { online::CosaMsg cm{}; int ncs = 0;
+                                  while (ncs++ < 8 && !envC("SF3O_MJ_SIN_COSAS") && window->takeOnlineCosa(cm)) {
+                                    constexpr std::uint32_t dD = 0x80005a00u, dP = 0x80005a10u;
+                                    for (int k = 0; k < 3; ++k) { (void)cpu.write32(dD + 4u * std::uint32_t(k), std::uint32_t(cm.d[k])); (void)cpu.write32(dP + 4u * std::uint32_t(k), std::uint32_t(cm.p[k])); }
+                                    std::uint32_t a1 = 0u; if (cm.indice >= 0 && cm.indice < 4096) { const std::uint32_t tb = r32(0x80121c00u); if (okp(tb)) { a1 = r32(tb + 4u * std::uint32_t(cm.indice)); if (!okp(a1)) a1 = 0u; } }
+                                    if (cm.indice >= 0 && a1 == 0u) continue;
+                                    if (cm.clase == 2) {
+                                        const std::uint32_t nOb = r32(0x801222b4u), tOb = r32(0x80121bfcu); std::uint8_t b0 = 0, ty = 0; std::uint16_t i2 = 0xffff;
+                                        if (cm.indice < 0 || a1 == 0u || std::uint32_t(cm.indice) >= nOb || !okp(tOb)) continue;
+                                        const std::uint32_t ro = tOb + std::uint32_t(cm.indice) * 76u; (void)cpu.read8(a1, b0); (void)cpu.read16(a1 + 2u, i2); (void)cpu.read8(ro + 0x2au, ty);
+                                        if (i2 != std::uint16_t(cm.indice) || ty != std::uint8_t(cm.tipo)) { LOG("MJ: objeto %d (tipo %02x) de %08x: aqui es otra cosa (tipo %02x): mapas distintos?\n", int(cm.indice), unsigned(cm.tipo), cm.from, unsigned(ty)); continue; }
+                                        if (!envC("SF3O_MJ_SIN_REPONER")) g_mjRepone[int(cm.indice)] = fields + mjReponeCampos();
+                                        if (b0 & 0x20u) continue;
+                                        if (cm.tipo == 0x48) { const std::uint32_t at[1] = {a1}; bios.gameCall(0x800ae574u, at, 1, pilaJuego(cpu, 0x300u), false); }
+                                        const std::uint32_t aq[2] = {a1, std::uint32_t(cm.tipo)};
+                                        g_mjCosaRepite = true; bios.gameCall(0x800ae4dcu, aq, 2, pilaJuego(cpu, 0x300u), false); g_mjCosaRepite = false;
+                                        if (cm.tipo == 0x47) {
+                                            const std::uint32_t tt = r32(0x801222ecu); if (okp(tt)) { const std::uint32_t q = r32(tt + r32(ro) * 20u + 4u); std::uint8_t f = 0; if (okp(q)) (void)cpu.read8(q, f);
+                                                if (f) if (const std::uint32_t m8 = r32(a1 + 8u); okp(m8)) { std::uint8_t v = 0; (void)cpu.read8(m8 + 8u, v); (void)cpu.write8(m8 + 8u, std::uint8_t(v | 8u)); } } }
+                                        LOG("MJ: el objeto %d del mapa (tipo %02x) lo ha cogido %08x: gastado aqui [campo %llu]\n", int(cm.indice), unsigned(cm.tipo), cm.from, (unsigned long long)fields);
+                                        continue; }
+                                    if (cm.clase == 1) {
+                                        std::uint8_t ty = 0; (void)cpu.read8(a1 + 0x26u, ty); const std::uint32_t E = r32(a1 + 0x18u);
+                                        if (ty != std::uint8_t(cm.tipo) || ty == 1u || ty == 2u || !okp(E)) { LOG("MJ: dano a la cosa-personaje %d: no es la misma cosa aqui (tipo %u / %d)\n", int(cm.indice), unsigned(ty), int(cm.tipo)); continue; }
+                                        const int vidaA = int(std::int16_t(r32(E + 8u) & 0xffffu));
+                                        (void)cpu.write16(E + 0xeu, std::uint16_t(cm.codigo)); (void)cpu.write16(E + 0xcu, std::uint16_t(cm.dano));
+                                        const std::uint32_t ad[8] = {std::uint32_t(cm.indice), 0xffffffffu, 0xffffffffu, std::uint32_t(cm.dano), std::uint32_t(cm.zona), std::uint32_t(cm.directo), dP, dD};
+                                        g_mjCosaRepite = true; bios.gameCall(0x8008bae0u, ad, 8, pilaJuego(cpu, 0x300u), false); g_mjCosaRepite = false;
+                                        if (static unsigned nr = 0; nr++ < 30u || envC("SF3O_MJ_COSAS_DIAG")) LOG("MJ: dano %d a la cosa-personaje %d (tipo %u) de %08x: hecho en mi juego (vida %d -> %d) [campo %llu]\n", int(cm.dano), int(cm.indice), unsigned(ty), cm.from, vidaA, int(std::int16_t(r32(E + 8u) & 0xffffu)), (unsigned long long)fields);
+                                        continue; }
+                                    const std::uint32_t ac[5] = {std::uint32_t(cm.cosa), a1, std::uint32_t(cm.tipo), cm.hayD ? dD : 0u, cm.hayP ? dP : 0u};
+                                    g_mjCosaRepite = true; bios.gameCall(0x8008a7c0u, ac, 5, pilaJuego(cpu, 0x300u), false); g_mjCosaRepite = false;
+                                    if (static unsigned nr = 0; nr++ < 20u || envC("SF3O_MJ_COSAS_DIAG")) LOG("MJ: golpe a cosa %d (personaje %d) tipo %d de %08x: hecho en mi juego [campo %llu]\n", int(cm.cosa), int(cm.indice), int(cm.tipo), cm.from, (unsigned long long)fields); } }
+                                while (nb++ < 4 && window->takeOnlineBoom(bm)) {
+                                    const std::uint32_t pq = r32(per1 + 0xcu); std::uint16_t ixp = 0xffff; (void)cpu.read16(per1 + 2u, ixp);
+                                    if (!okp(pq) || ixp == 0xffffu) continue;
+                                    constexpr std::uint32_t ob = 0x80004200u;
+                                    (void)cpu.write32(ob, std::uint32_t(bm.pos[0])); (void)cpu.write32(ob + 4u, std::uint32_t(bm.pos[1])); (void)cpu.write32(ob + 8u, std::uint32_t(bm.pos[2])); (void)cpu.write32(ob + 12u, 0u);
+                                    const std::uint32_t ar[4] = {std::uint32_t(ixp), ob, std::uint32_t(bm.type), std::uint32_t(bm.extra)};
+                                    const double dx = double(bm.pos[0] - std::int32_t(r32(pq))), dz = double(bm.pos[2] - std::int32_t(r32(pq + 8u)));
+                                    if (std::hypot(dx, dz) < 1700.0) window->onlineAtribuir(bm.shooter, bm.kind == 1 ? 4 : 3);
+                                    LOG("MJ: explosion de %08x (tipo %d) en %d %d %d, a %.0f de mi [campo %llu]\n", bm.shooter, int(bm.type), int(bm.pos[0]), int(bm.pos[1]), int(bm.pos[2]), std::hypot(dx, dz), (unsigned long long)fields);
+                                    if (bm.kind == 0 && !envC("SF3O_MJ_EXPL_TAL_CUAL")) mjExplLimita(cpu, fields);
+                                    if (bm.kind == 1) mjGasAnade(bm.pos, fields, bm.shooter);
+                                    g_boomRecibida = true; bios.gameCall(bm.kind == 1 ? 0x8008f114u : 0x8008ebfcu, ar, bm.kind == 1 ? 4 : 3, pilaJuego(cpu, 0x200u), false); g_boomRecibida = false;
+                                    mjExplRestaura(cpu);
+                                    g_boomSupresaHasta = fields + 60u; } }
+                            {
+
+                                static std::map<std::string, int> idArma;
+                                BootWindow::TiroRemoto tr; int nt = 0;
+                                while (nt++ < 6 && window->takeOnlineTiro(tr)) {
+                                    if (envC("SF3O_MJ_SIN_SONIDO_REMOTO")) continue;
+                                    int w = -1; if (auto f = idArma.find(tr.arma); f != idArma.end()) w = f->second;
+                                    else { for (int k = 1; k <= 39 && w < 0; ++k) { std::uint32_t np = 0; (void)cpu.read32(0x80132b70u + 36u * std::uint32_t(k), np); std::string gn; for (int i = 0; i < 16 && np; ++i) { std::uint8_t c = 0; if (!cpu.read8(np + std::uint32_t(i), c) || !c) break; gn += char(c); } if (!gn.empty() && gn == tr.arma) w = k; }
+                                           if (g_mjOn || g_mjPartida) idArma[tr.arma] = w; }
+                                    if (w < 1) continue;
+                                    std::uint8_t tp = 0xff; (void)cpu.read8(0x80132b70u + 36u * std::uint32_t(w) + 0x12u, tp);
+                                    if (std::int8_t(tp) < 0) continue;
+                                    int prog = int(tp);
+                                    { const int np2 = sonidoArmaBanco(w, true, 1u, std::uint32_t(tp), 0); if (np2 >= 0) prog = np2; }
+                                    constexpr std::uint32_t po = 0x80004210u;
+                                    (void)cpu.write32(po, std::uint32_t(tr.pos[0])); (void)cpu.write32(po + 4u, std::uint32_t(tr.pos[1])); (void)cpu.write32(po + 8u, std::uint32_t(tr.pos[2])); (void)cpu.write32(po + 12u, 0u);
+                                    const std::uint32_t ar[4] = {1u, std::uint32_t(prog), 0u, po};
+                                    const std::uint32_t voz = bios.gameCall(0x8008fa58u, ar, 4, pilaJuego(cpu, 0x200u), false);
+                                    static int nlog = 0; if (nlog++ < 40) LOG("MJ: sonido de disparo ajeno: arma %d (%s) programa %d en %d %d %d -> voz %d [campo %llu]\n", w, tr.arma.c_str(), prog, tr.pos[0], tr.pos[1], tr.pos[2], int(voz), (unsigned long long)fields);
+                                } }
+
+                if (window->lmsPartida()) { static std::uint64_t otra = 0;
+                    if (okp(per1) && (fields >= otra || otra > fields + 8u)) for (auto& gs : g_mjGas) if (gs.hasta > fields) {
+                        const std::uint32_t pq = r32(per1 + 0xcu), st = r32(per1 + 0x18u), S = r32(per1 + 0x10u) & ~3u; std::uint16_t a8 = 0, ixg = 0; if (okp(st)) (void)cpu.read16(st + 8u, a8); (void)cpu.read16(per1 + 2u, ixg);
+                        if (!okp(pq) || !okp(S) || std::int16_t(a8) <= 0 || (r32(S) & 0xcu)) break;
+                        const double R = 384.0 - 1.5 * double(kGasCampos - std::min(kGasCampos, gs.hasta - fields)), d = std::hypot(double(gs.p[0] - std::int32_t(r32(pq))), double(gs.p[2] - std::int32_t(r32(pq + 8u))));
+                        if (d > R || std::abs(gs.p[1] - std::int32_t(r32(pq + 4u))) > 400) continue;
+                        otra = fields + 3u; const std::uint32_t aT[2] = {ixg, 0x8bu}; bios.gameCall(0x80043dc4u, aT, 2, pilaJuego(cpu, 0x200u), false);
+                        if (!gs.hecho) { gs.hecho = true; LOG("MJ: gas: a toser (a %.0f) [campo %llu]\n", d, (unsigned long long)fields); } break; }
+                    if (static const bool dg = envC("SF3O_GIR_TOS") != nullptr; dg && okp(per1) && fields % 25u == 0u) { const std::uint32_t pq = r32(per1 + 0xcu); std::uint16_t ixg = 0, an = 0; (void)cpu.read16(per1 + 2u, ixg); (void)cpu.read16(r32(0x80121bfcu) + 0x4cu * ixg + 0x4au, an);
+                        if (okp(pq)) LOG("MJ tos: en %d %d %d gesto %x arma %u gas %08x [campo %llu]\n", int(r32(pq)), int(r32(pq + 4u)), int(r32(pq + 8u)), unsigned(an), r32(0x8012d880u) & 0xffu, r32(0x8012d7e0u + 4u * 32u), (unsigned long long)fields); } }
+                else
+                for (auto& gs : g_mjGas) if (!gs.hecho && gs.hasta > fields && okp(per1)) {
+                                const std::uint32_t pq = r32(per1 + 0xcu); const std::uint32_t st = r32(per1 + 0x18u); std::uint16_t a6 = 0, a8 = 0; if (okp(st)) { (void)cpu.read16(st + 6u, a6); (void)cpu.read16(st + 8u, a8); }
+                                if (!okp(pq) || (std::int16_t(a6) <= 0 && std::int16_t(a8) <= 0)) continue;
+                                const double dx = double(gs.p[0] - std::int32_t(r32(pq))), dy = double(gs.p[1] - std::int32_t(r32(pq + 4u))), dz = double(gs.p[2] - std::int32_t(r32(pq + 8u)));
+                                if (std::hypot(dx, dz) < kGasRadio && std::fabs(dy) < 700.0) { gs.hecho = true; if (gs.tirador) window->onlineAtribuir(gs.tirador, 4); window->testHit(3000); LOG("MJ: gas: muero dentro de la nube (a %.0f) [campo %llu]\n", std::hypot(dx, dz), (unsigned long long)fields); } }
+                            if (const char* pbr = envC("SF3O_MJ_BOOM_RED"); pbr && okp(per1)) {
+                                double sg = 0, dx = 0, dz = 0; int ty = 0;
+                                if (std::sscanf(pbr, "%lf:%d:%lf:%lf", &sg, &ty, &dx, &dz) == 4 && fields == std::uint64_t(sg * 50.0)) { const std::uint32_t pq = r32(per1 + 0xcu);
+                                    if (okp(pq)) { const std::int32_t pos[3] = {std::int32_t(r32(pq)) + std::int32_t(dx), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)) + std::int32_t(dz)};
+                                        { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendBoom(ty >= 100 ? ty - 100 : ty, ty >= 100 ? 1 : 0, ty >= 100 ? 0x20 : 0, pos, window->onlineMision()); } } } }
+                            if (const char* pb = envC("SF3O_MJ_BOOM"); pb && okp(per1)) {
+                                double sg = 0, dx = 0, dz = 0; int ty = 0;
+                                if (std::sscanf(pb, "%lf:%d:%lf:%lf", &sg, &ty, &dx, &dz) == 4 && fields == std::uint64_t(sg * 50.0)) {
+                                    const std::uint32_t pq = r32(per1 + 0xcu);
+                                    if (okp(pq)) { constexpr std::uint32_t ob = 0x80004200u;
+                                        (void)cpu.write32(ob, std::uint32_t(std::int32_t(r32(pq)) + std::int32_t(dx))); (void)cpu.write32(ob + 4u, r32(pq + 4u)); (void)cpu.write32(ob + 8u, std::uint32_t(std::int32_t(r32(pq + 8u)) + std::int32_t(dz))); (void)cpu.write32(ob + 12u, 0u);
+                                        std::uint16_t ixp = 0; (void)cpu.read16(per1 + 2u, ixp);
+                                        const std::uint32_t ar[3] = {std::uint32_t(ixp), ob, std::uint32_t(ty)};
+                                        if (ty >= 100) { const std::uint32_t arg[4] = {std::uint32_t(ixp), ob, std::uint32_t(ty - 100), 0x20u}; LOG("MJ (prueba): gas tipo %d\n", ty - 100); { const std::int32_t gp[3] = {std::int32_t(r32(ob)), std::int32_t(r32(ob + 4u)), std::int32_t(r32(ob + 8u))}; mjGasAnade(gp, fields, 0); } bios.gameCall(0x8008f114u, arg, 4, pilaJuego(cpu, 0x200u), false); } else {
+                                        LOG("MJ (prueba): explosion tipo %d en %d %d %d\n", ty, int(std::int32_t(r32(ob))), int(std::int32_t(r32(ob + 4u))), int(std::int32_t(r32(ob + 8u))));
+                                        if (!envC("SF3O_MJ_EXPL_TAL_CUAL")) mjExplLimita(cpu, fields); bios.gameCall(0x8008ebfcu, ar, 3, pilaJuego(cpu, 0x200u), false); mjExplRestaura(cpu); } } } }
+                            if (const char* pt = envC("SF3O_MJ_TIRAR"); pt && okp(per1)) {
+                                double sg = 0, dx = 0, dy = 0, dz = 0;
+                                if (std::sscanf(pt, "%lf:%lf:%lf:%lf", &sg, &dx, &dy, &dz) == 4 && fields == std::uint64_t(sg * 50.0)) { const std::uint32_t pq = r32(per1 + 0xcu);
+                                    if (okp(pq)) { constexpr std::uint32_t ob = 0x80004240u;
+                                        (void)cpu.write32(ob, std::uint32_t(std::int32_t(r32(pq)) + std::int32_t(dx))); (void)cpu.write32(ob + 4u, std::uint32_t(std::int32_t(r32(pq + 4u)) + std::int32_t(dy))); (void)cpu.write32(ob + 8u, std::uint32_t(std::int32_t(r32(pq + 8u)) + std::int32_t(dz))); (void)cpu.write32(ob + 12u, 0u);
+                                        std::uint16_t ixp = 0; (void)cpu.read16(per1 + 2u, ixp);
+                                        const std::uint32_t ar[2] = {std::uint32_t(ixp), ob};
+                                        LOG("MJ (prueba): lanzo granada (0x80073798) hacia %d %d %d\n", int(std::int32_t(r32(ob))), int(std::int32_t(r32(ob + 4u))), int(std::int32_t(r32(ob + 8u))));
+                                        bios.gameCall(0x80073798u, ar, 2, pilaJuego(cpu, 0x200u), false); } } }
+                            if (const char* pa = envC("SF3O_MJ_ARMA"); pa && okp(per1)) {
+                                std::string v = pa; std::size_t p0 = 0; const std::uint32_t bl1 = r32(per1 + 0x20u);
+                                while (p0 < v.size() && okp(bl1)) { auto q = v.find(',', p0); if (q == std::string::npos) q = v.size(); double sg = 0; int id = 0, nb = 0;
+                                    if (std::sscanf(v.substr(p0, q - p0).c_str(), "%lf:%d:%d", &sg, &id, &nb) >= 2 && fields >= std::uint64_t(sg * 50.0) && fields < std::uint64_t(sg * 50.0) + 3u && id > 0 && id < 40) {
+                                        if (id < 32) (void)cpu.write32(bl1 + 0x3cu, r32(bl1 + 0x3cu) | (1u << id)); else (void)cpu.write32(bl1 + 0x40u, r32(bl1 + 0x40u) | (1u << (id - 32)));
+                                        (void)cpu.write32(bl1 + 0x44u + 4u * std::uint32_t(id), nb > 0 ? std::uint32_t(nb) << 16 : 0x00050005u); (void)cpu.write8(bl1 + 0xe4u, std::uint8_t(id));
+                                        if (fields == std::uint64_t(sg * 50.0) + 2u && !envC("SF3O_MJ_ARMA_SOLO_NUMERO")) { const std::uint32_t a3[3] = {per1, std::uint32_t(id), 0u}; bios.gameCall(0x8006606cu, a3, 3, pilaJuego(cpu, 0x180u), false); }
+                                        LOG("MJ (prueba): mi arma -> %d\n", id); }
+                                    p0 = q + 1; } }
+
+                            if (g_mjCamaraHasta && fields < g_mjCamaraHasta) { const std::uint32_t ce = cpu.state().gpr[28] + 0x24u; if (okp(ce) && (r32(ce) & 0x10000u)) { (void)cpu.write32(ce, r32(ce) & ~0x10000u); LOG("MJ: camara de muerte quitada (campo %llu)\n", (unsigned long long)fields); }
+
+                                const std::uint32_t coj = r32(0x80123660u);
+                                if (okp(coj) && okp(per1) && r32(coj + 0x104u) != per1 && !envC("SF3O_MJ_SIN_OBJETIVO_CAMARA")) {
+                                    (void)cpu.write32(coj + 0x104u, per1); (void)cpu.write32(coj + 0x10cu, 0u);
+                                    for (std::uint32_t o = 0x134u; o <= 0x158u; o += 4u) (void)cpu.write32(coj + o, (o == 0x134u || o == 0x13cu || o == 0x144u) ? 0x1000u : 0u);
+                                    (void)cpu.write32(coj + 0x160u, r32(coj + 0x160u) & ~0x8000u);
+                                    if (const std::uint32_t ppc = r32(per1 + 0xcu); okp(ppc) && !envC("SF3O_MJ_SIN_OJO_DESEADO")) {
+                                        const std::int32_t px = std::int32_t(r32(ppc)), py = std::int32_t(r32(ppc + 4u)) + 90, pz = std::int32_t(r32(ppc + 8u));
+                                        (void)cpu.write32(coj + 0xd4u, std::uint32_t(px)); (void)cpu.write32(coj + 0xd8u, std::uint32_t(py)); (void)cpu.write32(coj + 0xdcu, std::uint32_t(pz));
+                                        (void)cpu.write32(coj + 0x14u, std::uint32_t(px)); (void)cpu.write32(coj + 0x18u, std::uint32_t(-py)); (void)cpu.write32(coj + 0x1cu, std::uint32_t(pz));
+                                        (void)cpu.write32(coj + 0x34u, std::uint32_t(px)); (void)cpu.write32(coj + 0x38u, std::uint32_t(py)); (void)cpu.write32(coj + 0x3cu, std::uint32_t(pz)); (void)cpu.write32(coj + 0x40u, std::uint32_t(py)); }
+                                    LOG("MJ: la camara vuelve a seguir al personaje (objeto %08x, campo %llu)\n", coj, (unsigned long long)fields); }
+                                if (const std::uint32_t ppq = okp(per1) ? r32(per1 + 0xcu) : 0u; okp(ppq) && g_mjPp3c0 && r32(ppq + 0x3c0u) != g_mjPp3c0 && !envC("SF3O_MJ_SIN_PP3C0")) {
+                                    LOG("MJ: pp+0x3c0 %08x -> %08x (campo %llu)\n", r32(ppq + 0x3c0u), g_mjPp3c0, (unsigned long long)fields); (void)cpu.write32(ppq + 0x3c0u, g_mjPp3c0);
+                                    if (envC("SF3O_MJ_PP380")) { (void)cpu.write32(ppq + 0x380u, 0u); (void)cpu.write32(ppq + 0x384u, 0u); } }
+                                if (!envC("SF3O_MJ_SIN_RESTOS_MUERTE")) { const std::uint32_t g2 = cpu.state().gpr[28] + 0x2c0u;
+                                    if (r32(g2) & 0x100u) { (void)cpu.write32(g2, r32(g2) & ~0x100u); LOG("MJ: gp+0x2c0 bit 0x100 quitado (campo %llu)\n", (unsigned long long)fields); }
+                                    if (r32(0x80122390u) == 1u) { (void)cpu.write32(0x80122390u, 0u); LOG("MJ: 0x80122390 a 0 (campo %llu)\n", (unsigned long long)fields); } } } else g_mjCamaraHasta = 0;
+                            if (fields < g_mjDiagOjoHasta && okp(per1)) { const std::uint32_t co = r32(0x80123660u), pq = r32(per1 + 0xcu), plq = r32(0x8012d890u), cm = 0x80123660u;
+                                auto si = [&](std::uint32_t a) { return int(std::int32_t(r32(a))); };
+                                if (okp(co) && okp(pq)) LOG("OJO c%llu: per %d %d %d rumbo %d | ojo34 %d %d %d | ojo14 %d %d %d | deseado %d %d %d | mira54? %d %d %d | sala %d | 104 %08x 10c %08x 160 %08x\n", (unsigned long long)fields,
+                                    si(pq), si(pq + 4u), si(pq + 8u), okp(plq) ? si(plq + 0x218u) : 0, si(co + 0x34u), si(co + 0x38u), si(co + 0x3cu), si(co + 0x14u), si(co + 0x18u), si(co + 0x1cu), si(co + 0xd4u), si(co + 0xd8u), si(co + 0xdcu),
+                                    si(co + 0x54u), si(co + 0x58u), si(co + 0x5cu), int(std::int16_t(r32(cm + 0x1a0u) & 0xffffu)), r32(co + 0x104u), r32(co + 0x10cu), r32(co + 0x160u)); }
+
+                            if (fields < g_mjOjoFijoHasta) { const std::uint32_t co = r32(0x80123660u);
+                                if (okp(co)) { const std::int32_t d[3] = {std::int32_t(r32(co + 0xd4u)), std::int32_t(r32(co + 0xd8u)), std::int32_t(r32(co + 0xdcu))}, e[3] = {std::int32_t(r32(co + 0x34u)), std::int32_t(r32(co + 0x38u)), std::int32_t(r32(co + 0x3cu))};
+                                    const double lejos = std::hypot(double(d[0] - e[0]), double(d[2] - e[2])) + std::fabs(double(d[1] - e[1]));
+                                    const std::uint32_t pqd = okp(per1) ? r32(per1 + 0xcu) : 0u;
+                                    const bool cerca = okp(pqd) && std::hypot(double(d[0] - std::int32_t(r32(pqd))), double(d[2] - std::int32_t(r32(pqd + 8u)))) < 700.0;
+                                    if (lejos > 60.0 && cerca) {
+                                        (void)cpu.write32(co + 0x14u, std::uint32_t(d[0])); (void)cpu.write32(co + 0x18u, std::uint32_t(-d[1])); (void)cpu.write32(co + 0x1cu, std::uint32_t(d[2]));
+                                        (void)cpu.write32(co + 0x34u, std::uint32_t(d[0])); (void)cpu.write32(co + 0x38u, std::uint32_t(d[1])); (void)cpu.write32(co + 0x3cu, std::uint32_t(d[2])); (void)cpu.write32(co + 0x40u, std::uint32_t(d[1]));
+                                        for (std::uint32_t o : {0x30u, 0x50u}) { (void)cpu.write32(0x80123660u + o, std::uint32_t(d[0])); (void)cpu.write32(0x80123660u + o + 4u, std::uint32_t(-d[1])); (void)cpu.write32(0x80123660u + o + 8u, std::uint32_t(d[2])); }
+
+                                        if (!envC("SF3O_MJ_OJO_SIN_COPIAS2")) { for (std::uint32_t a : {0x8012bcecu, 0x8012d134u}) { (void)cpu.write32(a, std::uint32_t(d[0])); (void)cpu.write32(a + 4u, std::uint32_t(d[1])); (void)cpu.write32(a + 8u, std::uint32_t(d[2])); }
+                                            (void)cpu.write16(0x80123374u, std::uint16_t(d[0])); (void)cpu.write16(0x80123376u, std::uint16_t(-d[1])); (void)cpu.write16(0x80123378u, std::uint16_t(d[2])); }
+                                        if (static int nl = 0; nl++ < 40) LOG("MJ: ojo de la camara al deseado del juego (%d %d %d, estaba a %.0f) [campo %llu]\n", d[0], d[1], d[2], lejos, (unsigned long long)fields); } } }
+                            if (g_mjOjoEn && fields >= g_mjOjoEn && okp(per1)) { g_mjOjoEn = 0; const std::uint32_t pq = r32(per1 + 0xcu), plq = r32(0x8012d890u);
+                                if (okp(pq)) { const int hq = okp(plq) ? int(std::int32_t(r32(plq + 0x218u))) : 0; mjOjoDetras(cpu, std::int32_t(r32(pq)), std::int32_t(r32(pq + 4u)), std::int32_t(r32(pq + 8u)), hq);
+                                    LOG("MJ: ojo de la camara detras al levantarse (rumbo %d) [campo %llu]\n", hq, (unsigned long long)fields); } }
+
+                            if (okp(per1) && ((g_mjReapDiag[0] && fields == g_mjReapDiag[0]) || (g_mjReapDiag[1] && fields == g_mjReapDiag[1]))) {
+                                const std::uint32_t blD = r32(per1 + 0x20u), ctxD = okp(blD) ? r32(blD + 0xf4u) : 0u, SD = r32(per1 + 0x10u) & ~3u, ppD = r32(per1 + 0xcu), flD = r32(per1 + 0x14u), c0D = okp(blD) ? r32(blD + 0xf8u) : 0u;
+                                LOG("MJ estado tras reaparecer (+%llu s): accion %u bits %05x bloqueos %02x %02x | S %08x %02x%02x %08x | fl %08x | d9b8 %u | arma %u | pp368 %u | camara %u conjunto %08x | blq %08x %08x %08x | gp24 %08x [campo %llu]\n",
+                                    (unsigned long long)(fields == g_mjReapDiag[0] ? 5u : 20u), okp(ctxD) ? r32(ctxD + 0x1d8u) : 0u, okp(ctxD) ? r32(ctxD + 0x1dcu) : 0u, okp(ctxD) ? unsigned(r32(ctxD + 0x14u) & 0xffu) : 0u, okp(ctxD) ? unsigned(r32(ctxD + 0x14u) >> 8 & 0xffu) : 0u,
+                                    okp(SD) ? r32(SD) : 0u, okp(SD) ? unsigned(r32(SD + 0xcu) >> 8 & 0xffu) : 0u, okp(SD) ? unsigned(r32(SD + 0xcu) & 0xffu) : 0u, okp(SD) ? r32(SD + 0x14u) : 0u, okp(flD) ? r32(flD) : 0u, r32(0x8012d9b8u), okp(blD) ? r32(blD + 0xe4u) : 0u,
+                                    okp(ppD) ? r32(ppD + 0x368u) : 0u, okp(c0D) ? r32(c0D + 0x134u) : 0u, okp(c0D) ? r32(c0D + 0x13cu) : 0u, okp(blD) ? r32(blD + 0xfcu) : 0u, okp(blD) ? r32(blD + 0x100u) : 0u, okp(blD) ? r32(blD + 0x104u) : 0u, r32(cpu.state().gpr[28] + 0x24u), (unsigned long long)fields);
+                                if (fields == g_mjReapDiag[1]) g_mjReapDiag[0] = g_mjReapDiag[1] = 0; }
+                            if (static bool vd = false; !vd && envC("SF3O_MJ_VIGILAR_DIR")) {
+                                vd = true; static std::uint32_t lo = 0, n = 4; static const sf::psx::R3000State* stp = nullptr; static std::remove_reference_t<decltype(cpu)>* cpd = nullptr; cpd = &cpu; stp = &cpu.state(); std::sscanf(envC("SF3O_MJ_VIGILAR_DIR"), "%x:%x", &lo, &n); lo &= 0x1fffffu;
+                                LOG("MJ vigilo %08x (%u bytes)\n", lo | 0x80000000u, n);
+                                sf::psx::g_write_watch = [](std::uint32_t ph, int w) { if (ph + std::uint32_t(w) > lo && ph < lo + n) { std::uint32_t p14 = 0, p2c = 0; (void)cpd->read32(stp->gpr[29] + 0x14u, p14); (void)cpd->read32(stp->gpr[29] + 0x2cu, p2c);
+                                    LOG("MJ ESCRIBE %08x ancho %d valor %08x pc %08x ra %08x a0 %08x a1 %08x a2 %08x a3 %08x pila14 %08x pila2c %08x [campo %llu]\n", ph | 0x80000000u, w, sf::psx::g_write_watch_val, stp->pc, stp->gpr[31], stp->gpr[4], stp->gpr[5], stp->gpr[6], stp->gpr[7], p14, p2c, (unsigned long long)g_campoVigila); } }; }
+                            if (static std::uint32_t vsDir = 0; envC("SF3O_MJ_VIGILAR_S800") && g_mjOn && okp(per1) && okp(r32(per1 + 0x10u) & ~3u) && (r32(per1 + 0x10u) & ~3u) != vsDir) {
+                                vsDir = r32(per1 + 0x10u) & ~3u; static std::uint32_t lo = 0, ult = 0; static const sf::psx::R3000State* stp = nullptr; lo = (r32(per1 + 0x10u) & ~3u) & 0x1fffffu; stp = &cpu.state(); ult = r32(r32(per1 + 0x10u) & ~3u);
+                                LOG("MJ vigilo S = %08x (%08x)\n", lo | 0x80000000u, ult);
+                                static std::remove_reference_t<decltype(cpu)>* cpv = nullptr; cpv = &cpu;
+                                sf::psx::g_write_watch = [](std::uint32_t ph, int w) { if (ph + std::uint32_t(w) > lo && ph < lo + 4u) { std::uint32_t old = 0; (void)cpv->read32(lo | 0x80000000u, old); ult = old; const std::uint32_t sh = (ph - lo) * 8u, msk = (w >= 4 ? 0xffffffffu : ((1u << (w * 8)) - 1u)) << sh; const std::uint32_t v = (ult & ~msk) | ((sf::psx::g_write_watch_val << sh) & msk); if ((v ^ ult) & 0x0f00u) {
+                                    const std::uint32_t s4 = stp->gpr[20]; std::uint32_t m[4] = {}; for (int i = 0; i < 4; ++i) (void)cpv->read32(s4 + 0x20u + std::uint32_t(i) * 4u, m[i]);
+                                    LOG("MJ ESCRITURA S: %08x -> %08x (ancho %d en +%u) pc %08x ra %08x s1 %08x s4 %08x (poner %08x %08x quitar %08x %08x) s5 %08x [campo %llu]\n", ult, v, w, ph - lo, stp->pc, stp->gpr[31], stp->gpr[17], s4, m[0], m[1], m[2], m[3], stp->gpr[21], (unsigned long long)g_campoVigila); } ult = v; } }; }
+                            if (static bool vc = false; !vc && envC("SF3O_MJ_VIGILAR_CTX18") && okp(per1)) { const std::uint32_t blW = r32(per1 + 0x20u), ctxW = okp(blW) ? r32(blW + 0xf4u) : 0u;
+                                if (okp(ctxW)) { vc = true; static std::uint32_t lo = 0; static const sf::psx::R3000State* stp = nullptr; lo = (ctxW + 0x18u) & 0x1fffffu; stp = &cpu.state();
+                                    LOG("MJ vigilo ctx+0x18 = %08x\n", ctxW + 0x18u);
+                                    sf::psx::g_write_watch = [](std::uint32_t ph, int w) { if (ph + std::uint32_t(w) > lo && ph < lo + 4u) LOG("MJ ESCRITURA ctx+0x18: pc %08x ra %08x en %08x ancho %d valor %08x [campo %llu]\n", stp->pc, stp->gpr[31], ph | 0x80000000u, w, sf::psx::g_write_watch_val, (unsigned long long)g_campoVigila); }; } }
+
+                            if (static const bool el = envC("SF3O_MJ_ESTLOG") != nullptr, nel = envC("SF3O_MJ_SIN_ESTLOG") != nullptr; !nel && (el || fields < g_mjEstHasta) && okp(per1) && fields % 5u == 0u) {
+                                static std::string prevE; static unsigned nE = 0;
+                                const std::uint32_t blE = r32(per1 + 0x20u), ctxE = okp(blE) ? r32(blE + 0xf4u) : 0u, ppE = r32(per1 + 0xcu), SE = r32(per1 + 0x10u) & ~3u, stE = r32(per1 + 0x18u), flE = r32(per1 + 0x14u);
+                                char e[640]; std::snprintf(e, sizeof e, "pp154 %08x S %08x %08x %08x acc %u %05x ctx10 %08x %08x %08x %08x pp368 %08x %08x %08x st0c %08x fl %08x %08x bl0 %08x %08x fc %08x %08x %08x arma %u d9b8 %u gp24 %08x",
+                                    okp(ppE) ? r32(ppE + 0x154u) : 0u, okp(SE) ? r32(SE) : 0u, okp(SE) ? r32(SE + 0xcu) : 0u, okp(SE) ? r32(SE + 0x14u) : 0u, okp(ctxE) ? r32(ctxE + 0x1d8u) : 0u, okp(ctxE) ? r32(ctxE + 0x1dcu) : 0u,
+                                    okp(ctxE) ? r32(ctxE + 0x10u) : 0u, okp(ctxE) ? r32(ctxE + 0x14u) & ~0x00ff0000u : 0u, okp(ctxE) ? r32(ctxE + 0x18u) : 0u, okp(ctxE) ? r32(ctxE + 0x1cu) : 0u,
+                                    okp(ppE) ? r32(ppE + 0x368u) : 0u, okp(ppE) ? r32(ppE + 0x36cu) : 0u, okp(ppE) ? r32(ppE + 0x370u) : 0u, okp(stE) ? r32(stE + 0xcu) : 0u, okp(flE) ? r32(flE) : 0u, okp(flE) ? r32(flE + 0x3cu) : 0u,
+                                    okp(blE) ? r32(blE) : 0u, okp(blE) ? r32(blE + 4u) : 0u, okp(blE) ? r32(blE + 0xfcu) : 0u, okp(blE) ? r32(blE + 0x100u) : 0u, okp(blE) ? r32(blE + 0x104u) : 0u, okp(blE) ? r32(blE + 0xe4u) : 0u, r32(0x8012d9b8u), r32(cpu.state().gpr[28] + 0x24u) & ~0x10000u);
+                                if (prevE != e && nE < 4000u) { prevE = e; ++nE; const std::uint32_t plE = r32(0x8012d890u); LOG("EST c%llu bot %04x rumbo %d %s\n", (unsigned long long)fields, unsigned(pad.buttons), okp(plE) ? int(std::int32_t(r32(plE + 0x218u))) : 0, e); } }
+
+                            if (okp(per1) && g_mjOn && !envC("SF3O_MJ_SIN_DIAG_GIRO")) { static int quieto = 0; static std::int32_t rPrev = 0; static std::uint64_t ultD = 0; static unsigned nD = 0;
+                                const std::uint32_t plG = r32(0x8012d890u), stG = r32(per1 + 0x18u); std::uint16_t vG = 0; if (okp(stG)) (void)cpu.read16(stG + 8u, vG);
+                                const bool gira = ((pad.buttons & 0x00a0u) != 0x00a0u || std::abs(int(pad.sticks[2]) - 0x80) > 0x50) && (pad.buttons & 0x0800u) != 0u;
+                                const std::int32_t rG = okp(plG) ? std::int32_t(r32(plG + 0x218u)) : 0;
+                                quieto = (gira && std::int16_t(vG) > 0 && rG == rPrev) ? quieto + 1 : 0; rPrev = rG;
+                                if (quieto >= 30 && fields > ultD + 250u && nD < 40u) { ultD = fields; ++nD;
+                                    const std::uint32_t blG = r32(per1 + 0x20u), ctxG = okp(blG) ? r32(blG + 0xf4u) : 0u, ppG = r32(per1 + 0xcu), flG = r32(per1 + 0x14u), SG = r32(per1 + 0x10u) & ~3u, gpG = cpu.state().gpr[28];
+                                    char b[2400]; int n = 0; auto w = [&](const char* nm, std::uint32_t a, std::uint32_t o0, std::uint32_t o1) { if (!okp(a)) return; n += std::snprintf(b + n, sizeof(b) - std::size_t(n), " | %s", nm); for (std::uint32_t o = o0; o < o1 && n < 2300; o += 4u) n += std::snprintf(b + n, sizeof(b) - std::size_t(n), " %08x", r32(a + o)); };
+                                    w("per", per1, 0, 0x30); w("fl", flG, 0, 0x40); w("S", SG, 0, 0x20); w("ctx", ctxG, 0, 0x30); w("ctx1d0", ctxG, 0x1d0u, 0x1e8u); w("bl580", blG, 0x580u, 0x590u); w("bl0", blG, 0, 0x20);
+                                    w("blfc", blG, 0xfcu, 0x120u); w("pl200", plG, 0x200u, 0x240u); w("pp150", ppG, 0x150u, 0x160u); w("pp368", ppG, 0x368u, 0x378u); w("gp20", gpG, 0x20u, 0x30u); w("gp2c0", gpG, 0x2c0u, 0x2c4u);
+                                    LOG("MJ GIRAR NO RESPONDE: botones %04x sticks %02x %02x %02x %02x rumbo %d vida %d d9b8 %u 80122390 %u sel %d lockR1 %d lockOk %d [campo %llu]%s\n", unsigned(pad.buttons), pad.sticks[0], pad.sticks[1], pad.sticks[2], pad.sticks[3], rG, int(std::int16_t(vG)), r32(0x8012d9b8u), r32(0x80122390u), g_mjSel, int(window->rep_lock_r1_.load()), int(window->rep_lock_ok_.load()), (unsigned long long)fields, b); } }
+                            if (g_mjArmaEn && fields >= g_mjArmaEn && okp(per1)) { g_mjArmaEn = 0; const std::uint32_t blW = r32(per1 + 0x20u);
+                                if (okp(blW)) { const std::uint32_t id = r32(blW + 0xe4u), otro = envC("SF3O_MJ_ARMA_PASO") ? 1u : id;
+                                    const std::uint32_t a3[3] = {per1, otro, 0u}; bios.gameCall(0x8006606cu, a3, 3, pilaJuego(cpu, 0x180u), false);
+                                    if (otro != id) { const std::uint32_t b3[3] = {per1, id, 0u}; bios.gameCall(0x8006606cu, b3, 3, pilaJuego(cpu, 0x180u), false); }
+                                    if (const std::uint32_t S = r32(per1 + 0x10u); okp(S) && !envC("SF3O_MJ_ARMA_SIN_BIT")) (void)cpu.write32(S + 0x14u, r32(S + 0x14u) | 0x200000u);
+                                    LOG("MJ: arma %u otra vez en la mano (ahora %u)\n", id, r32(blW + 0xe4u)); } }
+                            if (g_mjModo2Hasta && fields >= g_mjModo2Hasta) { g_mjModo2Hasta = 0; (void)cpu.write8(0x80122374u, 0u); LOG("MJ (prueba): modo de 2 jugadores quitado\n"); }
+                            if (envC("SF3O_MJ_COSAS_LISTA") && fields == mjIni + 150u) {
+                                const std::uint32_t tb = r32(0x80121c00u); int n = 0;
+                                for (std::uint32_t i = 0; okp(tb) && i < 400u; ++i) { const std::uint32_t P = r32(tb + 4u * i); if (!okp(P)) continue; std::uint8_t ty = 0; (void)cpu.read8(P + 0x26u, ty);
+                                    const std::uint32_t E = r32(P + 0x18u); const int vida = okp(E) ? int(std::int16_t(r32(E + 8u) & 0xffffu)) : -9999;
+                                    std::uint16_t ix = 0; (void)cpu.read16(P + 2u, ix); const std::uint32_t ob = r32(0x80121bfcu) + 76u * ix; std::uint8_t cl = 0; (void)cpu.read8(ob + 0x2au, cl);
+                                    if (vida == 32767 && !envC("SF3O_MJ_COSAS_LISTA_TODAS")) continue;
+                                    LOG("MJ cosa-personaje %u: tipo %u vida %d objeto %u clase %02x (%u) pos %d %d %d\n", i, unsigned(ty), vida, unsigned(ix), unsigned(cl), r32(ob), int(std::int32_t(r32(ob + 0x18u))), int(std::int32_t(r32(ob + 0x1cu))), int(std::int32_t(r32(ob + 0x20u)))); ++n; }
+                                LOG("MJ: %d personajes en la tabla\n", n); }
+                            if (const char* pd = envC("SF3O_MJ_PRUEBA_DANO_COSA"); pd && okp(per1)) {
+                                double sg = 0; int ix = -1, dn = 0;
+                                if (std::sscanf(pd, "%lf:%d:%d", &sg, &ix, &dn) == 3 && fields == mjIni + std::uint64_t(sg * 50.0) && ix >= 0) {
+                                    const std::uint32_t tb = r32(0x80121c00u), P = okp(tb) ? r32(tb + 4u * std::uint32_t(ix)) : 0u;
+                                    std::uint16_t yo = 0xffff; (void)cpu.read16(per1 + 2u, yo);
+                                    if (okp(P)) { std::uint16_t oix = 0; (void)cpu.read16(P + 2u, oix); const std::uint32_t ob = r32(0x80121bfcu) + 76u * oix;
+                                        constexpr std::uint32_t pP = 0x80005a40u, pD = 0x80005a50u;
+                                        for (int k = 0; k < 3; ++k) { (void)cpu.write32(pP + 4u * std::uint32_t(k), r32(ob + 0x18u + 4u * std::uint32_t(k))); (void)cpu.write32(pD + 4u * std::uint32_t(k), k == 2 ? 4096u : 0u); }
+
+                                        const std::uint32_t ab[5] = {std::uint32_t(yo), 0u, std::uint32_t(ix), std::uint32_t(dn), envC("SF3O_MJ_PRUEBA_CODIGO") ? std::uint32_t(std::atoi(envC("SF3O_MJ_PRUEBA_CODIGO"))) : 0x10u};
+                                        (void)pP; (void)pD; bios.gameCall(0x8008dc04u, ab, 5, pilaJuego(cpu, 0x300u), false);
+#ifdef SF3_MULTIJUGADOR
+                                        {
+                                            std::uint8_t ty = 0; (void)cpu.read8(P + 0x26u, ty); const std::uint32_t E0 = r32(P + 0x18u);
+                                            online::CosaMsg m{}; m.clase = 1; m.cosa = -1; m.indice = ix; m.tipo = ty; m.dano = dn; m.zona = 0; m.directo = 1; m.codigo = okp(E0) ? int(std::int16_t(r32(E0 + 0xeu) & 0xffffu)) : 0;
+                                            m.hayP = m.hayD = 1; for (int k = 0; k < 3; ++k) { m.p[k] = std::int32_t(r32(pP + 4u * std::uint32_t(k))); m.d[k] = k == 2 ? 4096 : 0; }
+                                            { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendCosa(m, window->onlineMision()); }
+                                            LOG("MJ (prueba): dano a la cosa %d enviado\n", ix); }
+#endif
+                                        const std::uint32_t E = r32(P + 0x18u); LOG("MJ (prueba): dano %d a la cosa %d: vida ahora %d\n", dn, ix, okp(E) ? int(std::int16_t(r32(E + 8u) & 0xffffu)) : -9999); } } }
+                            if (const char* pm = envC("SF3O_MJ_MORIR")) { for (const char* c = pm; c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) if (fields == mjIni + std::uint64_t(std::atof(c) * 50.0)) {
+                                if (const char* de = envC("SF3O_PRUEBA_BAJA_DE")) { std::lock_guard<std::recursive_mutex> lk(online::mtx()); const auto& R = online::net().remotes(); if (!R.empty()) window->onlineAtribuir(R.begin()->first, std::atoi(de), std::strchr(de, ',') ? std::atoi(std::strchr(de, ',') + 1) : 0); }
+                                window->testHit(3000); LOG("MJ (prueba): me muero\n"); } }
+
+                            if (okp(per1)) { static std::uint64_t muerteC = 0; const std::uint32_t st = r32(per1 + 0x18u); std::uint16_t a6 = 0; if (okp(st)) (void)cpu.read16(st + 6u, a6);
+
+                                    static std::uint64_t muertoUlt = 0;
+                                    if (static int pn = -1; pn != g_mjPartidaNum) { pn = g_mjPartidaNum; muerteC = 0; muertoUlt = 0; }
+                                    if (std::int16_t(a6) <= 0 && okp(st) && !envC("SF3O_MJ_MUERTO_VIEJO")) { const std::uint32_t blM = r32(per1 + 0x20u), ctxM = okp(blM) ? r32(blM + 0xf4u) : 0u;
+                                        if ((okp(ctxM) && (r32(ctxM + 0x1dcu) & 0x70000u)) || g_mjRevivir || g_mjReapFase != 0) muertoUlt = fields;
+                                        if (!muertoUlt || fields > muertoUlt + 10u) a6 = 1u; }
+                                static std::uint32_t vivo36c = 0, vivo3b4 = 0; { const std::uint32_t ppV = r32(per1 + 0xcu); if (okp(ppV) && std::int16_t(a6) > 0 && !muerteC) { vivo36c = r32(ppV + 0x36cu); vivo3b4 = r32(ppV + 0x3b4u); } }
+
+                                static std::uint8_t vivoFin = 0, vivo2c0 = 0, vivo2c1 = 0; { const std::uint32_t gpV = cpu.state().gpr[28];
+                                    if (std::int16_t(a6) > 0 && !muerteC && g_mjReapFase == 0 && okp(gpV)) { (void)cpu.read8(0x80122390u, vivoFin); (void)cpu.read8(gpV + 0x2c0u, vivo2c0); (void)cpu.read8(gpV + 0x2c1u, vivo2c1); } }
+
+                                struct FotoVivo { bool ok = false; std::uint32_t blq[9], st0c, pp1a4, acc[30], ob8, ob20, cc50, cc60, s0, sC, s14, l3c0, lim[8][12]; };
+                                static FotoVivo fotoV[2]; static int fotoI = 0;
+                                auto hazFoto = [&](FotoVivo& f) { const std::uint32_t bl = r32(per1 + 0x20u), pp = r32(per1 + 0xcu), ob = r32(per1 + 8u), cc = okp(bl) ? r32(bl + 0xf8u) : 0u;
+                                    if (!okp(bl) || !okp(pp) || !okp(ob) || !okp(st) || !okp(cc)) { f.ok = false; return; }
+                                    for (int k = 0; k < 9; ++k) f.blq[k] = r32(bl + 0xfcu + 4u * std::uint32_t(k));
+                                    f.st0c = r32(st + 0xcu); f.pp1a4 = r32(pp + 0x1a4u); for (int k = 0; k < 30; ++k) f.acc[k] = r32(pp + 0x368u + 4u * std::uint32_t(k));
+                                    f.ob8 = r32(ob + 8u); f.ob20 = r32(ob + 0x20u); f.cc50 = r32(cc + 0x50u); f.cc60 = r32(cc + 0x60u);
+                                    { const std::uint32_t S = r32(per1 + 0x10u); if (!okp(S)) { f.ok = false; return; } f.s0 = r32(S); f.sC = r32(S + 0xcu); f.s14 = r32(S + 0x14u); }
+                                    f.l3c0 = r32(pp + 0x3c0u); if (okp(f.l3c0)) g_mjPp3c0 = f.l3c0; for (int k = 0; k < 8; ++k) for (int j = 0; j < 12; ++j) f.lim[k][j] = r32(pp + 0x484u + 0x30u * std::uint32_t(k) + 4u * std::uint32_t(j)); f.ok = true; };
+                                auto ponFoto = [&](const FotoVivo& f) { const std::uint32_t bl = r32(per1 + 0x20u), pp = r32(per1 + 0xcu), ob = r32(per1 + 8u), cc = okp(bl) ? r32(bl + 0xf8u) : 0u;
+                                    if (!f.ok || !okp(bl) || !okp(pp) || !okp(ob) || !okp(st) || !okp(cc)) return false;
+                                    static const std::string partes = envC("SF3O_MJ_FOTO_PARTES") ? envC("SF3O_MJ_FOTO_PARTES") : "bsoepA";
+                                    auto P = [&](char c) { return partes.find(c) != std::string::npos; };
+                                    if (P('b')) for (int k = 0; k < 9; ++k) (void)cpu.write32(bl + 0xfcu + 4u * std::uint32_t(k), f.blq[k]);
+                                    if (P('s')) (void)cpu.write32(st + 0xcu, f.st0c); if (P('A')) for (int k = 2; k < 6; ++k) (void)cpu.write32(pp + 0x368u + 4u * std::uint32_t(k), f.acc[k]); if (P('p')) (void)cpu.write32(pp + 0x1a4u, f.pp1a4); if (P('a')) for (int k = 0; k < 30; ++k) (void)cpu.write32(pp + 0x368u + 4u * std::uint32_t(k), f.acc[k]);
+                                    if (P('o')) (void)cpu.write32(ob + 8u, f.ob8); if (P('t')) (void)cpu.write32(ob + 0x20u, f.ob20); if (P('c')) { (void)cpu.write32(cc + 0x50u, f.cc50); (void)cpu.write32(cc + 0x60u, f.cc60); }
+
+                                    if (P('e')) { const std::uint32_t S = r32(per1 + 0x10u); if (okp(S)) { if (envC("SF3O_MJ_FOTO_ESTADO_VIEJO")) { (void)cpu.write32(S, (r32(S) & ~0x40000u) | (f.s0 & 0x40000u));
+                                        (void)cpu.write8(S + 0xcu, std::uint8_t(f.sC)); (void)cpu.write8(S + 0xdu, std::uint8_t(f.sC >> 8)); } (void)cpu.write32(S + 0x14u, r32(S + 0x14u) | (f.s14 & 0x200000u)); } }
+
+                                    if (P('L') || P('l')) { (void)cpu.write32(pp + 0x3c0u, f.l3c0); for (int k = 0; k < 8; ++k) for (int j = 0; j < (P('L') ? 12 : 1); ++j) (void)cpu.write32(pp + 0x484u + 0x30u * std::uint32_t(k) + 4u * std::uint32_t(j), f.lim[k][j]); }
+                                    return true; };
+
+                                const bool fotoLimpia = [&] { if (envC("SF3O_MJ_FOTO_CUALQUIERA")) return true; const std::uint32_t blF = r32(per1 + 0x20u), ctxF = okp(blF) ? r32(blF + 0xf4u) : 0u, ppF = r32(per1 + 0xcu);
+                                    return okp(ctxF) && okp(ppF) && r32(ctxF + 0x1dcu) == 1u && r32(ppF + 0x368u) == 0u && r32(0x8012d9b8u) == 0u; }();
+                                if (std::int16_t(a6) > 0 && !muerteC && fields % 25u == 0u && fotoLimpia) { fotoI ^= 1; hazFoto(fotoV[fotoI]); }
+
+                                auto camaraNormal = [&](const char* porque) { const std::uint32_t blC = r32(per1 + 0x20u), c0e = okp(blC) ? r32(blC + 0xf8u) : 0u; if (!okp(c0e)) return;
+                                    const std::uint32_t rec = c0e + 0xe60u, antesE = r32(c0e + 0x134u);
+                                    (void)cpu.write32(c0e + 0xdcu, r32(rec + 0x10u)); (void)cpu.write32(c0e + 0xe0u, r32(rec + 0x14u));
+                                    const std::uint32_t a4[4] = {c0e, 0u, 0u, 0u}; bios.gameCall(0x80032540u, a4, 4, pilaJuego(cpu, 0x200u), false);
+                                    LOG("MJ: camara normal (%s): estado %u -> %u, objetivo %08x\n", porque, antesE, r32(c0e + 0x134u), r32(c0e + 0xe0u)); };
+
+                                if (std::int16_t(a6) <= 0 && !envC("SF3O_MJ_CAMARA_DE_MUERTE")) { const std::uint32_t blC = r32(per1 + 0x20u), c0e = okp(blC) ? r32(blC + 0xf8u) : 0u;
+                                    if (okp(c0e) && r32(c0e + 0x134u) != 0u) camaraNormal("muriendo"); }
+
+                                const int respS = window->on_respawn_.load(); const bool esperaHecha = respS <= 0 || !muerteC || fields + 20u >= muerteC + std::uint64_t(respS) * 50u; const bool dosSeg = !muerteC || fields >= muerteC + 100u;
+                                if (std::int16_t(a6) <= 0 && g_mjRevivir && esperaHecha && dosSeg && !g_mjNegroIni && !envC("SF3O_MJ_SIN_FUNDIDO")) { g_mjNegroIni = fields; g_mjNegroFin = 0; LOG("MJ: fundido a negro (%.1f s desde la muerte, espera de la sala %d s)\n", muerteC ? double(fields - muerteC) / 50.0 : 0.0, respS); }
+                                const bool negroListo = envC("SF3O_MJ_SIN_FUNDIDO") || (g_mjNegroIni && fields >= g_mjNegroIni + 20u);
+                                if (window) { int neg = 0;
+                                    if (g_mjNegroIni) { neg = int(std::min<std::uint64_t>(255u, (fields - g_mjNegroIni) * 255u / 20u));
+                                        if (g_mjNegroFin && fields >= g_mjNegroFin) { const std::uint64_t d = fields - g_mjNegroFin; neg = d >= 20u ? 0 : 255 - int(d * 255u / 20u); if (d >= 20u) { g_mjNegroIni = g_mjNegroFin = 0; LOG("MJ: fin del fundido [campo %llu]\n", (unsigned long long)fields); } } }
+                                    window->mj_negro_ = neg; }
+
+                                static const bool reapNativa = !envC("SF3O_MJ_REAPARECER_VIEJO");
+
+                                const std::uint32_t blV = r32(per1 + 0x20u), ctxV = okp(blV) ? r32(blV + 0xf4u) : 0u, bitsV = okp(ctxV) ? r32(ctxV + 0x1dcu) : 0u;
+                                const bool caido = std::int16_t(a6) <= 0 && (envC("SF3O_MJ_MUERTO_VIEJO") != nullptr || (bitsV & 0x30000u) != 0u || g_mjRevivir);
+                                { const bool muertoAhora = caido || g_mjReapFase != 0 || fields < g_mjQuietoHasta; static int ultM = -1; online::net().oculto_ = (g_mjReapFase != 0 || fields < g_mjQuietoHasta) && !envC("SF3O_MJ_REAP_VISIBLE");
+
+                                  g_mjYoMuerto = muertoAhora || g_mjRevivir; if (!g_mjYoMuerto && ultM == 1) g_mjVivoDesde = fields;
+                                  if (static const bool vd = envC("SF3O_MJ_VIDA_DIAG") != nullptr; vd && fields % 10u == 0u) LOG("MJ vida: %d / %d acciones %08x muerto %d fase %d revivir %d negro %llu [campo %llu]\n", int(std::int16_t(a6)), int(std::int16_t(r32(st + 6u) & 0xffffu)), bitsV, int(muertoAhora), g_mjReapFase, int(g_mjRevivir), (unsigned long long)g_mjNegroIni, (unsigned long long)fields);
+                                  if (static const bool md = envC("SF3O_MJ_MANO_DIAG") != nullptr; md && fields % 10u == 0u) { const std::uint32_t c0d = okp(blV) ? r32(blV + 0xf8u) : 0u, gpd = cpu.state().gpr[28];
+                                      const std::uint32_t cmo = r32(0x80123660u), cmo2 = okp(cmo) ? r32(cmo) : 0u;
+                                      LOG("MJ mano diag: d9b8 %08x accion %u bits %05x c0 %08x estado %u (+dc %08x +e0 %08x +e8 %08x) gp24 %08x cam160 %08x ctx14 %02x%02x fl %08x [campo %llu]\n", r32(0x8012d9b8u), okp(ctxV) ? r32(ctxV + 0x1d8u) : 0u, bitsV, c0d,
+                                          okp(c0d) ? r32(c0d + 0x134u) : 0u, okp(c0d) ? r32(c0d + 0xdcu) : 0u, okp(c0d) ? r32(c0d + 0xe0u) : 0u, okp(c0d) ? r32(c0d + 0xe8u) : 0u, okp(gpd + 0x24u) ? r32(gpd + 0x24u) : 0u, okp(cmo2) ? r32(cmo2 + 0x160u) : 0u,
+                                          okp(ctxV) ? unsigned(r32(ctxV + 0x14u) & 0xffu) : 0u, okp(ctxV) ? unsigned(r32(ctxV + 0x14u) >> 8 & 0xffu) : 0u, r32(r32(per1 + 0x14u)), (unsigned long long)fields); }
+                                  if (int(muertoAhora) != ultM) { ultM = int(muertoAhora); { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().setMuerto(muertoAhora); } LOG("MJ: aviso a los demas: %s [campo %llu]\n", muertoAhora ? "muerto" : "vivo", (unsigned long long)fields); } }
+                                if (std::int16_t(a6) <= 0) { if (!muerteC) muerteC = fields;
+                                    else if (reapNativa && g_mjReapFase == 0 && g_mjRevivir && negroListo) { g_mjRevivir = false; g_mjReapFase = 1; g_mjReapCampo = fields; g_mjPonerSalida = true; g_mjPonerYa = true;
+                                        LOG("MJ: reaparicion como el versus: a la salida (aun en el suelo) [campo %llu]\n", (unsigned long long)fields); }
+                                    else if (static std::uint64_t reap3 = ~0ull; reapNativa && g_mjReapFase == 1 && fields >= g_mjReapCampo + 3u && reap3 != g_mjReapCampo && (reap3 = g_mjReapCampo, true)) {
+                                        const std::uint32_t blN = r32(per1 + 0x20u), ctxN = okp(blN) ? r32(blN + 0xf4u) : 0u, vw = r32(0x8011746cu), ppN = r32(per1 + 0xcu);
+                                        if (okp(ctxN)) { (void)cpu.write8(ctxN + 0x15u, 0u); (void)cpu.write8(ctxN + 0x14u, 0u); }
+                                        if (!envC("SF3O_MJ_REAP_SIN_FIN")) { const std::uint32_t gpN = cpu.state().gpr[28]; std::uint8_t f0 = 0, c0b = 0, c1b = 0; (void)cpu.read8(0x80122390u, f0);
+                                            if (okp(gpN)) { (void)cpu.read8(gpN + 0x2c0u, c0b); (void)cpu.read8(gpN + 0x2c1u, c1b); (void)cpu.write8(gpN + 0x2c0u, vivo2c0); (void)cpu.write8(gpN + 0x2c1u, vivo2c1); }
+                                            (void)cpu.write8(0x80122390u, vivoFin); LOG("MJ: partida terminada quitada: 0x80122390 %u -> %u, gp+0x2c0 %u -> %u, gp+0x2c1 %u -> %u\n", f0, vivoFin, c0b, vivo2c0, c1b, vivo2c1); }
+                                        if (!envC("SF3O_MJ_REAP_SIN_50998")) { const std::uint32_t a1[1] = {0u}; bios.gameCall(0x80050998u, a1, 1, pilaJuego(cpu, 0x200u), false); }
+                                        { const std::uint32_t a1[1] = {per1}; bios.gameCall(0x8009ac08u, a1, 1, pilaJuego(cpu, 0x200u), false); }
+                                        const std::uint32_t modoA = okp(vw) ? r32(vw + 0x68u) : 0u;
+                                        if (okp(vw)) { const std::uint32_t a1[1] = {vw}; bios.gameCall(0x8005e590u, a1, 1, pilaJuego(cpu, 0x200u), false);
+                                            const std::uint32_t a2[2] = {vw, 1u}; bios.gameCall(0x80062d10u, a2, 2, pilaJuego(cpu, 0x200u), false); }
+                                        if (okp(ppN) && r32(ppN + 0x160u)) { const std::uint32_t a2[2] = {per1, 1u}; bios.gameCall(0x800920dcu, a2, 2, pilaJuego(cpu, 0x200u), false); }
+                                        if (okp(blN)) for (std::uint32_t o : {0x568u, 0x56cu, 0x570u}) (void)cpu.write32(blN + o, 0xffffffffu);
+                                        LOG("MJ: reaparicion: lo del juego (HUD modo %u -> %u, vista %08x) [campo %llu]\n", modoA, okp(vw) ? r32(vw + 0x64u) : 0u, vw, (unsigned long long)fields); }
+                                    else if (reapNativa ? (g_mjReapFase == 1 && fields >= g_mjReapCampo + 20u) : ((g_mjRevivir && negroListo) || (envC("SF3O_MJ_REVIVIR_110") && fields - muerteC >= 110u))) { muerteC = 0; muertoUlt = 0; g_mjRevivir = false; g_mjReapFase = 0;
+                                        const std::uint64_t kQuieto = !reapNativa ? 0u : envC("SF3O_MJ_QUIETO") ? std::uint64_t(std::max(0, std::atoi(envC("SF3O_MJ_QUIETO")))) : 75u; g_mjQuietoHasta = kQuieto ? fields + kQuieto : 0u;
+                                        if (g_mjNegroIni) g_mjNegroFin = fields + (reapNativa ? std::max<std::uint64_t>(2u, kQuieto) : 150u);
+                                        (void)cpu.write16(st + 6u, mjBlindajeIni(*window)); (void)cpu.write16(st + 8u, 150);
+                                        if (!envC("SF3O_ARMAS_SIN")) { const int cambiar = mjArmasSala(cpu, *window, true); if (const std::uint32_t blE = r32(per1 + 0x20u); cambiar >= 0 && okp(blE)) (void)cpu.write8(blE + 0xe4u, std::uint8_t(cambiar)); LOG("MJ: armas de la sala al reaparecer (cambiar a %d)\n", cambiar); { const std::uint32_t vwA = r32(0x8011746cu); if (okp(vwA) && !envC("SF3O_HUD_ARMAS_VIEJO")) { const std::uint32_t aA[1] = {vwA}; bios.gameCall(0x8005e590u, aA, 1, pilaJuego(cpu, 0x200u), false); } }
+ }
+                                        const std::uint32_t fl = r32(per1 + 0x14u); if (okp(fl)) (void)cpu.write32(fl, r32(fl) | 0x10000u);
+                                        if (!envC("SF3O_MJ_REVIVIR_SOLO") && envC("SF3O_MJ_REVIVIR_VIEJO")) {
+                                            const std::uint32_t obM = r32(per1 + 8u), ppM = r32(per1 + 0xcu), blM = r32(per1 + 0x20u);
+                                            if (okp(obM)) (void)cpu.write32(obM + 8u, r32(obM + 8u) & ~0x20000000u);
+                                            if (okp(ppM)) { (void)cpu.write32(ppM + 0x1a4u, 0u); if (vivo36c) (void)cpu.write32(ppM + 0x36cu, vivo36c); if (vivo3b4) (void)cpu.write32(ppM + 0x3b4u, vivo3b4); }
+                                            (void)cpu.write32(st + 0xcu, 0u);
+                                            if (okp(blM)) for (std::uint32_t o = 0xfcu; o <= 0x11cu; o += 4u) (void)cpu.write32(blM + o, 0u); }
+                                        const std::uint32_t bl = r32(per1 + 0x20u), c0 = okp(bl) ? r32(bl + 0xf8u) : 0u, cam = okp(c0) ? r32(c0) : 0u, ob = r32(per1 + 8u);
+                                        if (okp(cam) && okp(ob)) { const std::uint32_t a2[2] = {cam, ob}; bios.gameCall(0x800160e8u, a2, 2, pilaJuego(cpu, 0x100u), false); }
+
+                                        if (okp(c0) && envC("SF3O_MJ_ATAR_CAMARA")) { const std::uint32_t a3[3] = {c0, 1u, per1}; bios.gameCall(0x80036328u, a3, 3, pilaJuego(cpu, 0x200u), false);
+                                            LOG("MJ: camara %08x atada otra vez al personaje (objetivo %08x)\n", c0, okp(cam) ? r32(r32(0x80123660u) + 0x104u) : 0u); }
+                                        if (!envC("SF3O_MJ_REVIVIR_SIN_ACCION")) {
+                                            const std::uint32_t blA = r32(per1 + 0x20u), ctx = okp(blA) ? r32(blA + 0xf4u) : 0u;
+                                            const std::uint32_t antes = okp(ctx) ? r32(ctx + 0x1d8u) : 0u, bitsA = okp(ctx) ? r32(ctx + 0x1dcu) : 0u;
+
+                                            if (const std::uint32_t c0e = okp(blA) ? r32(blA + 0xf8u) : 0u, tbA = okp(ctx) ? r32(ctx + 0x1d4u) : 0u; okp(c0e) && okp(tbA) && !envC("SF3O_MJ_CAMARA_MUERTE_ENCENDIDA")) {
+                                                const std::uint32_t c13c = r32(c0e + 0x13cu), c140 = r32(c0e + 0x140u), c144 = r32(c0e + 0x144u);
+
+                                                std::uint32_t apag = 0u; std::uint32_t quiero = c13c & ~1u;
+                                                for (std::uint32_t ac : {16u, 17u, 18u}) { const std::uint32_t es = r32(tbA + ac * 12u + 4u); if (es > 0u && es < 32u) quiero |= 1u << es; }
+                                                for (std::uint32_t es = 1u; es < 32u; ++es) if (quiero & (1u << es)) { apag |= 1u << es; const std::uint32_t a9[9] = {c0e, es, 0u, 0u, 0u, 0u, 0u, 0u, 0u}; bios.gameCall(0x800331d4u, a9, 9, pilaJuego(cpu, 0x180u), false); }
+                                                { const std::uint32_t quedan = r32(c0e + 0x13cu) & quiero; if (quedan && !envC("SF3O_MJ_CAMARA_SIN_FORZAR")) for (std::uint32_t es = 1u; es < 32u; ++es) if (quedan & (1u << es)) {
+                                                    const std::uint32_t a5[5] = {c0e + 0x13cu, 18u, es, 0u, 0x80005480u}; bios.gameCall(0x8002dd14u, a5, 5, pilaJuego(cpu, 0x180u), false); LOG("MJ: estado de camara %u quitado del conjunto\n", es); } }
+                                                LOG("MJ: estados de camara apagados al reaparecer: %08x (conjunto %08x %08x %08x -> %08x %08x %08x)\n", apag, c13c, c140, c144, r32(c0e + 0x13cu), r32(c0e + 0x140u), r32(c0e + 0x144u)); }
+                                            if (const std::uint32_t c0e = okp(blA) ? r32(blA + 0xf8u) : 0u; okp(c0e) && !envC("SF3O_MJ_SIN_ESTADO_CAMARA")) {
+                                                const std::uint32_t a9[9] = {c0e, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}; bios.gameCall(0x800331d4u, a9, 9, pilaJuego(cpu, 0x180u), false);
+                                                LOG("MJ: estado de camara 0 apagado (para volver a encenderlo con el personaje)\n"); }
+                                            const std::uint32_t a5[5] = {per1, 0u, 0u, 0u, 0u}; bios.gameCall(0x80057c30u, a5, 5, pilaJuego(cpu, 0x180u), false);
+
+                                            if (okp(ctx) && !envC("SF3O_MJ_REVIVIR_SOLO_16")) { const std::uint32_t bitsR = r32(ctx + 0x1dcu); std::uint32_t apA = 0u;
+                                                for (std::uint32_t k = 1u; k < 32u; ++k) if (bitsR & (1u << k)) { apA |= 1u << k; const std::uint32_t a10[10] = {per1, k, 0xffffffffu, 0u, 0u, 0u, 0u, 0u, 0u, 0u}; bios.gameCall(0x80057664u, a10, 10, pilaJuego(cpu, 0x180u), false); }
+                                                LOG("MJ: acciones apagadas al reaparecer: %08x (bits %08x -> %08x)\n", apA, bitsR, r32(ctx + 0x1dcu)); }
+                                            if (!envC("SF3O_MJ_REVIVIR_SIN_ACCION0")) {
+                                                const std::uint32_t ac = envC("SF3O_MJ_ACCION_VIVO") ? std::uint32_t(std::atoi(envC("SF3O_MJ_ACCION_VIVO"))) : 0u;
+                                                const std::uint32_t a10[10] = {per1, ac, 0xffffffffu, per1, 0u, 0u, 0u, 0u, 1u, 0u}; bios.gameCall(0x80057664u, a10, 10, pilaJuego(cpu, 0x180u), false); }
+
+                                            if (const std::uint32_t c0e = okp(blA) ? r32(blA + 0xf8u) : 0u; okp(c0e) && !envC("SF3O_MJ_SIN_APLICAR_CAMARA")) {
+                                                const std::uint32_t est = envC("SF3O_MJ_ESTADO_CAMARA") ? std::uint32_t(std::atoi(envC("SF3O_MJ_ESTADO_CAMARA"))) : 0u, rec = c0e + 0xe60u + 60u * est;
+                                                const std::uint32_t antesE = r32(c0e + 0x134u);
+                                                (void)cpu.write32(c0e + 0xdcu, r32(rec + 0x10u)); (void)cpu.write32(c0e + 0xe0u, r32(rec + 0x14u));
+                                                const std::uint32_t a4[4] = {c0e, est, 0u, 0u}; bios.gameCall(0x80032540u, a4, 4, pilaJuego(cpu, 0x200u), false);
+                                                LOG("MJ: estado de camara %u -> %u aplicado (objetivo %08x, vista fija %08x)\n", antesE, r32(c0e + 0x134u), r32(c0e + 0xe0u), r32(c0e + 0xe8u)); }
+                                            if (envC("SF3O_MJ_REVIVIR_17")) { const std::uint32_t a3[3] = {per1, 0u, 0u}; bios.gameCall(0x80057c80u, a3, 3, pilaJuego(cpu, 0x180u), false); }
+                                            LOG("MJ: accion %u (bits %05x) -> %u (bits %05x)\n", antes, bitsA, okp(ctx) ? r32(ctx + 0x1d8u) : 0u, okp(ctx) ? r32(ctx + 0x1dcu) : 0u); }
+                                        if (!envC("SF3O_MJ_REVIVIR_SIN_FOTO")) { const FotoVivo& f = fotoV[fotoI ^ 1].ok ? fotoV[fotoI ^ 1] : fotoV[fotoI];
+                                            const bool ok = ponFoto(f); LOG("MJ: foto de vivo devuelta %s (accion %u bits %05x)\n", ok ? "si" : "NO", f.acc[0], f.acc[1]); }
+
+                                        if (!envC("SF3O_MJ_FOTO_ESTADO_VIEJO")) { const std::uint32_t blT = r32(per1 + 0x20u), ar = okp(blT) ? r32(blT + 0xe4u) : 0u, S = r32(per1 + 0x10u);
+                                            if (okp(S) && ar < 64u) { const std::uint32_t tipo = (r32(0x80132b7cu + 0x24u * ar) >> 27) & 7u, antesS = r32(S), antesC = r32(S + 0xcu);
+                                                const std::uint32_t a2[2] = {per1, tipo}; bios.gameCall(0x8003b178u, a2, 2, pilaJuego(cpu, 0x180u), false);
+                                                LOG("MJ: maquina de acciones reiniciada como el juego (arma %u tipo %u): S %08x -> %08x, tipo %04x -> %04x\n", ar, tipo, antesS, r32(S), antesC & 0xffffu, r32(S + 0xcu) & 0xffffu); } }
+                                        if (!envC("SF3O_MJ_REVIVIR_SIN_ARMA")) g_mjArmaEn = fields + 5u;
+                                        g_mjReapDiag[0] = fields + 250u; g_mjReapDiag[1] = fields + 1000u;
+                                        g_mjEstHasta = fields + 9000u;
+                                        if (reapNativa && !envC("SF3O_MJ_OJO_ENCIMA")) g_mjOjoEn = fields + 1u;
+                                        if (reapNativa && !envC("SF3O_MJ_OJO_VIAJA")) g_mjOjoFijoHasta = fields + 90u;
+                                        if (!envC("SF3O_MJ_REVIVIR_EN_SITIO") && !reapNativa) g_mjPonerSalida = true;
+                                        if (!envC("SF3O_MJ_REVIVIR_SIN_R2L2")) { g_padInyecta.clear(); int r2 = 8, l2 = 28; if (const char* rl = envC("SF3O_MJ_R2L2")) (void)std::sscanf(rl, "%d,%d", &r2, &l2);
+                                            g_padInyecta.push_back({fields + unsigned(r2), fields + unsigned(r2) + 6u, std::uint16_t(0x0200u)}); g_padInyecta.push_back({fields + unsigned(l2), fields + unsigned(l2) + 6u, std::uint16_t(0x0100u)}); }
+                                        if (const char* m2 = envC("SF3O_MJ_REVIVIR_2J")) { g_mjModo2Hasta = fields + std::uint64_t(std::max(1, std::atoi(m2))); (void)cpu.write8(0x80122374u, 1u); LOG("MJ (prueba): modo de 2 jugadores puesto %d campos para levantarme\n", std::atoi(m2)); }
+
+                                        { const std::uint32_t gpv = cpu.state().gpr[28], ce = gpv + 0x24u;
+                                          if (envC("SF3O_MJ_CAMARA_VIVA")) g_mjCamaraHasta = fields + 300u;
+                                          if (!envC("SF3O_MJ_SIN_BIT_CAMARA") && okp(ce)) { LOG("MJ: camara de muerte: gp+0x24 %08x", r32(ce)); (void)cpu.write32(ce, r32(ce) & ~0x10000u); LOG(" -> %08x\n", r32(ce)); }
+                                          const std::uint32_t coj = okp(cam) ? r32(cam) : 0u;
+                                          if (envC("SF3O_MJ_BIT_CAMARA_OBJ") && okp(coj)) { LOG("MJ: objeto camara +0x160 %08x\n", r32(coj + 0x160u)); (void)cpu.write32(coj + 0x160u, r32(coj + 0x160u) & ~0x8000u); } }
+                                        LOG("MJ: reaparezco (camara %08x, banderas %08x = %08x, per %08x pp %08x ob %08x estado %08x %08x)\n", cam, fl, okp(fl) ? r32(fl) : 0u, per1, r32(per1 + 0xcu), ob, r32(per1), r32(per1 + 4u)); } }
+                                else muerteC = 0; }
+                            if (envC("SF3O_MJ_DIAG") && okp(per1) && fields % std::uint64_t(std::max(1, std::atoi(envC("SF3O_MJ_DIAG")))) == 0u) { const std::uint32_t st = r32(per1 + 0x18u); std::uint16_t a6 = 0, a8 = 0; if (okp(st)) { (void)cpu.read16(st + 6u, a6); (void)cpu.read16(st + 8u, a8); }
+                                const std::uint32_t ppD = r32(per1 + 0xcu), obD = r32(per1 + 8u);
+                                LOG("MJ: J1 vida %d/%d estado %08x %08x accion %u bits %05x ob20 %08x ob28 %08x ob8 %08x [campo %llu]\n", int(std::int16_t(a6)), int(std::int16_t(a8)), r32(per1), r32(per1 + 4u),
+                                    okp(ppD) ? r32(ppD + 0x368u) : 0u, okp(ppD) ? r32(ppD + 0x36cu) : 0u, okp(obD) ? r32(obD + 0x20u) : 0u, okp(obD) ? r32(obD + 0x28u) : 0u, okp(obD) ? r32(obD + 8u) : 0u, (unsigned long long)fields); }
+                        } else if (!mjPedido) {}
+                    }
+
+                    if (window->on_rep_play_.load()) {
+                        auto r32 = [&](std::uint32_t a) { std::uint32_t v = 0; (void)cpu.read32(a, v); return v; };
+                        auto okp = [](std::uint32_t a) { return a >= 0x80000000u && a < 0x80800000u; };
+                        auto ponPos = [&](std::uint32_t per, std::int32_t x, std::int32_t y, std::int32_t z) {
+                            const std::uint32_t pp = r32(per + 0xcu), ob = r32(per + 8u); if (!okp(pp)) return;
+                            auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(x)); (void)cpu.write32(a + 4u, std::uint32_t(y)); (void)cpu.write32(a + 8u, std::uint32_t(z)); };
+                            pon3(pp); pon3(pp + 0x40u); pon3(pp - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                            for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) for (std::uint32_t k = 0; k < 12u; k += 4u) (void)cpu.write32(pp + vo + k, 0u); };
+                        auto posDe = [&](std::uint32_t per, std::int32_t* o) { const std::uint32_t pp = r32(per + 0xcu); if (!okp(pp)) return false; for (int k = 0; k < 3; ++k) o[k] = std::int32_t(r32(pp + 4u * std::uint32_t(k))); return true; };
+                        if (currentFog.find("FOG2") == std::string::npos) { window->on_rep_play_ = false; LOG("multijugador: REPLICAS: fuera de la arena, fin\n"); }
+                        else {
+                            const std::uint32_t per1 = r32(0x8012d79cu), per2 = r32(0x8012dd30u);
+                            static std::int32_t aparcado[3] = {0, 0, 0};
+                            if (!g_repSalida && fields >= g_repInicio + 2 && okp(per1) && okp(per2)) {
+                                g_repSalida = true;
+                                std::int32_t p1[3] = {}, p2[3] = {}; posDe(per1, p1); posDe(per2, p2);
+                                aparcado[0] = p2[0] + 60000; aparcado[1] = p2[1]; aparcado[2] = p2[2];
+
+                                std::vector<std::array<std::int32_t, 3>> sal;
+                                const std::uint32_t objs = r32(0x80121bfcu), n = r32(0x801222b4u);
+                                std::vector<std::array<std::int32_t, 3>> cand;
+                                std::int32_t yJ2 = p2[1]; std::array<std::int32_t, 3> s2{p2[0], p2[1], p2[2]};
+                                if (okp(objs) && n < 64u) { int v2 = 0; for (std::uint32_t q = 0; q < n; ++q) if (r32(objs + q * 76u) == 2u && v2++ == 1) { s2 = {std::int32_t(r32(objs + q * 76u + 0x18u)), std::int32_t(r32(objs + q * 76u + 0x1cu)), std::int32_t(r32(objs + q * 76u + 0x20u))}; yJ2 = s2[1]; } }
+                                if ((s2[0] == 0 && s2[1] == 0 && s2[2] == 0) || std::hypot(double(s2[0] - p2[0]), double(s2[2] - p2[2])) > 6000.0) {
+                                    LOG("multijugador: la marca del J2 (%d %d %d) no vale: su salida es donde esta el J2 (%d %d %d)\n", s2[0], s2[1], s2[2], p2[0], p2[1], p2[2]); s2 = {p2[0], p2[1], p2[2]}; yJ2 = p2[1]; }
+                                sal.push_back(s2);
+                                if (okp(objs) && n < 64u) for (std::uint32_t q = 0; q < n; ++q) { const std::uint32_t t = r32(objs + q * 76u);
+                                    if (t <= 2u) continue;
+                                    std::int32_t y = std::int32_t(r32(objs + q * 76u + 0x1cu)); if (t == 7u) y = -y;
+                                    if (std::abs(y - yJ2) > 160) continue;
+                                    cand.push_back({std::int32_t(r32(objs + q * 76u + 0x18u)), yJ2, std::int32_t(r32(objs + q * 76u + 0x20u))}); }
+                                LOG("multijugador: REPLICAS: objetos del mapa %08x (%u), %zu salidas a la altura del J2 (y %d), J1 en %d %d %d\n", objs, n, cand.size(), p2[1], p1[0], p1[1], p1[2]);
+                                std::vector<std::array<std::int32_t, 3>> usados{{p1[0], p1[1], p1[2]}, s2};
+                                while (!cand.empty()) { std::size_t m = 0; double dm = -1; for (std::size_t c = 0; c < cand.size(); ++c) { double d = 1e18; for (const auto& u : usados) { const double dx = cand[c][0] - u[0], dz = cand[c][2] - u[2]; d = std::min(d, dx * dx + dz * dz); } if (d > dm) { dm = d; m = c; } }
+                                    sal.push_back(cand[m]); usados.push_back(cand[m]); cand.erase(cand.begin() + std::ptrdiff_t(m)); }
+
+                                auto dePie = [&](std::vector<std::array<std::int32_t, 3>>& v) { std::size_t fuera = 0;
+                                    for (std::size_t q = 0; q < v.size();) { const std::int32_t y = window->dePieEn(v[q][0], v[q][1], v[q][2]);
+                                        if (y == INT32_MIN) { if (q == 0) { ++q; continue; } LOG("multijugador: salida %d %d %d sin suelo debajo: fuera\n", v[q][0], v[q][1], v[q][2]); v.erase(v.begin() + std::ptrdiff_t(q)); ++fuera; }
+                                        else { v[q][1] = y; ++q; } } return fuera; };
+                                if (static const bool sinDePie = envC("SF3O_SALIDAS_SIN_DE_PIE") != nullptr; !sinDePie) dePie(sal);
+                                g_salidas = sal; if (std::abs(p1[1] - yJ2) <= 160) g_salidas.push_back({p1[0], p1[1], p1[2]});
+                                if (!envC("SF3O_SIN_SALIDAS_GENERADAS")) {
+
+                                    std::vector<std::array<std::int32_t, 3>> semillas = sal; if (std::abs(p1[1] - yJ2) <= 600) semillas.push_back({p1[0], p1[1], p1[2]});
+                                    double caja[4] = {1e9, -1e9, 1e9, -1e9};
+                                    auto enCaja = [&](double x, double z) { caja[0] = std::min(caja[0], x); caja[1] = std::max(caja[1], x); caja[2] = std::min(caja[2], z); caja[3] = std::max(caja[3], z); };
+                                    for (const auto& q : semillas) enCaja(q[0], q[2]);
+                                    if (okp(objs) && n < 64u) for (std::uint32_t q = 0; q < n; ++q) { const std::uint32_t t = r32(objs + q * 76u); if (t >= 5u && t <= 8u) enCaja(double(std::int32_t(r32(objs + q * 76u + 0x18u))), double(std::int32_t(r32(objs + q * 76u + 0x20u)))); }
+                                    caja[0] -= 300; caja[1] += 300; caja[2] -= 300; caja[3] += 300;
+                                    LOG("multijugador: caja de las salidas x %.0f..%.0f z %.0f..%.0f\n", caja[0], caja[1], caja[2], caja[3]);
+                                    static const bool validar = envC("SF3O_VALIDAR_SALIDAS") != nullptr;
+
+                                    const auto* wl = (validar || envC("SF3O_SALIDAS_SIN_LISTA")) ? nullptr : salidasComprobadas(currentFog);
+                                    std::vector<std::array<std::int32_t, 3>> gen;
+                                    if (wl) { gen = *wl; sal.resize(1); LOG("multijugador: %zu salidas comprobadas de esta arena\n", gen.size()); }
+                                    else gen = window->salidasGeneradas(semillas, validar ? 120 : 24, (validar && envC("SF3O_VALIDAR_SIN_CAJA")) ? nullptr : caja);
+                                    if (validar) { g_validar = gen; for (const auto& q : sal) g_validar.push_back(q); g_validarCampo = fields + 100u; g_validarFog = currentFog; LOG("VALIDAR: %zu puntos (%s)\n", g_validar.size(), currentFog.c_str()); }
+
+                                    std::vector<std::array<std::int32_t, 3>> resto(sal.begin() + 1, sal.end()); resto.insert(resto.end(), gen.begin(), gen.end());
+                                    std::vector<std::array<std::int32_t, 3>> orden{sal.front()}, usados{{p1[0], p1[1], p1[2]}, sal.front()};
+                                    while (!resto.empty()) { std::size_t mm = 0; double dm = -1; for (std::size_t c = 0; c < resto.size(); ++c) { double d = 1e18; for (const auto& u : usados) d = std::min(d, std::hypot(double(resto[c][0] - u[0]), double(resto[c][2] - u[2])) + 2.0 * std::abs(double(resto[c][1] - u[1]))); if (d > dm) { dm = d; mm = c; } }
+                                        orden.push_back(resto[mm]); usados.push_back(resto[mm]); resto.erase(resto.begin() + std::ptrdiff_t(mm)); }
+                                    for (std::size_t q = 0; q < orden.size(); ++q) for (std::size_t r = orden.size(); r-- > q + 1;) if (std::hypot(double(orden[q][0] - orden[r][0]), double(orden[q][2] - orden[r][2])) < 100.0 && std::abs(orden[q][1] - orden[r][1]) < 60) orden.erase(orden.begin() + std::ptrdiff_t(r));
+                                    sal = orden; if (static const bool sinDePie = envC("SF3O_SALIDAS_SIN_DE_PIE") != nullptr; !sinDePie) dePie(sal);
+                                    g_salidas = sal;
+                                    if (std::abs(p1[1] - yJ2) <= 160) g_salidas.push_back({p1[0], p1[1], p1[2]});
+                                    if (envC("SF3O_DIAG_SALIDAS")) for (std::size_t q = 0; q < g_salidas.size(); ++q) LOG("multijugador: salida %zu: %d %d %d\n", q, g_salidas[q][0], g_salidas[q][1], g_salidas[q][2]);
+                                }
+                                const int seat = window->on_seat_.load();
+                                if (const char* sp0 = envC("SF3O_SALIDA_PRUEBA"); sp0) { int x = 0, y = 0, z = 0, hd = -99999; if (std::sscanf(sp0, "%d,%d,%d,%d", &x, &y, &z, &hd) >= 3) { ponPos(per1, x, y, z); LOG("multijugador: REPLICAS (prueba): sale en %d %d %d\n", x, y, z);
+                                    if (hd != -99999) { const std::uint32_t plP = r32(per1 + 0xcu) + 0x190u; const double a = double(hd) * 6.283185307179586 / 4096.0;
+                                        for (std::uint32_t o : {0x21cu, 0x10cu, 0xccu}) (void)cpu.write32(plP - o, std::uint32_t(hd)); for (std::uint32_t o : {0x218u, 0x220u, 0x228u}) (void)cpu.write32(plP + o, std::uint32_t(hd));
+                                        (void)cpu.write32(plP + 0x234u, std::uint32_t(int(sf3_lround(std::sin(a) * 4096.0)))); (void)cpu.write32(plP + 0x23cu, std::uint32_t(int(sf3_lround(std::cos(a) * 4096.0)))); } } }
+                                else if (seat > 0 && !sal.empty()) { const auto& sp = sal[std::size_t(seat - 1) % sal.size()]; ponPos(per1, sp[0], sp[1], sp[2]); LOG("multijugador: REPLICAS: asiento %d sale en %d %d %d (%zu salidas)\n", seat, sp[0], sp[1], sp[2], sal.size()); }
+                                else LOG("multijugador: REPLICAS: asiento %d sale en la salida del J1 (%zu salidas mas)\n", seat, sal.size());
+                            }
+
+                            if (!g_validar.empty() && okp(per1) && fields >= g_validarCampo) {
+                                static std::size_t vi = 0; static std::int32_t obj[3];
+                                const std::uint64_t f = fields - g_validarCampo;
+                                if (vi < g_validar.size()) {
+                                    static std::int32_t y36 = 0;
+                                    if (f % 50u == 0u) { const auto& q = g_validar[vi]; obj[0] = q[0]; obj[1] = q[1]; obj[2] = q[2]; ponPos(per1, q[0], q[1] + 10, q[2]); }
+                                    else if (f % 50u == 36u) { std::int32_t ah[3]; posDe(per1, ah); y36 = ah[1]; }
+                                    else if (f % 50u == 46u) { std::int32_t ah[3]; posDe(per1, ah);
+                                        const std::uint32_t st1 = r32(per1 + 0x18u); std::uint16_t hv = 0; if (okp(st1)) (void)cpu.read16(st1 + 8u, hv);
+                                        const double dh = std::hypot(double(ah[0] - obj[0]), double(ah[2] - obj[2])); const int dy = ah[1] - obj[1];
+                                        const bool ok = dh < 60.0 && std::abs(dy) < 45 && std::abs(ah[1] - y36) < 6 && std::int16_t(hv) > 0;
+                                        LOG("VALIDAR %s %d %d %d -> %d %d %d (dh %.0f dy %d quieto %d vida %d)\n", ok ? "BUENA" : "MALA", obj[0], obj[1], obj[2], ah[0], ah[1], ah[2], dh, dy, ah[1] - y36, int(std::int16_t(hv)));
+                                        ++vi; if (vi == g_validar.size()) LOG("VALIDAR FIN %s\n", g_validarFog.c_str()); }
+                                }
+                            } else
+                            if (g_repSalida && window->modoMarionetas() && okp(per1) && !g_salidas.empty() && !envC("SF3O_PRUEBA_QUIETO")) {
+                                static std::vector<std::array<std::int32_t, 3>> aprendidas; static std::uint64_t iniApr = ~0ull;
+                                static std::array<std::array<std::int32_t, 24>, 8> histY{}; static std::array<std::uint32_t, 8> histPer{};
+                                if (iniApr != g_repInicio) { iniApr = g_repInicio; aprendidas.clear(); histPer.fill(0); }
+                                const std::uint32_t nxO = std::min<std::uint32_t>(r32(0x80768000u), 6u);
+                                auto perDe = [&](std::uint32_t k) -> std::uint32_t { return k == 0 ? per1 : k == 1 ? per2 : r32(0x80768020u + 4u * (k - 2u)); };
+                                auto vidaDe = [&](std::uint32_t per) -> int { const std::uint32_t st = r32(per + 0x18u); if (!okp(st)) return 1; std::uint16_t a = 0, b = 0; (void)cpu.read16(st + 6u, a); (void)cpu.read16(st + 8u, b); return std::max<int>(std::int16_t(a), 0) + std::max<int>(std::int16_t(b), 0); };
+
+                                for (std::uint32_t k = 0; k < 2u + nxO && k < 8u; ++k) {
+                                    const std::uint32_t pk = perDe(k); if (!okp(pk)) continue;
+                                    if (k >= 1 && !window->mar_ids_[k - 1].load()) continue;
+                                    std::int32_t q[3]; if (!posDe(pk, q)) continue;
+                                    auto& h = histY[k]; if (histPer[k] != pk) { histPer[k] = pk; h.fill(q[1] + 100000); }
+                                    h[fields % 24] = q[1];
+                                    if (fields % 12u != 0u || vidaDe(pk) <= 0) continue;
+                                    const auto [mn, mx] = std::minmax_element(h.begin(), h.end());
+                                    if (*mx - *mn > 6 || aprendidas.size() >= 300) continue;
+                                    bool cerca = false; for (const auto& a : aprendidas) if (std::hypot(double(a[0] - q[0]), double(a[2] - q[2])) < 200.0 && std::abs(a[1] - q[1]) < 80) { cerca = true; break; }
+                                    if (!cerca) aprendidas.push_back({q[0], q[1], q[2]});
+                                }
+                                static std::vector<std::array<std::int32_t, 3>> malas;
+                                auto elegir = [&](const char* por) -> std::array<std::int32_t, 3> {
+                                    std::vector<std::array<std::int32_t, 3>> otros;
+                                    for (std::uint32_t k = 1; k < 2u + nxO && k < 8u; ++k) { const std::uint32_t pk = perDe(k); if (!okp(pk) || !window->mar_ids_[k - 1].load()) continue; std::int32_t q[3]; if (posDe(pk, q)) otros.push_back({q[0], q[1], q[2]}); }
+                                    std::vector<std::array<std::int32_t, 3>> lista = g_salidas; lista.insert(lista.end(), aprendidas.begin(), aprendidas.end());
+                                    struct C { double d; std::size_t i; }; std::vector<C> cs;
+                                    for (std::size_t c = 0; c < lista.size(); ++c) {
+                                        bool mala = false; for (const auto& m2 : malas) if (std::hypot(double(m2[0] - lista[c][0]), double(m2[2] - lista[c][2])) < 60.0) mala = true;
+                                        if (mala) continue;
+                                        double d = 1e18; for (const auto& o : otros) d = std::min(d, std::hypot(double(o[0] - lista[c][0]), double(o[2] - lista[c][2])) + 1.5 * std::abs(double(o[1] - lista[c][1])));
+                                        cs.push_back({d, c});
+                                    }
+                                    if (cs.empty()) return g_salidas.front();
+                                    std::sort(cs.begin(), cs.end(), [](const C& a, const C& b) { return a.d > b.d; });
+
+                                    std::size_t nb = 1; while (nb < 3 && nb < cs.size() && cs[nb].d > 800.0) ++nb;
+                                    const auto& el = cs[std::size_t(fields % nb)];
+                                    LOG("multijugador: reaparicion (%s): voy a %d %d %d (a %.0f del mas cercano; %zu puntos, %zu aprendidos)\n", por, lista[el.i][0], lista[el.i][1], lista[el.i][2], el.d, lista.size(), aprendidas.size());
+                                    return lista[el.i];
+                                };
+                                static bool muerto = false, recolocado = false; static std::uint64_t vigila = 0, vivoDesde = 0; static std::int32_t antes[3] = {}, destino[3] = {};
+                                static bool revisadoIni = false; static std::uint64_t iniRev = ~0ull; if (iniRev != g_repInicio) { iniRev = g_repInicio; revisadoIni = false; muerto = false; recolocado = false; vigila = 0; vivoDesde = 0; }
+                                const int vida = vidaDe(per1);
+                                if (vida <= 0) {
+                                    if (!muerto) { muerto = true; recolocado = false; posDe(per1, antes); vigila = 0; }
+                                    else if (!recolocado) {
+                                        std::int32_t ah[3]; posDe(per1, ah);
+                                        const bool movido = std::hypot(double(ah[0] - antes[0]), double(ah[2] - antes[2])) > 250.0;
+                                        if (movido) {
+                                            const auto p = elegir("el juego me puso en su salida");
+                                            ponPos(per1, p[0], p[1], p[2]); destino[0] = p[0]; destino[1] = p[1]; destino[2] = p[2]; recolocado = true;
+                                        }
+                                    }
+                                } else {
+                                    if (muerto) { muerto = false; vivoDesde = fields; vigila = fields;
+                                        if (!recolocado) { const auto p = elegir("revivo sin recolocar"); ponPos(per1, p[0], p[1], p[2]); destino[0] = p[0]; destino[1] = p[1]; destino[2] = p[2]; } }
+                                    if (!vivoDesde) vivoDesde = fields;
+
+                                    if (vigila && fields - vigila < 100u) {
+                                        std::int32_t ah[3]; posDe(per1, ah);
+                                        if (ah[1] < destino[1] - 220) {
+                                            LOG("multijugador: reaparicion: en %d %d %d no hay suelo (cae a %d): punto malo, a la salida del mapa\n", destino[0], destino[1], destino[2], ah[1]); vigila = 0; }
+                                    } else vigila = 0;
+
+                                    if (static const bool sinRev = envC("SF3O_SIN_REVISION_INICIO") != nullptr; sinRev) revisadoIni = true;
+                                    if (!revisadoIni && vivoDesde <= g_repInicio + 100u && ((g_todosEn > g_repInicio && fields >= g_todosEn + 2u) || fields >= g_repInicio + 1300u)) {
+                                        revisadoIni = true;
+                                        std::uint32_t miId = 0; { std::lock_guard<std::recursive_mutex> lk(online::mtx()); miId = online::net().myId(); }
+                                        std::int32_t yo[3]; posDe(per1, yo); double dmin = 1e18;
+                                        for (std::uint32_t k = 1; k < 2u + nxO && k < 8u; ++k) { const std::uint32_t idK = window->mar_ids_[k - 1].load(); const std::uint32_t pk = perDe(k); if (!idK || !okp(pk)) continue; std::int32_t q[3]; posDe(pk, q);
+                                            if (idK < miId) dmin = std::min(dmin, std::hypot(double(q[0] - yo[0]), double(q[2] - yo[2]))); }
+                                        if (dmin < 400.0) { const auto p = elegir("al empezar, otro a menos de 400"); ponPos(per1, p[0], p[1], p[2]); destino[0] = p[0]; destino[1] = p[1]; destino[2] = p[2]; vigila = fields; }
+                                    }
+                                }
+                            }
+
+                            bool marioneta = false;
+                            if (window->modoMarionetas() && g_repSalida && fields >= g_repInicio + 75 && window->on_cover_.load() == 1) {
+
+                                static std::uint64_t iniB = ~0ull; static std::map<std::uint32_t, std::uint64_t> primera;
+                                if (iniB != g_repInicio) { iniB = g_repInicio; primera.clear(); }
+                                bool todos = true; std::uint64_t listoEn = g_repInicio + 75u; int faltan = 0;
+                                { std::lock_guard<std::recursive_mutex> lk(online::mtx()); auto& N0 = online::net(); const double nowS = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                                    for (int k = 0; k < 7; ++k) { const std::uint32_t id = window->mar_ids_[k].load(); if (!id) continue;
+                                        const auto it = N0.puppets().find(id);
+                                        if (it == N0.puppets().end() || nowS - it->second.when > 0.5) { todos = false; ++faltan; primera.erase(id); continue; }
+                                        if (!primera.count(id)) primera[id] = fields;
+                                        listoEn = std::max(listoEn, primera[id] + 73u); } }
+                                if (todos && g_todosEn <= g_repInicio) g_todosEn = fields;
+                                static const bool sinEspera = envC("SF3O_SIN_ESPERA_INICIO") != nullptr;
+                                if (sinEspera || (todos && fields >= listoEn) || fields >= g_repInicio + 75u + 1250u) {
+                                    window->on_cover_ = 0; g_repInicio0 = fields;
+                                    LOG("multijugador: empieza (todos listos: %s, faltan %d) a los %llu campos de mi salida\n", todos ? "si" : "no", faltan, (unsigned long long)(fields - g_repInicio)); } }
+                            if (window->modoMarionetas() && g_repSalida && okp(per1) && okp(per2)) {
+                                auto& N = online::net();
+                                const std::uint32_t pp1 = r32(per1 + 0xcu), pl1 = pp1 + 0x190u;
+                                auto vidaDir = [&](std::uint32_t per) -> std::uint32_t { const std::uint32_t d = r32(per + 0x18u); return okp(d) ? d + 6u : 0u; };
+                                online::PuppetMsg m{}; m.frame = std::uint32_t(fields);
+                                for (int k = 0; k < 3; ++k) m.pos[k] = std::int32_t(r32(pp1 + 4u * std::uint32_t(k)));
+                                {
+                                    static std::int32_t ult[3] = {0, 0, 0}; static std::uint64_t ultC = 0;
+                                    if (ultC + 1u == fields && std::hypot(double(m.pos[0] - ult[0]), double(m.pos[2] - ult[2])) > 250.0)
+                                        LOG("multijugador: mi J1 salta de %d %d %d a %d %d %d [campo %llu]\n", ult[0], ult[1], ult[2], m.pos[0], m.pos[1], m.pos[2], (unsigned long long)fields);
+                                    for (int k = 0; k < 3; ++k) ult[k] = m.pos[k]; ultC = fields;
+                                }
+                                m.heading = std::int32_t(r32(pl1 - 0x21cu)); m.pitch = std::int32_t(r32(pl1 + 0x224u));
+                                if (fields % 500u == 0u) LOG("multijugador: mi J1 en %d %d %d rumbo %d [campo %llu]\n", m.pos[0], m.pos[1], m.pos[2], m.heading, (unsigned long long)fields);
+                                if (const std::uint32_t va = vidaDir(per1)) { std::uint32_t v = 0; (void)cpu.read32(va & ~3u, v); m.hp = std::int16_t(std::uint16_t(v >> ((va & 2u) * 8u)));
+                                    (void)cpu.read32((va + 2u) & ~3u, v); m.blindaje = std::int16_t(std::uint16_t(v >> (((va + 2u) & 2u) * 8u))); }
+                                {
+                                    static std::uint64_t vivoC = 0; const bool muerto = std::max<int>(m.hp, 0) + std::max<int>(m.blindaje, 0) <= 0;
+                                    if (muerto) vivoC = 0; else if (!vivoC) vivoC = fields;
+                                    window->on_yo_fundido_ = muerto || (vivoC && fields - vivoC < 45u); }
+                                m.buttons = std::uint16_t(~pad.buttons); for (int k = 0; k < 4; ++k) m.sticks[k] = pad.sticks[k];
+                                if (m.buttons & 0x8000u) g_marDisparo = fields;
+                                m.disparos = g_misDisparos;
+                                for (int q = 0; q < 4; ++q) { m.recog[q] = g_recogObj[q]; m.recogSeq[q] = g_recogSeqA[q]; m.recogTipo[q] = g_recogTipoA[q]; }
+                                { static bool ant = false; static std::uint64_t solto = 0; const bool r1 = (m.buttons & 0x0800u) != 0;
+                                  if (r1 && !ant) { g_r1Pend = true; g_r1Pulso = fields; g_r1Reciente = solto && fields - solto < 90u; }
+                                  if (!r1 && ant) solto = fields; ant = r1;
+
+                                  if (const std::uint32_t pt = r32(per1 + 0x14u); okp(pt)) { std::uint16_t b16 = 0xffff; (void)cpu.read16(pt, b16); if (std::int16_t(b16) >= 0) { g_ultBlancoIx = std::int16_t(b16); g_ultBlancoCampo = fields; } } }
+                                g_misBot = m.buttons;
+                                if (const char* pm = envC("SF3O_PRUEBA_TIRO_CABEZA"); pm && !g_pruebaTiroHecho && fields >= std::uint64_t(std::atof(pm) * 50.0)) {
+                                    const int kT = envC("SF3O_PRUEBA_TIRO_K") ? std::clamp(std::atoi(envC("SF3O_PRUEBA_TIRO_K")), 0, 6) : 0;
+                                    const std::uint32_t perT = kT == 0 ? per2 : r32(0x80768020u + 4u * std::uint32_t(kT - 1));
+                                    if (window->mar_ids_[kT].load() && okp(perT)) { g_pruebaTiroHecho = true;
+                                        std::int32_t q[3] = {0, 0, 0}; posDe(perT, q); const double pp[3] = {double(q[0]), double(q[1] + 75), double(q[2])}, d3[3] = {double(g_tmCodCab), 1, 1}, pr[3] = {0, 75, 0};
+                                        { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendHit(window->mar_ids_[kT].load(), g_tmDanoCab, pr, d3); }
+                                        window->pushHitMarioneta(g_tmDanoCab, g_tmCodCab, kT, pp); LOG("multijugador: (prueba) tiro a la cabeza de la marioneta %d\n", kT); }
+                                }
+                                if (const char* pc = envC("SF3O_PRUEBA_CABEZA")) { double c0 = 0, c1 = 0; if (std::sscanf(pc, "%lf-%lf", &c0, &c1) == 2 && fields >= std::uint64_t(c0 * 50.0) && fields < std::uint64_t(c1 * 50.0)) { g_marCabezaPer = per2; g_marCabezaCampo = fields; } }
+                                if (static const bool dl = envC("SF3O_DIAG_LOS") != nullptr; dl && (fields % 50u) == 0u && okp(per2)) {
+                                    const std::uint32_t qa = r32(per1 + 0xcu), qb = r32(per2 + 0xcu);
+                                    if (okp(qa) && okp(qb)) { const std::int32_t ax = std::int32_t(r32(qa)), ay = std::int32_t(r32(qa + 4u)), az = std::int32_t(r32(qa + 8u)), bx = std::int32_t(r32(qb)), by = std::int32_t(r32(qb + 4u)), bz = std::int32_t(r32(qb + 8u));
+                                        LOG("diag vision: yo %d %d %d el %d %d %d: cabeza %d pecho %d\n", ax, ay, az, bx, by, bz, int(window->losJuego(ax, ay + 85, az, bx, by + 85, bz)), int(window->losJuego(ax, ay + 85, az, bx, by + 30, bz))); }
+                                    if (static bool barrido = false; !barrido && okp(qa)) { barrido = true; const std::int32_t ax = std::int32_t(r32(qa)), ay = std::int32_t(r32(qa + 4u)), az = std::int32_t(r32(qa + 8u));
+                                        for (int dd : {300, 500, 800}) { std::string q; for (int an = 0; an < 360; an += 30) { const double ra = an * M_PI / 180.0; q += window->losJuego(ax, ay + 85, az, ax + int(dd * std::sin(ra)), ay + 85, az + int(dd * std::cos(ra))) ? "1" : "0"; } LOG("diag barrido %d: %s\n", dd, q.c_str()); } }
+                                }
+                                if (static const bool sinRadar = envC("SF3O_SIN_RADAR") != nullptr; !sinRadar) {
+                                    const std::uint32_t view = r32(0x8011746cu);
+                                    if (okp(view)) {
+                                        std::uint32_t quiero[7] = {}; const std::uint32_t nxR = std::min<std::uint32_t>(r32(0x80768000u), 6u);
+                                        for (std::uint32_t k = 0; k <= nxR; ++k) if (window->mar_ids_[k].load()) quiero[k] = k == 0 ? per2 : r32(0x80768020u + 4u * (k - 1u));
+                                        auto esMar = [&](std::uint32_t a) { if (a == per2) return true; for (std::uint32_t j = 0; j < 6; ++j) if (a && a == r32(0x80768020u + 4u * j)) return true; return false; };
+                                        for (std::uint32_t i = 0; i < 12; ++i) { const std::uint32_t sl = view + 0x2ecu + 0x80u * i, ac = r32(sl); if (!ac || !esMar(ac)) continue;
+                                            bool sigue = false; for (std::uint32_t k = 0; k <= nxR; ++k) if (quiero[k] == ac) { sigue = true; quiero[k] = 0; }
+                                            if (!sigue) (void)cpu.write32(sl, 0u); else (void)cpu.write32(sl + 4u, 0u); }
+                                        for (std::uint32_t k = 0; k <= nxR; ++k) if (okp(quiero[k])) for (std::uint32_t i = 0; i < 12; ++i) { const std::uint32_t sl = view + 0x2ecu + 0x80u * i; if (!r32(sl)) { (void)cpu.write32(sl, quiero[k]); (void)cpu.write32(sl + 4u, 0u); break; } }
+                                    }
+                                }
+                                window->hud_parpadeo_ = g_marParpadeoCampo && fields - g_marParpadeoCampo < 5u && !envC("SF3O_SIN_PARPADEO");
+                                window->mano_activa_ = r32(0x8012d9b8u) != 0u;
+                                if (r32(0x8012d9b8u) == 0u) g_marAvisoCampo = 0;
+                                if (static const bool bv = envC("SF3O_BLANCO_SIN_VISTA") != nullptr; !bv) {
+
+                                    static int sinVer = 0; const std::uint32_t pt = r32(per1 + 0x14u); std::uint16_t b16 = 0xffff; if (okp(pt)) (void)cpu.read16(pt, b16);
+                                    std::uint32_t pkB = 0;
+                                    if (std::int16_t(b16) >= 0) { const std::uint32_t nxB = std::min<std::uint32_t>(r32(0x80768000u), 6u);
+                                        for (std::uint32_t k = 0; k <= nxB && !pkB; ++k) { const std::uint32_t pk = k == 0 ? per2 : r32(0x80768020u + 4u * (k - 1u)); std::uint16_t ix = 0xfffe; if (okp(pk)) (void)cpu.read16(pk + 2u, ix); if (ix == b16) pkB = pk; } }
+                                    { const std::uint32_t blA = r32(per1 + 0x20u); std::uint8_t apA = 0; if (okp(blA)) (void)cpu.read8(blA + 0x580u, apA); if (!apA) pkB = 0; }
+                                    if (pkB) { const std::uint32_t qa = r32(per1 + 0xcu), qb = r32(pkB + 0xcu); bool ve = true;
+                                        if (okp(qa) && okp(qb)) { const std::int32_t ax = std::int32_t(r32(qa)), ay = std::int32_t(r32(qa + 4u)), az = std::int32_t(r32(qa + 8u)), bx = std::int32_t(r32(qb)), by = std::int32_t(r32(qb + 4u)), bz = std::int32_t(r32(qb + 8u));
+                                            ve = window->losJuego(ax, ay + 85, az, bx, by + 30, bz) || window->losJuego(ax, ay + 85, az, bx, by + 85, bz); }
+                                        sinVer = ve ? 0 : sinVer + 1;
+                                        if (sinVer >= 3) { (void)cpu.write16(pt, 0xffffu); g_ultBlancoCampo = 0; if (static int nl = 0; nl++ < (envC("SF3O_DIAG_BLANCO") ? 400 : 6)) { const std::uint32_t blB = r32(per1 + 0x20u); std::uint8_t ap = 0; if (okp(blB)) (void)cpu.read8(blB + 0x580u, ap); LOG("multijugador: mi blanco %d ya no se ve: se suelta (como en 1 jugador) [campo %llu, apuntando %u, R1 %d]\n", int(std::int16_t(b16)), (unsigned long long)fields, unsigned(ap), int((g_misBot & 0x0800u) != 0)); } sinVer = 0; }
+                                    } else sinVer = 0;
+                                }
+                                if (static const bool cabJuego = envC("SF3O_CABEZA_JUEGO") != nullptr; !cabJuego) {
+
+                                    if (const std::uint32_t idc = window->mira_cabeza_id_.load(); idc && r32(0x8012d9b8u) != 0u) {
+                                        m.cabeza = idc;
+                                        {
+                                            std::uint32_t ancla = 0; const std::uint32_t nxA = std::min<std::uint32_t>(r32(0x80768000u), 6u);
+                                            for (std::uint32_t k = 0; k <= nxA && !ancla; ++k) if (window->mar_ids_[k].load() == idc) ancla = k == 0 ? per2 : r32(0x80768020u + 4u * (k - 1u));
+                                            if (okp(ancla)) { g_marAvisoAncla = ancla; g_marAvisoCampo = fields; }
+                                        }
+                                        if (static std::uint64_t ul = 0; fields > ul + (envC("SF3O_DIAG_CABEZA") ? 1u : 50u)) { ul = fields; LOG("multijugador: apunto a la cabeza de %08x (lo que se ve) [%llu]\n", idc, (unsigned long long)fields); } }
+                                } else
+                                if (g_marCabezaPer && fields - g_marCabezaCampo < 5u) {
+                                    std::uint32_t nxC = 0; (void)cpu.read32(0x80768000u, nxC);
+                                    for (int k = 0; k < 7 && !m.cabeza; ++k) { std::uint32_t pk = 0; if (k == 0) pk = per2; else if (std::uint32_t(k - 1) < nxC && k - 1 < 6) pk = r32(0x80768020u + 4u * std::uint32_t(k - 1));
+                                        if (pk && pk == g_marCabezaPer) m.cabeza = window->mar_ids_[k].load(); } }
+                                { const std::uint32_t oa[5] = {pl1 - 0x214u, pl1 - 0x1f0u, pl1 - 0x1e0u, pl1 - 0x1d0u, pl1 + 0x238u}; for (int q = 0; q < 5; ++q) m.apunta[q] = std::int32_t(r32(oa[q])); }
+                                if (const char* pa = envC("SF3O_PRUEBA_ARMA"); pa) {
+                                    std::string v = pa; std::size_t p0 = 0; const std::uint32_t bl1 = r32(per1 + 0x20u);
+                                    while (p0 < v.size() && okp(bl1)) { auto q = v.find(',', p0); if (q == std::string::npos) q = v.size(); double sg = 0; int id = 0;
+                                        if (std::sscanf(v.substr(p0, q - p0).c_str(), "%lf:%d", &sg, &id) == 2 && fields >= std::uint64_t(sg * 50.0) && fields < std::uint64_t(sg * 50.0) + 3u && id > 0 && id < 40) {
+                                            if (id < 32) (void)cpu.write32(bl1 + 0x3cu, r32(bl1 + 0x3cu) | (1u << id)); else (void)cpu.write32(bl1 + 0x40u, r32(bl1 + 0x40u) | (1u << (id - 32)));
+                                            (void)cpu.write32(bl1 + 0x44u + 4u * std::uint32_t(id), 0x00050005u); (void)cpu.write8(bl1 + 0xe4u, std::uint8_t(id)); LOG("multijugador (prueba): mi arma -> %d\n", id); }
+                                        p0 = q + 1; } }
+                                if (const std::uint32_t bl1 = r32(per1 + 0x20u); okp(bl1)) {
+                                    std::uint32_t w = 0; (void)cpu.read32((bl1 + 0xe4u) & ~3u, w); m.arma = std::uint8_t(w >> (((bl1 + 0xe4u) & 3u) * 8u));
+                                    m.armas[0] = r32(bl1 + 0x3cu); m.armas[1] = r32(bl1 + 0x40u); m.municion = m.arma < 40 ? r32(bl1 + 0x44u + 4u * m.arma) : 0u;
+                                    m.armaVista = m.arma;
+                                    if (std::uint16_t ix1 = 0xffff; cpu.read16(per1 + 2u, ix1) && ix1 < 512u) if (const std::uint32_t tob = r32(0x80121bfcu); okp(tob)) { std::uint16_t hv = 0; (void)cpu.read16(tob + std::uint32_t(ix1) * 76u + 0x24u, hv); m.armaVista = std::uint8_t(hv & 0x3fu); } }
+                                {
+                                    auto fraseDecir = [&](const char* porque) {
+                                        if (fraseCfg("frases", 1) == 0 || (g_fraseUlt && fields < g_fraseUlt + 150u)) return;
+                                        static std::mt19937 rng(std::random_device{}());
+                                        const int yo = window->on_char_.load();
+                                        if (const auto& fs = audiosVs(carpetaVs(yo)); !fs.empty()) {
+                                            const int n = int(std::min<std::size_t>(fs.size(), 32u)); const std::uint32_t todas = n >= 32 ? 0xffffffffu : ((1u << n) - 1u);
+                                            if ((g_fraseUsadas & todas) == todas) g_fraseUsadas = 0;
+                                            int i = int(rng() % std::uint32_t(n)); while (g_fraseUsadas & (1u << i)) i = (i + 1) % n;
+                                            g_fraseUsadas |= 1u << i;
+                                            window->playWav(fs[std::size_t(i)], fraseCfg("frases_volumen", 100));
+                                            g_fraseId = std::uint8_t(i + 1); g_fraseChar = std::uint8_t(std::clamp(yo, 0, 254)); ++g_fraseSeq; g_fraseUlt = fields;
+                                            LOG("multijugador: mi personaje (%s) dice %s (%s)\n", carpetaVs(yo).c_str(), fs[std::size_t(i)].c_str(), porque);
+                                            return;
+                                        }
+                                        std::uint32_t w0 = 0, w1 = 0; (void)cpu.read32(0x801509bcu, w0); (void)cpu.read32(0x801509c4u, w1);
+                                        if (w0 != 0x3c028013u || w1 != 0x27bdffc8u) return;
+                                        std::uint8_t c = 0xff; (void)cpu.read8(0x8012d6b4u, c); if (c >= 29u) return;
+                                        const std::int32_t pri = std::int32_t(r32(0x80151a00u + 8u * c)), n = std::int32_t(r32(0x80151a04u + 8u * c));
+                                        if (pri < 0 || n <= 0 || n > 24) return;
+                                        if ((g_fraseUsadas & ((1u << n) - 1u)) == ((1u << n) - 1u)) g_fraseUsadas = 0;
+                                        int i = int(rng() % std::uint32_t(n)); while (g_fraseUsadas & (1u << i)) i = (i + 1) % n;
+                                        g_fraseUsadas |= 1u << i;
+                                        const int id = pri + i; g_fraseCola.push_back(id); g_fraseId = std::uint8_t(id + 1); g_fraseChar = 255; ++g_fraseSeq; g_fraseUlt = fields;
+                                        LOG("multijugador: mi personaje (%u) dice la frase %d del juego (%s)\n", c, id, porque);
+                                    };
+                                    static std::mt19937 rngP(std::random_device{}());
+                                    if (const int kills = window->on_my_kills_.load(); kills > g_fraseKills) { g_fraseKills = kills; if (int(rngP() % 100u) < fraseCfg("frases_matar", 100)) fraseDecir("he matado"); }
+                                    else if (kills < g_fraseKills) g_fraseKills = kills;
+                                    if (!g_fraseInicio && fields >= g_repInicio + 100u) {
+                                        g_fraseInicio = true; const int cada = fraseCfg("frases_cada", 0); g_fraseProx = cada > 0 ? fields + std::uint64_t(cada) * 50u : 0u;
+                                        bool anfitrion = false; { std::lock_guard<std::recursive_mutex> lk(online::mtx()); anfitrion = N.isHost(); }
+                                        if (anfitrion && fraseCfg("frases_inicio", 1)) fraseDecir("empieza la partida");
+                                    }
+                                    if (const int cada = fraseCfg("frases_cada", 0); cada > 0 && g_fraseProx && fields >= g_fraseProx) { g_fraseProx = fields + std::uint64_t(cada) * 50u + rngP() % std::uint32_t(cada * 25 + 1); fraseDecir("cada rato"); }
+                                    if (g_fraseTiroteo) { g_fraseTiroteo = false; if (fraseCfg("frases_tiroteo", 1)) fraseDecir("tiroteo"); }
+                                    if (g_fraseMorir) { g_fraseMorir = false; if (int(rngP() % 100u) < fraseCfg("frases_morir", 0)) fraseDecir("me han matado"); }
+                                    m.fraseId = g_fraseId; m.fraseSeq = g_fraseSeq; m.pad2 = g_fraseChar;
+                                }
+                                for (std::remove_cvref_t<decltype(*window)>::TiroMano tm{}; window->takeTiroMano(tm);) {
+                                    int k = -1; for (int j = 0; j < 7; ++j) if (tm.id && window->mar_ids_[j].load() == tm.id) { k = j; break; }
+                                    if (k < 0 || fields - g_tmCampo > 50u) { LOG("multijugador: mi tiro a mano a %08x: sin marioneta (%d) o tarde\n", tm.id, k); continue; }
+                                    int dmg = tm.zona == 0 ? g_tmDanoCab : g_tmDanoCuerpo; const int cod = tm.zona == 0 ? g_tmCodCab : g_tmCodCuerpo;
+                                    if (g_miEquipo && g_miEquipo == g_marEquipo[k]) {
+                                        if (!g_ffOn || std::abs(dmg) * g_ffPct / 100 <= 0) { LOG("multijugador: mi tiro a mano a un companero (%d): sin fuego amigo\n", k); continue; }
+                                        if (g_ffPct < 100) dmg = (dmg < 0 ? -1 : 1) * std::max(1, std::min(std::abs(dmg), 2000) * g_ffPct / 100);
+                                    }
+                                    double d3[3] = {double(cod), 1, 0}, pr[3] = {tm.p[0], tm.p[1], tm.p[2]};
+                                    if (relativoAlBlanco(cpu, k == 0 ? per2 : r32(0x80768020u + 4u * std::uint32_t(k - 1)), pr)) d3[2] = 1;
+                                    { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendHit(tm.id, dmg, pr, d3); }
+                                    g_marEnviado[k] += std::min(std::abs(dmg), 2000); g_marUltDano[k] = std::abs(dmg); g_marUltCod[k] = cod; g_marUltGolpe[k] = fields; g_marDc04Campo[k] = fields;
+                                    if (k == 0 || envC("SF3O_EXTRA_DANO_LOCAL")) window->pushHitMarioneta(dmg, cod, k, tm.p);
+                                    LOG("multijugador: le di a la marioneta %d a mano (%s, a %.0f): %d (codigo %d)\n", k, tm.zona == 0 ? "CABEZA" : "cuerpo", tm.t, dmg, cod);
+                                }
+                                if (const char* pm = envC("SF3O_PRUEBA_MUERTES")) {
+                                    std::string t(pm); std::size_t p0 = 0; while (p0 < t.size()) { auto q = t.find(',', p0); if (q == std::string::npos) q = t.size();
+                                        if (fields == std::uint64_t(std::atof(t.substr(p0, q - p0).c_str()) * 50.0)) { window->testHit(3000); LOG("multijugador (prueba): me muero\n"); } p0 = q + 1; } }
+                                if (const char* sq = envC("SF3O_PRUEBA_QUIETO"); sq && envC("SF3O_SALIDA_PRUEBA")) {
+                                    int x = 0, y = 0, z = 0; if (std::sscanf(envC("SF3O_SALIDA_PRUEBA"), "%d,%d,%d", &x, &y, &z) == 3 && std::hypot(double(m.pos[0] - x), double(m.pos[2] - z)) > 30.0) ponPos(per1, x, m.pos[1], z); }
+                                if (envC("SF3O_PRUEBA_MIRAR") && okp(per2)) {
+                                    const std::uint32_t pp2 = r32(per2 + 0xcu);
+                                    if (okp(pp2)) { const double dx = double(std::int32_t(r32(pp2)) - m.pos[0]), dz = double(std::int32_t(r32(pp2 + 8u)) - m.pos[2]);
+                                        const int t = int(sf3_lround(std::atan2(dx, dz) * 4096.0 / 6.283185307179586)); const double a = double(t) * 6.283185307179586 / 4096.0;
+                                        for (std::uint32_t o : {0x21cu, 0x10cu, 0xccu}) (void)cpu.write32(pl1 - o, std::uint32_t(t));
+                                        for (std::uint32_t o : {0x218u, 0x220u, 0x228u}) (void)cpu.write32(pl1 + o, std::uint32_t(t));
+                                        (void)cpu.write32(pl1 + 0x234u, std::uint32_t(int(sf3_lround(std::sin(a) * 4096.0)))); (void)cpu.write32(pl1 + 0x23cu, std::uint32_t(int(sf3_lround(std::cos(a) * 4096.0)))); } }
+                                {
+                                    std::lock_guard<std::recursive_mutex> lk(online::mtx()); const auto pp = N.params();
+                                    g_miEquipo = N.mine().equipo; g_ffOn = pp.ff; g_ffPct = std::clamp(pp.ffPct, 0, 100);
+                                    for (int k = 0; k < 7; ++k) { const std::uint32_t id = window->mar_ids_[k].load(); g_marEquipo[k] = id ? N.equipoOf(id) : 0; }
+                                }
+
+                                std::vector<std::pair<int, online::PuppetMsg>> llegan, parados;
+                                {   std::lock_guard<std::recursive_mutex> lk(online::mtx()); N.sendPuppet(m);
+                                    const double nowS = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                                    for (int k = 0; k < 7; ++k) { const std::uint32_t id = window->mar_ids_[k].load(); if (!id) continue;
+                                        if (auto it = N.puppets().find(id); it != N.puppets().end() && nowS - it->second.when < 1.0) llegan.push_back({k, it->second.m});
+                                        else if (it != N.puppets().end() && k > 0 && nowS - it->second.when < 30.0) parados.push_back({k, it->second.m}); }
+                                    if (llegan.empty() && window->mar_ids_[0].load() == 0u)
+                                        for (const auto& [id, q] : N.puppets()) if (nowS - q.when < 1.0) { llegan.push_back({0, q.m}); break; } }
+                                std::uint32_t nxM = 0; (void)cpu.read32(0x80768000u, nxM);
+
+                                if (static const bool sinParar = envC("SF3O_EXTRA_SIN_PARAR") != nullptr; !sinParar)
+                                    for (const auto& [k, otro] : parados) { if (std::uint32_t(k - 1) >= nxM || k - 1 >= 6) continue;
+                                        const std::uint32_t perO = r32(0x80768020u + 4u * std::uint32_t(k - 1)); if (!okp(perO) || (otro.hp <= 0 && otro.blindaje <= 0)) continue;
+                                        ponPos(perO, otro.pos[0], otro.pos[1], otro.pos[2]); g_padExtra[k - 1].buttons = 0; for (int j = 0; j < 4; ++j) g_padExtra[k - 1].sticks[j] = 0x80;
+                                        if (static int nl = 0; nl++ < 10) LOG("multijugador: sin datos del extra %d hace mas de 1 s: se queda en %d %d %d\n", k, otro.pos[0], otro.pos[1], otro.pos[2]); }
+                                for (const auto& [k, otro] : llegan) {
+                                    {
+                                        const std::uint32_t idO = window->mar_ids_[k].load(); std::uint8_t& vis = g_recogVisto[idO]; std::uint8_t mx = vis;
+                                        for (int q = 0; q < 4; ++q) { const std::uint8_t sq = otro.recogSeq[q]; if (!sq) continue; const int d = std::uint8_t(sq - vis);
+                                            if (d >= 1 && d < 128) { g_recogQuitar.push_back({otro.recogTipo[q], otro.recog[q]}); if (std::uint8_t(sq - mx) < 128) mx = sq; } }
+                                        vis = mx;
+                                    }
+                                    if (g_fraseVisto[k] < 0) g_fraseVisto[k] = otro.fraseSeq;
+                                    else if (g_fraseVisto[k] != otro.fraseSeq) { g_fraseVisto[k] = otro.fraseSeq;
+                                        if (otro.fraseId && fraseCfg("frases", 1) && fraseCfg("frases_de_otros", 1)) {
+                                            if (otro.pad2 == 255) { g_fraseCola.push_back(otro.fraseId - 1); LOG("multijugador: la marioneta %d dice la frase %d del juego\n", k, otro.fraseId - 1); }
+                                            else if (const auto& fs = audiosVs(carpetaVs(otro.pad2)); std::size_t(otro.fraseId - 1) < fs.size()) { window->playWav(fs[std::size_t(otro.fraseId - 1)], fraseCfg("frases_volumen", 100)); LOG("multijugador: la marioneta %d dice %s\n", k, fs[std::size_t(otro.fraseId - 1)].c_str()); }
+                                            else LOG("multijugador: la marioneta %d dice la frase %d de %s y aqui no esta en audios_vs\n", k, otro.fraseId, carpetaVs(otro.pad2).c_str());
+                                        } }
+                                    if (otro.cabeza && otro.cabeza == N.myId()) { if (!g_marParpadeoCampo || fields > g_marParpadeoCampo + 25u) LOG("multijugador: la marioneta %d me apunta a la cabeza (me parpadea el HUD)\n", k); g_marParpadeoCampo = fields; }
+                                    std::uint32_t perO = per2;
+
+                                    std::uint16_t botO = std::uint16_t(otro.buttons & ~0x0009u);
+
+                                    const bool armaSinCuenta = otro.arma == 23 || otro.arma == 24 || otro.arma == 25 || otro.arma == 27 || otro.arma == 28 || otro.arma == 29 || (otro.arma >= 30 && otro.arma <= 33);
+                                    if (static const bool dispCopia = envC("SF3O_DISPAROS_COPIA") != nullptr; !dispCopia && k < 7 && !armaSinCuenta) {
+                                        if (!g_marDispIni[k]) { g_marDispIni[k] = true; g_marDispHechos[k] = otro.disparos; }
+                                        std::uint16_t falta = std::uint16_t(otro.disparos - g_marDispHechos[k]);
+                                        if (falta > 6u) { g_marDispHechos[k] = otro.disparos; falta = 0; }
+                                        botO = std::uint16_t((botO & ~0x8000u) | (falta ? 0x8000u : 0u));
+                                        if (static std::uint64_t ul[7] = {}; fields >= ul[k] + 250u) { ul[k] = fields; LOG("multijugador: disparos de la marioneta %d: su PC %u, aqui %u; mios %u\n", k, otro.disparos, g_marDispHechos[k], g_misDisparos); }
+                                    }
+                                    if (k == 0) { pad.p2.connected = true; pad.p2.buttons = std::uint16_t(~botO); for (int j = 0; j < 4; ++j) pad.p2.sticks[j] = otro.sticks[j]; marioneta = true; }
+                                    else {
+                                        if (std::uint32_t(k - 1) >= nxM || k - 1 >= 6) continue;
+                                        perO = r32(0x80768020u + 4u * std::uint32_t(k - 1)); if (!okp(perO)) continue;
+                                        g_padExtra[k - 1].buttons = botO; for (int j = 0; j < 4; ++j) g_padExtra[k - 1].sticks[j] = otro.sticks[j];
+                                    }
+                                    const std::uint32_t ppO = r32(perO + 0xcu), plO = ppO + 0x190u;
+                                    if (okp(ppO)) {
+                                        std::int32_t cur[3]; for (int j = 0; j < 3; ++j) cur[j] = std::int32_t(r32(ppO + 4u * std::uint32_t(j)));
+                                        window->setMarLbl(k, otro.from, cur[0], cur[1], cur[2], otro.hp > 0 || otro.blindaje > 0);
+                                        const double err = std::hypot(double(otro.pos[0] - cur[0]), double(otro.pos[2] - cur[2]));
+                                        static const double salto = envC("SF3O_MARIONETA_SALTO") ? std::atof(envC("SF3O_MARIONETA_SALTO")) : 250.0;
+                                        if (err > salto || std::abs(otro.pos[1] - cur[1]) > 300) ponPos(perO, otro.pos[0], otro.pos[1], otro.pos[2]);
+                                        else if (err > 2.0 || (k > 0 && std::abs(otro.pos[1] - cur[1]) > 2)) {
+                                            static const double f = envC("SF3O_MARIONETA_ACERCA") ? std::atof(envC("SF3O_MARIONETA_ACERCA")) : 0.25;
+                                            const std::uint32_t ob = r32(perO + 8u);
+
+                                            std::int32_t nw[3]; for (int j = 0; j < 3; ++j) nw[j] = cur[j] + std::int32_t(sf3_lround(double(otro.pos[j] - cur[j]) * (j == 1 && k == 0 ? 0.0 : (j == 1 ? 0.5 : f))));
+                                            auto pon3 = [&](std::uint32_t a) { (void)cpu.write32(a, std::uint32_t(nw[0])); (void)cpu.write32(a + 4u, std::uint32_t(nw[1])); (void)cpu.write32(a + 8u, std::uint32_t(nw[2])); };
+                                            pon3(ppO); pon3(ppO + 0x40u); pon3(ppO - 0x18u); if (okp(ob)) { pon3(ob - 0x54u); pon3(ob - 0x24u); }
+                                        }
+
+                                        if (static const bool libre = envC("SF3O_EXTRA_Y_LIBRE") != nullptr; k > 0 && !libre) {
+                                            const std::uint32_t ob = r32(perO + 8u);
+                                            auto poneY = [&](std::uint32_t a) { (void)cpu.write32(a + 4u, std::uint32_t(otro.pos[1])); };
+                                            poneY(ppO); poneY(ppO + 0x40u); poneY(ppO - 0x18u); if (okp(ob)) { poneY(ob - 0x54u); poneY(ob - 0x24u); }
+                                            for (std::uint32_t vo : {0x10u, 0x20u, 0x60u}) (void)cpu.write32(ppO + vo + 4u, 0u);
+                                        }
+                                        const int t = otro.heading; const double a = double(t) * 6.283185307179586 / 4096.0;
+                                        for (std::uint32_t o : {0x21cu, 0x10cu, 0xccu}) (void)cpu.write32(plO - o, std::uint32_t(t));
+                                        for (std::uint32_t o : {0x218u, 0x220u, 0x228u}) (void)cpu.write32(plO + o, std::uint32_t(t));
+                                        const int sn = int(sf3_lround(std::sin(a) * 4096.0)), cs = int(sf3_lround(std::cos(a) * 4096.0));
+                                        (void)cpu.write32(plO + 0x234u, std::uint32_t(sn)); (void)cpu.write32(plO + 0x23cu, std::uint32_t(cs));
+                                        (void)cpu.write16(plO + 0x2d4u, std::uint16_t(std::int16_t(sn))); (void)cpu.write16(plO + 0x2d8u, std::uint16_t(std::int16_t(cs)));
+                                        (void)cpu.write32(plO + 0x224u, std::uint32_t(otro.pitch));
+                                        if (!envC("SF3O_MARIONETA_SIN_APUNTA")) {
+                                            const std::uint32_t oa[5] = {plO - 0x214u, plO - 0x1f0u, plO - 0x1e0u, plO - 0x1d0u, plO + 0x238u};
+                                            for (int q = 0; q < 5; ++q) (void)cpu.write32(oa[q], std::uint32_t(otro.apunta[q])); }
+                                    }
+
+                                    if (static const bool hj = envC("SF3O_HUESOS_JUEGO") != nullptr; !hj && okp(perO)) {
+                                        const std::uint32_t obO = r32(perO + 8u), hsO = okp(obO) ? r32(obO + 0x18u) : 0u;
+                                        if (auto it = N.remotes().find(otro.from); okp(hsO) && it != N.remotes().end() && it->second.h.nparts >= 15 && it->second.parts.size() >= 15u * 12u) {
+                                            const auto& R = it->second;
+                                            for (std::uint32_t q = 0; q < 15u; ++q) { const std::uint32_t h = r32(hsO + 4u * q); if (!okp(h) || !(R.h.present & (1u << q))) continue;
+                                                for (std::uint32_t i = 0; i < 9u; ++i) (void)cpu.write16(h + 2u * i, std::uint16_t(std::int16_t(std::clamp(sf3_lround(double(R.parts[q * 12u + i]) * 4096.0), -32768L, 32767L))));
+                                                for (std::uint32_t i = 0; i < 3u; ++i) (void)cpu.write32(h + 0x14u + 4u * i, std::uint32_t(std::int32_t(sf3_lround(double(R.parts[q * 12u + 9u + i]))))); }
+                                        }
+                                    }
+
+                                    if (const std::uint32_t va = vidaDir(perO)) {
+
+                                        static std::uint64_t muertoAqui[7] = {}; static bool pedida[7] = {}; static int puesto[7] = {-1, -1, -1, -1, -1, -1, -1};
+                                        std::uint32_t v = 0; (void)cpu.read32(va & ~3u, v); const int locA = std::int16_t(std::uint16_t(v >> ((va & 2u) * 8u)));
+                                        (void)cpu.read32((va + 2u) & ~3u, v); const int locS = std::int16_t(std::uint16_t(v >> (((va + 2u) & 2u) * 8u)));
+                                        const bool locMuerto = locA <= 0 && locS <= 0, remMuerto = otro.hp <= 0 && otro.blindaje <= 0;
+                                        g_marPerK[k] = perO; g_marRemMuerto[k] = remMuerto;
+                                        if (g_marRevivir[k] && !remMuerto && !envC("SF3O_REVIVIR_JUEGO")) {
+                                            g_marRevivir[k] = false;
+                                            if (locMuerto) { std::uint32_t nz = 0; if (k >= 1) (void)cpu.read32(0x80768000u + 0x38u, nz);
+                                                if (nz) sf3_modo_contexto(std::uint32_t(k));
+                                                const std::uint32_t a1[1] = { perO }; bios.gameCall(0x80146e68u, a1, 1, pilaJuego(cpu, 0x100u), false);
+                                                if (nz) sf3_modo_contexto(0);
+                                                LOG("multijugador: la marioneta %d revive (en su PC ya revivio)\n", k); }
+                                        }
+                                        if (locMuerto) { if (!muertoAqui[k]) muertoAqui[k] = fields; } else muertoAqui[k] = 0;
+
+                                        if (puesto[k] >= 0 && (!locMuerto || muertoAqui[k] == fields)) {
+                                            int baja = puesto[k] - (std::max(0, locA) + std::max(0, locS)) - g_marEnviado[k];
+                                            if (locMuerto && baja > 0) baja = std::max(baja, puesto[k] + 100);
+                                            if (g_miEquipo && g_miEquipo == g_marEquipo[k] && !locMuerto) baja = g_ffOn ? baja * g_ffPct / 100 : 0;
+                                            if (baja > 0 && fields - g_marDisparo < 25u && (locMuerto || fields - g_marDc04Campo[k] > 30u) && !(fields - g_marDc04Campo[k] <= 30u && g_marUltDano[k] >= 0x7fff) && !envC("SF3O_MARIONETA_SIN_BAJADAS")) {
+                                                const double z3[3] = {0, 0, 0}, d3[3] = {double(g_marCodigo[k]), 0, 0};
+                                                { std::lock_guard<std::recursive_mutex> lk(online::mtx()); online::net().sendHit(otro.from, baja, z3, d3); }
+                                                LOG("multijugador: le di a la marioneta %d por otro camino (apuntado a mano): %d (codigo %d)\n", k, baja, g_marCodigo[k]);
+                                                g_marUltCod[k] = g_marCodigo[k]; g_marUltGolpe[k] = fields;
+                                            }
+                                        }
+                                        g_marEnviado[k] = 0; g_marCodigo[k] = 16;
+                                        if (!remMuerto) pedida[k] = false;
+                                        if (remMuerto && !locMuerto) { if (!pedida[k]) { pedida[k] = true; g_marMatar.push_back(k); LOG("multijugador: MARIONETA %d muerta en su PC: golpe mortal aqui\n", k); } }
+                                        else if (!remMuerto && locMuerto && fields - muertoAqui[k] < 150u) {   }
+                                        else { (void)cpu.write16(va, std::uint16_t(std::int16_t(otro.hp))); (void)cpu.write16(va + 2u, std::uint16_t(std::int16_t(otro.blindaje))); }
+                                        { std::uint32_t w2 = 0; (void)cpu.read32(va & ~3u, w2); const int a2 = std::int16_t(std::uint16_t(w2 >> ((va & 2u) * 8u))); (void)cpu.read32((va + 2u) & ~3u, w2); const int s2 = std::int16_t(std::uint16_t(w2 >> (((va + 2u) & 2u) * 8u)));
+                                          puesto[k] = std::max(0, a2) + std::max(0, s2); }
+                                    }
+
+                                    if (const std::uint32_t blK = r32(perO + 0x20u); okp(blK)) if (const std::uint32_t mk = r32(blK + 0x564u); okp(mk)) {
+                                        if (const char* pm = envC("SF3O_PRUEBA_MATAR"); pm && k == 0 && fields == std::uint64_t(std::atof(pm) * 50.0)) (void)cpu.write32(mk + 0x14u, 1u);
+                                        const std::uint32_t kk = r32(mk + 0x14u);
+                                        if (static bool dm[7] = {}; !dm[k]) { dm[k] = true; LOG("multijugador: MARIONETA %d: marcador %08x (bloque %08x)\n", k, mk, blK); }
+                                        if (kk > 0u && kk < 100u) { (void)cpu.write32(mk + 0x14u, 0u); g_marAsesino = otro.from; g_marAsesinoCampo = fields; }
+                                    }
+                                    if (const std::uint32_t blO = r32(perO + 0x20u); okp(blO) && otro.arma >= 1 && otro.arma < 40 && !envC("SF3O_MARIONETA_SIN_ARMAS")) {
+
+                                        (void)cpu.write32(blO + 0x3cu, otro.armas[0]); (void)cpu.write32(blO + 0x40u, otro.armas[1]);
+                                        {
+                                            std::uint32_t mu = otro.municion; const std::uint16_t faltaM = k < 7 && g_marDispIni[k] ? std::uint16_t(otro.disparos - g_marDispHechos[k]) : 0u;
+                                            if (faltaM > 0u && faltaM <= 6u && !armaSinCuenta) mu = (std::min<std::uint32_t>((mu >> 16) + faltaM, 0xffffu) << 16) | (mu & 0xffffu);
+                                            (void)cpu.write32(blO + 0x44u + 4u * otro.arma, mu); }
+                                        std::uint32_t w = 0; (void)cpu.read32((blO + 0xe4u) & ~3u, w);
+                                        const std::uint8_t act = std::uint8_t(w >> (((blO + 0xe4u) & 3u) * 8u));
+                                        if (act != otro.arma) { (void)cpu.write8(blO + 0xe4u, otro.arma); if (k < 7 && g_marDispIni[k]) g_marDispHechos[k] = otro.disparos;     LOG("multijugador: MARIONETA %d cambia de arma %d -> %d\n", k, int(act), int(otro.arma)); }
+                                        if (okp(ppO) && r32(ppO + 0x1b4u) != otro.arma) (void)cpu.write32(ppO + 0x1b4u, otro.arma);
+
+                                        if (std::uint16_t ixO = 0xffff; cpu.read16(perO + 2u, ixO) && ixO < 512u) if (const std::uint32_t tob = r32(0x80121bfcu); okp(tob)) {
+                                            const std::uint32_t ea = tob + std::uint32_t(ixO) * 76u + 0x24u; std::uint16_t hv = 0; (void)cpu.read16(ea, hv);
+                                            const std::uint8_t vista = otro.armaVista ? otro.armaVista : otro.arma;
+                                            const std::uint16_t nv = std::uint16_t((hv & 0xffc0u) | (vista & 0x3fu)); if (nv != hv) (void)cpu.write16(ea, nv); }
+                                    }
+                                    if (static std::uint64_t ul[7] = {}; fields >= ul[k] + 250) { ul[k] = fields; const std::uint32_t ppL = r32(perO + 0xcu); LOG("multijugador: MARIONETA %d (%s): %08x en %d %d %d rumbo %d vida %d botones %04x (aqui en %d %d %d, per %08x)\n", k, k ? "extra" : "J2", otro.from, otro.pos[0], otro.pos[1], otro.pos[2], otro.heading, otro.hp, otro.buttons, okp(ppL) ? std::int32_t(r32(ppL)) : 0, okp(ppL) ? std::int32_t(r32(ppL + 4u)) : 0, okp(ppL) ? std::int32_t(r32(ppL + 8u)) : 0, perO); }
+                                }
+                            }
+                            if (window->modoMarionetas() && g_repSalida && okp(per1)) {
+                                static bool contada = false;
+                                bool muerto = false; if (const std::uint32_t d = r32(per1 + 0x18u); okp(d)) { std::uint32_t v = 0, w = 0; (void)cpu.read32(d + 4u, v); (void)cpu.read32(d + 8u, w);
+                                    muerto = std::int16_t(std::uint16_t(v >> 16)) <= 0 && std::int16_t(std::uint16_t(w)) <= 0; }
+                                static bool pruebaHecha = false;
+                                const bool prueba = envC("SF3O_PRUEBA_MATAR") != nullptr && !pruebaHecha;
+                                if ((muerto || prueba) && !contada && g_marAsesino && fields - g_marAsesinoCampo < 150u) {
+                                    contada = true; if (prueba) pruebaHecha = true;
+                                    LOG("multijugador: MARIONETA %08x me ha matado\n", g_marAsesino); window->marionetaBaja(g_marAsesino); g_marAsesino = 0; }
+                                if (!muerto && !pruebaHecha) contada = false;
+                                if (!muerto && pruebaHecha && fields - g_marAsesinoCampo > 500u) contada = false;
+                            }
+                            if (g_repSalida && okp(per2) && !marioneta && !envC("SF3O_J2_SIN_APARCAR")) ponPos(per2, aparcado[0], aparcado[1], aparcado[2]);
+
+                            if (okp(per1) && window->rep_lock_ok_.load() && !(pad.buttons & 0x0800u) && !envC("SF3O_SIN_FIJAR") && !g_mjOn) {
+                                const double dx = double(window->rep_lock_pos_[0].load() - window->rep_me_[0].load()), dy = double(window->rep_lock_pos_[1].load() - window->rep_me_[1].load()), dz = double(window->rep_lock_pos_[2].load() - window->rep_me_[2].load());
+                                const int t = int(sf3_lround(std::atan2(dx, dz) * 4096.0 / 6.283185307179586));
+                                const int pt = int(sf3_lround(std::atan2(dy, std::hypot(dx, dz)) * 4096.0 / 6.283185307179586));
+                                auto wrap = [](int d) { d %= 4096; if (d > 2048) d -= 4096; if (d < -2048) d += 4096; return d; };
+                                const std::uint32_t pl = r32(0x8012d890u);
+                                const int h = int(std::int32_t(r32(pl + 0x218u))), c1 = int(std::int32_t(r32(pl - 0x21cu)));
+                                const int c2 = int(std::int32_t(r32(pl - 0x10cu))), c3 = int(std::int32_t(r32(pl - 0xccu)));
+                                if (okp(pl) && pl >= 0x80000400u && std::abs(wrap(c1 - c2)) <= 4 && std::abs(wrap(c1 - c3)) <= 4 && std::abs(c1) < 0x100000 && std::abs(wrap(c1 - h)) <= 1300) {
+                                const int tc = c1 + wrap(t - c1), th = h + wrap(t - h);
+                                for (std::uint32_t o : {0x21cu, 0x10cu, 0xccu}) (void)cpu.write32(pl - o, std::uint32_t(std::int32_t(tc)));
+                                for (std::uint32_t o : {0x218u, 0x220u, 0x228u}) (void)cpu.write32(pl + o, std::uint32_t(std::int32_t(th)));
+                                const double a = double(t) * 6.283185307179586 / 4096.0;
+                                const int sn = int(sf3_lround(std::sin(a) * 4096.0)), cs = int(sf3_lround(std::cos(a) * 4096.0));
+                                (void)cpu.write32(pl + 0x234u, std::uint32_t(std::int32_t(sn))); (void)cpu.write32(pl + 0x23cu, std::uint32_t(std::int32_t(cs)));
+                                (void)cpu.write16(pl + 0x2d4u, std::uint16_t(std::int16_t(sn))); (void)cpu.write16(pl + 0x2d8u, std::uint16_t(std::int16_t(cs)));
+                                (void)cpu.write32(pl + 0x224u, std::uint32_t(std::int32_t(pt)));
+                                if (static std::uint64_t ul = 0; fields >= ul + 100) { ul = fields; LOG("multijugador: REPLICAS: fijado (rumbo %d cabeceo %d)\n", t, pt); }
+                                }
+                            }
+
+                            auto marc = [&](std::uint32_t per) -> std::uint32_t { if (!okp(per)) return 0u; const std::uint32_t bl = r32(per + 0x20u); if (!okp(bl)) return 0u; const std::uint32_t mk = r32(bl + 0x564u); return okp(mk) ? mk : 0u; };
+                            if (static bool dl = false; !dl && g_repSalida) { dl = true; LOG("multijugador: REPLICAS: marcadores J1 %08x (per %08x bloque %08x) J2 %08x\n", marc(per1), per1, okp(per1) ? r32(per1 + 0x20u) : 0u, marc(per2)); }
+                            if (const char* pb = envC("SF3O_PRUEBA_BAJAS")) window->on_my_kills_ = std::atoi(pb);
+                            if (const std::uint32_t m1 = marc(per1)) (void)cpu.write32(m1 + 0x14u, std::uint32_t(std::min(98, window->on_my_kills_.load())));
+                            if (const std::uint32_t m2 = marc(per2)) (void)cpu.write32(m2 + 0x14u, 0u);
+                        }
+                    }
+#endif
                     if (bios.store_ok) cardFieldTick();
                     deathTick();
-                    if (static const double tp = std::getenv("SF3N_TARJETA_UI_PRUEBA") ? std::atof(std::getenv("SF3N_TARJETA_UI_PRUEBA")) : -1; tp > 0 && fields == std::uint64_t(tp * 50)) {
+                    if (static const double tp = envC("SF3N_TARJETA_UI_PRUEBA") ? std::atof(envC("SF3N_TARJETA_UI_PRUEBA")) : -1; tp > 0 && fields == std::uint64_t(tp * 50)) {
                         std::vector<std::string> it{"NUEVA PARTIDA GUARDADA"};
                         for (const auto& sl : bios.store.slots()) it.push_back(slotText(sl));
                         window->openCardPicker(true, it);
@@ -3843,19 +10571,89 @@ int main(int argc, char** argv) {
                     }
                     if (window->takeTitleRestore()) { const bool ok = loadState(window->titlePath()); LOG("titulo: vuelta de opciones, estado %s\n", ok ? "cargado" : "no cargado"); recNewSeg = true; recDiscardPrev = true; }
                 }
+#ifdef SF3_MULTIJUGADOR
+
+                if (window) {
+                    auto& N = online::net();
+
+                    auto padsNeutral = [&] {
+                        pad.analog = true; pad.buttons = 0xffff; for (auto& v : pad.sticks) v = 0x80;
+                        pad.p2.connected = true; pad.p2.buttons = 0xffff; for (auto& v : pad.p2.sticks) v = 0x80;
+                        pad.p2.config = false; pad.p2.next_config = false;
+                    };
+                    g_diagPaso = "marca 7"; if (g_np.hostReady) {
+                        g_np.hostReady = false;
+                        padsNeutral();
+                        std::vector<char> buf; Ser sr; sr.out = &buf; serialize(sr);
+
+                        if (!envC("SF3O_SIN_RECARGA")) { Ser si; si.in = buf.data(); si.size = buf.size(); serialize(si); padsNeutral();   ++g_idle_epoch; if (si.ok) window->afterStateLoad(currentFog); recNewSeg = true; recDiscardPrev = true; LOG("multijugador: versus: el anfitrion recarga su estado (%s)\n", si.ok ? "bien" : "ERROR"); }
+                        { std::lock_guard<std::recursive_mutex> lk(online::mtx()); N.stateSend(std::move(buf)); }
+                        window->on_cover_ = 3;
+                        const auto w0 = std::chrono::steady_clock::now();
+                        bool loaded = false;
+                        while (!window->quit) {
+                            {
+                                std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                                const double nw = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                                N.poll(nw);
+                                N.lobbyTick(nw, false);
+                                N.stateTick();
+                                if (N.stateLoadedByAll()) { loaded = true; break; }
+}
+if (window->vs_partida_.load() && window->vsFalta() >= 0) break;
+if (std::chrono::steady_clock::now() - w0 > std::chrono::seconds(90)) break;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        }
+                        if (loaded) {
+                            std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                            N.inputsReset(); g_np = NetPlay{}; g_np.on = true; g_np.host = true;
+                            g_np.seats = N.seats(); g_np.mySeat = 0; if (window->vs_partida_.load()) { g_np.vs = true; g_np.seats = {window->vs_ids_[0].load(), window->vs_ids_[1].load()}; g_np.mySeat = window->vs_seat_.load(); window->partidaEmpieza(); } g_nPadExtra = std::max(0, int(g_np.seats.size()) - 2); LOG("multijugador: %zu jugadores en la sala (este PC: asiento %d)\n", g_np.seats.size(), g_np.mySeat);
+                            window->on_net_play_ = true; window->split_want_ = g_np.vs ? std::max(0, g_np.mySeat) : 0; window->on_cover_ = 0;
+LOG("multijugador: versus: empieza la red por entradas (anfitrion)\n"); { std::uint64_t hb = 1469598103934665603ull; int hn = 0; for (std::size_t q = 0; q < g_hook_bits.size(); ++q) { hb = (hb ^ g_hook_bits[q]) * 1099511628211ull; hn += __builtin_popcountll(g_hook_bits[q]); } int on = 0; for (char v : decomp_port::g_rc_on) on += v; LOG("multijugador: diag: enganches %d huella %016llx, rc on %d, idlePc %08x cuenta %d\n", hn, (unsigned long long)hb, on, idlePc, idleCount); } { std::uint32_t nx = 0, ob = 0, no = 0; (void)cpu.read32(0x80768000u, nx); (void)cpu.read32(0x80121bfcu, ob); (void)cpu.read32(0x801222b4u, no); LOG("multijugador: diag: jugadores extra %u, objetos %08x (%u)\n", nx, ob, no); } ++g_idle_epoch; idleLastPc = 0; prevPc = 0; idlePc = 0; idleCount = 0;     if (!envC("SF3O_SIN_VACIAR_JIT")) ++g_hook_gen;     if (decomp_port::g_rc_mode != decomp_port::Mode::off) { (void)decomp_port::rcVerifyCode(); rebuildHooks(); g_rcVerBloque = fields >> 6; }
+                        } else if (window->vs_partida_.load()) { window->on_cover_ = 0; window->vsCorte(window->L3("ALGÚN JUGADOR NO CARGÓ LA PARTIDA", "A PLAYER DID NOT LOAD THE MATCH", "ИГРОК НЕ ЗАГРУЗИЛ МАТЧ"));
+} else { window->on_cover_ = 0; LOG("multijugador: versus: el otro jugador no cargo la partida\n"); window->notify("El otro jugador no cargo la partida"); }
+                    }
+                    if (!g_np.on && window->on_cover_.load() == 2 && !window->on_net_host_.load()) {
+                        bool done = false; std::vector<char> st;
+                        {
+                            std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                            N.stateWantTick(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                            window->on_cover_pct_ = int(N.stateProgress() * 100.0);
+                            if (N.stateComplete()) { st = N.takeState(); done = true; }
+                        }
+                        if (done) {
+                            Ser sr; sr.in = st.data(); sr.size = st.size(); serialize(sr);
+                            padsNeutral();
+                            ++g_idle_epoch;
+                            LOG("estado: %s (red, %zu bytes, t=%.1fs)\n", sr.ok ? "cargado" : "ERROR al cargar", st.size(), double(fields) / 50.0);
+                            if (sr.ok) {
+                                window->afterStateLoad(currentFog);
+                                recNewSeg = true; recDiscardPrev = true;
+                                std::lock_guard<std::recursive_mutex> lk(online::mtx());
+                                N.stateSayLoaded();
+                                N.inputsReset(); g_np = NetPlay{}; g_np.on = true; g_np.host = false;
+                                g_np.seats = N.seats(); g_np.mySeat = 1; for (std::size_t q = 0; q < g_np.seats.size(); ++q) if (g_np.seats[q] == N.myId()) g_np.mySeat = int(q); if (window->vs_partida_.load()) { g_np.vs = true; g_np.seats = {window->vs_ids_[0].load(), window->vs_ids_[1].load()}; g_np.mySeat = window->vs_seat_.load(); window->partidaEmpieza(); } g_nPadExtra = std::max(0, int(g_np.seats.size()) - 2); LOG("multijugador: %zu jugadores en la sala (este PC: asiento %d)\n", g_np.seats.size(), g_np.mySeat);
+                                window->on_net_play_ = true; window->split_want_ = g_np.vs ? std::max(0, g_np.mySeat) : envC("SF3O_PRUEBA_SIN_VISTA") ? -1 : envC("SF3O_PRUEBA_VISTA0") ? 0 : 1; window->on_cover_ = 0;
+                                LOG("multijugador: versus: empieza la red por entradas (invitado)\n"); { std::uint64_t hb = 1469598103934665603ull; int hn = 0; for (std::size_t q = 0; q < g_hook_bits.size(); ++q) { hb = (hb ^ g_hook_bits[q]) * 1099511628211ull; hn += __builtin_popcountll(g_hook_bits[q]); } int on = 0; for (char v : decomp_port::g_rc_on) on += v; LOG("multijugador: diag: enganches %d huella %016llx, rc on %d, idlePc %08x cuenta %d\n", hn, (unsigned long long)hb, on, idlePc, idleCount); } { std::uint32_t nx = 0, ob = 0, no = 0; (void)cpu.read32(0x80768000u, nx); (void)cpu.read32(0x80121bfcu, ob); (void)cpu.read32(0x801222b4u, no); LOG("multijugador: diag: jugadores extra %u, objetos %08x (%u)\n", nx, ob, no); } ++g_idle_epoch; idleLastPc = 0; prevPc = 0; idlePc = 0; idleCount = 0;     if (!envC("SF3O_SIN_VACIAR_JIT")) ++g_hook_gen;     if (decomp_port::g_rc_mode != decomp_port::Mode::off) { (void)decomp_port::rcVerifyCode(); rebuildHooks(); g_rcVerBloque = fields >> 6; }
+                            } else { window->on_cover_ = 0; window->notify("No se pudo cargar la partida del anfitrion"); }
+                        }
+                    }
+                }
+#endif
+                g_diagPaso = "antes de cargar";
                 if (const auto p = window->takeLoadPath(); !p.empty()) { window->notify(loadState(p) ? "Partida cargada" : "No se pudo cargar la partida"); recNewSeg = true; recDiscardPrev = true; }
             }
 #endif
-            bios.vblank();
+            g_diagPaso = "vblank de la bios"; bios.vblank();
             m.pulseVBlank();
             if (fields >= 520 && fields < 530) {
                 std::uint32_t ist{}, imk{}; (void)cpu.read32(0x1f801070, ist); (void)cpu.read32(0x1f801074, imk);
                 LOG("  campo %llu pc=%08x SR=%08x CAUSE=%08x I_STAT=%04x I_MASK=%04x isr=%zu\n", (unsigned long long)fields, cpu.state().pc, cpu.state().cop0_status, cpu.state().cop0_cause, ist, imk, bios.saved.size());
             }
-            if (fields % 50 == 0 && std::getenv("SF3B_SHOTS")) {
-                char name[128]; std::snprintf(name, sizeof name, "%s/boot_%03llu.ppm", std::getenv("SF3B_SHOTS"), (unsigned long long)(fields / 50));
+            if (fields % 50 == 0 && envC("SF3B_SHOTS")) {
+                char name[128]; std::snprintf(name, sizeof name, "%s/boot_%03llu.ppm", envC("SF3B_SHOTS"), (unsigned long long)(fields / 50));
                 dumpScreen(gpu.soft, name);
-                std::snprintf(name, sizeof name, "%s/vram_%03llu.bin", std::getenv("SF3B_SHOTS"), (unsigned long long)(fields / 50));
+                std::snprintf(name, sizeof name, "%s/vram_%03llu.bin", envC("SF3B_SHOTS"), (unsigned long long)(fields / 50));
                 if (FILE* vf = std::fopen(name, "wb")) { std::fwrite(gpu.soft.vram.data(), 2, gpu.soft.vram.size(), vf); std::fclose(vf); }
                 LOG("     pantalla: %d,%d %dx%d %s on=%d | DMA0/1 MDEC chcr %08x %08x\n", gpu.soft.disp_x, gpu.soft.disp_y, gpu.soft.disp_w, gpu.soft.disp_h, gpu.soft.rgb24 ? "24bit" : "15bit", gpu.display_on,
                     [&]{std::uint32_t v{}; (void)cpu.read32(0x1f801088, v); return v;}(), [&]{std::uint32_t v{}; (void)cpu.read32(0x1f801098, v); return v;}());
@@ -3868,7 +10666,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)gpu.primitives, (unsigned long long)gpu.image_uploads,
                     (unsigned long long)bios.counts["irq"]);
                 lastFlips = gpu.display_flips;
-                if (std::getenv("SF3N_CARDLOG")) { const auto sp = cpu.state().gpr[29]; std::string st; for (int k = 0; k < 24; ++k) { std::uint32_t v = 0; (void)cpu.read32(sp + 4u * std::uint32_t(k), v); if ((v & 0xff000000u) == 0x80000000u) { char b[16]; std::snprintf(b, sizeof b, " %08x", v); st += b; } } LOG("     ra=%08x pila:%s\n", cpu.state().gpr[31], st.c_str()); }
+                if (envC("SF3N_CARDLOG")) { const auto sp = cpu.state().gpr[29]; std::string st; for (int k = 0; k < 24; ++k) { std::uint32_t v = 0; (void)cpu.read32(sp + 4u * std::uint32_t(k), v); if ((v & 0xff000000u) == 0x80000000u) { char b[16]; std::snprintf(b, sizeof b, " %08x", v); st += b; } } LOG("     ra=%08x pila:%s\n", cpu.state().gpr[31], st.c_str()); }
                 LOG("     mando: %llu bytes, MDEC %llu cuadros %llu macrobloques\n", (unsigned long long)pad.exchanges,
                     (unsigned long long)g_mdec->frames, (unsigned long long)g_mdec->blocks);
                 LOG("     fuentes IRQ: vbl=%llu cd=%llu dma=%llu t2=%llu spu=%llu\n", (unsigned long long)bios.srcCount[0], (unsigned long long)bios.srcCount[2], (unsigned long long)bios.srcCount[3], (unsigned long long)bios.srcCount[6], (unsigned long long)bios.srcCount[9]);
@@ -3889,10 +10687,12 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         timeBeginPeriod(1);
 #endif
-        std::thread emuThread(emulate);
+        rendimiento_pc::procesoRendimiento(g_log);
+        std::thread emuThread([&] { rendimiento_pc::hiloEmulacion(g_log, BootWindow::iniEntero("SF3N_NUCLEOS_P", 1) != 0); emulate(); });
+        rendimiento_pc::hiloDibujo();
         marcaArranque("empieza el dibujo");
         window->runRenderLoop(emuDone);
-        if (std::getenv("SF3N_TRITEXLOG")) window->reportTriTex();
+        if (envC("SF3N_TRITEXLOG")) window->reportTriTex();
         window->quit = true;
         emuThread.join();
         if (!window->restart_lang_.empty()) {
@@ -3920,7 +10720,7 @@ int main(int argc, char** argv) {
     } else
 #endif
         emulate();
-    if (const char* d = std::getenv("SF3B_SHOTS")) {
+    if (const char* d = envC("SF3B_SHOTS")) {
         std::string p = std::string(d) + "/ram_final.bin";
         if (FILE* f = std::fopen(p.c_str(), "wb")) { auto r = cpu.ram(); std::fwrite(r.data(), 1, r.size(), f); std::fclose(f); }
     }

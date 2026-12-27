@@ -17,6 +17,7 @@
 #include <span>
 
 namespace sf::psx {
+extern int g_psx_validate_why, g_psx_cd_why;
 
 struct CpuClockScale {
   std::uint32_t numerator{1U};
@@ -132,6 +133,12 @@ public:
   void advanceDotClocks(std::uint64_t clocks) noexcept;
 
   [[nodiscard]] std::uint64_t currentTick() const noexcept;
+
+  [[nodiscard]] std::uint64_t ticksBeforeFlush() const noexcept;
+  void addCpuTickNoFlush() noexcept { ++pending_cpu_ticks_; }
+  void addCpuTicksNoFlush(std::uint64_t n) noexcept { pending_cpu_ticks_ += n; }
+  void queueCpuTick() noexcept { queueCpuTicks(1U); }
+  [[nodiscard]] std::uint64_t mmioCount() const noexcept { return mmio_count_; }
   [[nodiscard]] std::uint64_t cpuTicksPerSecond() const noexcept;
   [[nodiscard]] CpuClockScale cpuClockScale() const noexcept {
     return cpu_clock_scale_;
@@ -140,6 +147,8 @@ public:
   dmaCompletionTick(DmaChannel channel) const noexcept;
 
   [[nodiscard]] bool completePendingDmaTransfers() noexcept;
+
+  [[nodiscard]] bool completePendingDmaChannels(std::uint32_t mask) noexcept;
 
   [[nodiscard]] bool completeNextPendingCdRomEvent() noexcept;
   [[nodiscard]] const InterruptController &interrupts() const noexcept {
@@ -193,6 +202,7 @@ private:
   [[nodiscard]] bool executeOtcDma() noexcept;
   [[nodiscard]] bool linkedListTicks(std::uint64_t &ticks) const noexcept;
 
+  std::uint64_t mmio_count_{};
   R3000Runtime &cpu_;
   GpuMmio *gpu_{};
   GpuMmio *sio_{};

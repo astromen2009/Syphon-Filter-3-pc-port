@@ -98,6 +98,7 @@ extern int PGXP_MatrixLookupTranslation(const MATRIX* matrix, double exact[3]);
 extern void PGXP_MatrixInvalidateTranslation(MATRIX* matrix);
 extern void PGXP_MatrixNextGeneration(void);
 extern void PGXP_VectorRegister(const SVECTOR* vector, const double exact[3]);
+extern int PGXP_RotTransPers3Exact(const double exact[3][3], long* sxy0, long* sxy1, long* sxy2);	// 
 extern void PGXP_VectorRegisterQ12(const void* vector, int x, int y, int z);
 extern void PGXP_VectorRegisterFixed(const void* vector, int x, int y, int z, int shift);
 #endif

@@ -1,3 +1,4 @@
+#include <unordered_map>
 #include "PsyX/PsyX_public.h"
 
 #include "../gpu/PsyX_GPU.h"
@@ -96,6 +97,12 @@ ShaderID g_PreviousShader = -1;
 TextureID g_vramTexturesDouble[2];
 TextureID g_vramTexture;
 TextureID g_vramAliasTexture;
+// SF3 v269: copias en color (RGBA8) de la VRAM y de las paginas alias, ya
+// pasadas por la tabla de colores: el sombreador lee el color de una vez en vez
+// de buscar el valor de 16 bits y luego su color (misma imagen, menos lecturas).
+TextureID g_vramColorTexture;
+TextureID g_aliasColorTexture;
+TextureID g_whiteColorTexture;  // lo que el sombreador leia con la textura blanca (sin textura): color 0xFFFF
 TextureID g_rgLutTexture;
 int g_vramTextureIdx = 0;
 
@@ -180,10 +187,28 @@ static PsyXPresentationViewport PsyX_GetRenderTargetExtent() {
 
 // Aspect correction is a viewport inside the exact target, never a smaller
 // allocation. Adaptive mode occupies it completely; original mode centers 4:3.
+// SUBVENTANA (pantalla partida de 2 jugadores). Con g_psyx_subview_on el dibujo va a un
+// rectangulo del area de dibujo (fracciones x, y desde arriba, ancho, alto): viewport, recorte, borrados
+// y escala de presentacion se calculan para ese rectangulo. g_psyx_subview_horm: 1 = como la PS1 (mismo
+// campo vertical, se recortan los lados), 0 = el modo de aspecto normal.
+float g_psyx_subview[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+int g_psyx_subview_on = 0;
+int g_psyx_subview_horm = 1;
+static PsyXPresentationViewport PsyX_SubRect(PsyXPresentationViewport v) {
+  if (!g_psyx_subview_on) return v;
+  const int x0 = v.x + (int)(g_psyx_subview[0] * (float)v.w + 0.5f);
+  const int x1 = v.x + (int)((g_psyx_subview[0] + g_psyx_subview[2]) * (float)v.w + 0.5f);
+  const int yt = (int)(g_psyx_subview[1] * (float)v.h + 0.5f);
+  const int yb = (int)((g_psyx_subview[1] + g_psyx_subview[3]) * (float)v.h + 0.5f);
+  PsyXPresentationViewport r;
+  r.x = x0; r.w = std::max(1, x1 - x0);
+  r.y = v.y + (v.h - yb); r.h = std::max(1, yb - yt);   // OpenGL: origen abajo
+  return r;
+}
 static PsyXPresentationViewport PsyX_GetRenderViewport() {
   const PsyXPresentationViewport target = PsyX_GetRenderTargetExtent();
-  return PsyX_CalculatePresentationViewport(target.w, target.h,
-                                            g_cfg_aspectMode);
+  return PsyX_SubRect(PsyX_CalculatePresentationViewport(target.w, target.h,
+                                            g_cfg_aspectMode));
 }
 
 PsyXPresentationScale PsyX_CalculatePresentationScale(int drawableWidth,
@@ -211,6 +236,15 @@ static PsyXPresentationScale PsyX_GetPresentationScale() {
   // color target. Otherwise a 4:3 internal target on a 16:9 display would
   // collapse adaptive presentation back to 4:3.
   const PsyXPresentationViewport viewport = PsyX_GetPresentationViewport();
+  if (g_psyx_subview_on) {   // escala del rectangulo de la subventana
+    const float w = std::max(1.0f, (float)viewport.w * g_psyx_subview[2]), h = std::max(1.0f, (float)viewport.h * g_psyx_subview[3]);
+    if (g_psyx_subview_horm) {   // mismo campo vertical que 4:3; los lados se recortan (o se anaden)
+      PsyXPresentationScale s = {1.0f, 1.0f};
+      s.x = (4.0f / 3.0f) / (w / h);
+      return s;
+    }
+    return PsyX_CalculatePresentationScale((int)w, (int)h, g_cfg_aspectMode);
+  }
   return PsyX_CalculatePresentationScale(viewport.w, viewport.h,
                                          g_cfg_aspectMode);
 }
@@ -249,6 +283,7 @@ static void GR_ResetVRAMDirtyRects() {
   vram_need_update = 1;
 }
 
+static void GR_TileMarkVRAMFwd(int x0, int y0, int x1, int y1);
 static void GR_MarkVRAMDirty(int x, int y, int w, int h) {
   const int x0 = std::max(0, x);
   const int y0 = std::max(0, y);
@@ -256,6 +291,7 @@ static void GR_MarkVRAMDirty(int x, int y, int w, int h) {
   const int y1 = std::min(VRAM_HEIGHT, y + h);
   if (x0 >= x1 || y0 >= y1)
     return;
+  GR_TileMarkVRAMFwd(x0, y0, x1, y1);
 
   for (int texture = 0; texture < 2; ++texture) {
     GrVRAMDirtyRows &dirty = g_vramDirtyRows[texture];
@@ -627,6 +663,7 @@ static void PsyX_ResolveNativeFramebuffer(int preserveDepthStencil = 0) {
 #endif
 }
 
+static int PsyX_PresentCRT(const PsyXPresentationViewport &dst, const PsyXPresentationViewport &src);   // PsyX_crt.inc
 static void PsyX_PresentNativeFramebuffer() {
   if (g_nativeFramebufferWidth <= 0 || g_nativeFramebufferHeight <= 0)
     return;
@@ -641,10 +678,13 @@ static void PsyX_PresentNativeFramebuffer() {
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT);
+  if (!PsyX_PresentCRT(viewport, source))
+  // si la resolucion elegida no es la de la ventana, se amplia suavizando (antes al vecino mas cercano: pixeles de
+  // tamanos distintos y letras rotas a pantalla completa).
   glBlitFramebuffer(source.x, source.y, source.x + source.w,
                     source.y + source.h, viewport.x, viewport.y,
                     viewport.x + viewport.w, viewport.y + viewport.h,
-                    GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                    GL_COLOR_BUFFER_BIT, source.w == viewport.w && source.h == viewport.h ? GL_NEAREST : GL_LINEAR);
 
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   if (scissorEnabled)
@@ -841,6 +881,9 @@ void GR_Shutdown() {
   GR_DestroyTexture(g_vramTexturesDouble[0]);
   GR_DestroyTexture(g_vramTexturesDouble[1]);
   GR_DestroyTexture(g_vramAliasTexture);
+  GR_DestroyTexture(g_vramColorTexture);
+  GR_DestroyTexture(g_aliasColorTexture);
+  GR_DestroyTexture(g_whiteColorTexture);
 
   GR_DestroyTexture(g_whiteTexture);
   GR_DestroyTexture(g_rgLutTexture);
@@ -956,7 +999,10 @@ int GR_ReadVRAMWriteEvents(unsigned long long after_sequence,
   }
   return count;
 }
-static u_char rgLUT[LUT_WIDTH * LUT_HEIGHT * sizeof(u_int)];
+alignas(4) static u_char rgLUT[LUT_WIDTH * LUT_HEIGHT * sizeof(u_int)];
+#if USE_OPENGL
+static void GR_ColorizeUpload(TextureID texture, const unsigned short *src, int stride, int x, int y, int w, int h);
+#endif
 
 void GR_ResetDevice() {
   // Drawable size changes only on window/fullscreen/display events. Keeping
@@ -980,6 +1026,10 @@ typedef struct {
   GLint texLoc;
   GLint lutLoc;
   GLint aliasLoc;
+  GLint vramColorLoc;
+  GLint aliasColorLoc;
+  GLint prepassLoc;
+  GLint tilesLoc;
   GLint appliedTextureFilterMode;
 #endif
 } PSXGPU_Shader;
@@ -1006,10 +1056,11 @@ GLint u_projection3DLoc;
 GLint u_presentationScaleLoc;
 GLint u_texelSizeLoc;
 GLint u_textureBlendModeLoc;
+GLint u_prepassLoc = -1;
 
 #define GPU_SAMPLE_TEXTURE_4BIT_FUNC                                           \
   "   // returns 16 bit colour\n"                                              \
-  "   vec2 samplePSX(vec2 tc) {\n"                                             \
+  "   vec4 samplePSX(vec2 tc) {\n"                                             \
   "       vec2 texel = tc * vec2(0.25, 1.0) + v_page_clut.xy;\n"               \
   "       vec2 comp = PAGE(texel);\n"                                          \
   "       int index = int(fract(tc.x / 4.0 + 0.0001) * 4.0);\n"                \
@@ -1019,26 +1070,24 @@ GLint u_textureBlendModeLoc;
   "       vec2 clut_pos = v_page_clut.zw;\n"                                   \
   "       clut_pos.x += mix(c[0], c[1], mod(float(index), 2.0)) * "            \
   "c_VRAMTexel.x;\n"                                                           \
-  "       return VRAM(clut_pos);\n"                                            \
+  "       return VRAMC(clut_pos);\n"                                           \
   "   }\n"
 
 #define GPU_SAMPLE_TEXTURE_8BIT_FUNC                                           \
   "	// returns 16 bit colour\n"                                                \
-  "	vec2 samplePSX(vec2 tc) {\n"                                               \
+  "	vec4 samplePSX(vec2 tc) {\n"                                               \
   "		vec2 texel = tc * vec2(0.5, 1.0) + v_page_clut.xy;\n"                     \
   "		vec2 comp = PAGE(texel);\n"                                               \
   "		vec2 clut_pos = v_page_clut.zw;\n"                                        \
   "		int index = int(mod(tc.x, 2.0));\n"                                       \
   "		clut_pos.x += _idx2(comp, index) * 255.0 * c_VRAMTexel.x;\n"              \
-  "		vec2 color_rg = VRAM(clut_pos);\n"                                        \
-  "		return VRAM(clut_pos);\n"                                                 \
+  "		return VRAMC(clut_pos);\n"                                                \
   "	}\n"
 
 #define GPU_SAMPLE_TEXTURE_16BIT_FUNC                                          \
-  "	vec2 samplePSX(vec2 tc) {\n"                                               \
+  "	vec4 samplePSX(vec2 tc) {\n"                                               \
   "		vec2 texel = tc + v_page_clut.xy;\n"                                      \
-  "		vec2 color_rg = PAGE(texel);\n"                                           \
-  "		return color_rg;\n"                                                       \
+  "		return PAGEC(texel);\n"                                                   \
   "	}\n"
 
 #if (VRAM_FORMAT == GL_LUMINANCE_ALPHA)
@@ -1051,7 +1100,14 @@ GLint u_textureBlendModeLoc;
   "	vec2 VRAM(vec2 uv) { return texture2D(s_texture, uv).ra; }\n"              \
   "	vec2 PAGE(vec2 texel) { return v_alias_page > 0.5 ? "                      \
   "texture2D(s_aliasTexture, texel * c_AliasTexel).ra : VRAM(texel * "         \
-  "c_VRAMTexel); }\n"
+  "c_VRAMTexel); }\n"                                                         \
+  "	uniform sampler2D s_vramColor;\n"                                          \
+  "	uniform sampler2D s_aliasColor;\n"                                         \
+  "	vec4 VRAMC(vec2 uv) { return texture2D(s_vramColor, uv); }\n"              \
+  "	vec4 PAGEC(vec2 texel) { return v_alias_page > 0.5 ? "                      \
+  "texture2D(s_aliasColor, texel * c_AliasTexel) : VRAMC(texel * "             \
+  "c_VRAMTexel); }\n"                                                         \
+  "	float solidOf(vec4 c) { return float(c.r + c.g + c.b + c.a > 0.0); }\n"
 #else
 
 #define GPU_FETCH_VRAM_FUNC                                                    \
@@ -1062,7 +1118,14 @@ GLint u_textureBlendModeLoc;
   "	vec2 VRAM(vec2 uv) { return texture2D(s_texture, uv).rg; }\n"              \
   "	vec2 PAGE(vec2 texel) { return v_alias_page > 0.5 ? "                      \
   "texture2D(s_aliasTexture, texel * c_AliasTexel).rg : VRAM(texel * "         \
-  "c_VRAMTexel); }\n"
+  "c_VRAMTexel); }\n"                                                         \
+  "	uniform sampler2D s_vramColor;\n"                                          \
+  "	uniform sampler2D s_aliasColor;\n"                                         \
+  "	vec4 VRAMC(vec2 uv) { return texture2D(s_vramColor, uv); }\n"              \
+  "	vec4 PAGEC(vec2 texel) { return v_alias_page > 0.5 ? "                      \
+  "texture2D(s_aliasColor, texel * c_AliasTexel) : VRAMC(texel * "             \
+  "c_VRAMTexel); }\n"                                                         \
+  "	float solidOf(vec4 c) { return float(c.r + c.g + c.b + c.a > 0.0); }\n"
 #endif
 
 #if defined(RENDERER_OGL) || (OGLES_VERSION == 3)
@@ -1191,8 +1254,8 @@ GLint u_textureBlendModeLoc;
 	}
 
 	vec4 decodedPointTextureSample(vec2 P, out float coverage) {
-		vec2 rg = samplePSX(floor(boundedPSX(P) + vec2(0.5)));
-		coverage = float(rg.r + rg.g > 0.0);
+		vec4 rg = samplePSX(floor(boundedPSX(P) + vec2(0.5)));
+		coverage = solidOf(rg);
 		vec4 color = lut(rg);
 		color.w = 1.0 - color.w;
 		return color;
@@ -1361,17 +1424,55 @@ GLint u_textureBlendModeLoc;
 
 #endif
 
+#define GPU_OLD_SAMPLE_4BIT                                           \
+  "   // returns 16 bit colour\n"                                              \
+  "   vec2 samplePSXOld(vec2 tc) {\n"                                             \
+  "       vec2 texel = tc * vec2(0.25, 1.0) + v_page_clut.xy;\n"               \
+  "       vec2 comp = PAGE(texel);\n"                                          \
+  "       int index = int(fract(tc.x / 4.0 + 0.0001) * 4.0);\n"                \
+  "       float v = _idx2(comp, index / 2) * (255.0 / 16.0);\n"                \
+  "       float f = floor(v + 0.001);\n"                                       \
+  "       vec2 c = vec2( (v - f) * 16.0, f );\n"                               \
+  "       vec2 clut_pos = v_page_clut.zw;\n"                                   \
+  "       clut_pos.x += mix(c[0], c[1], mod(float(index), 2.0)) * "            \
+  "c_VRAMTexel.x;\n"                                                           \
+  "       return VRAM(clut_pos);\n"                                            \
+  "   }\n"
+#define GPU_OLD_SAMPLE_8BIT                                           \
+  "	// returns 16 bit colour\n"                                                \
+  "	vec2 samplePSXOld(vec2 tc) {\n"                                               \
+  "		vec2 texel = tc * vec2(0.5, 1.0) + v_page_clut.xy;\n"                     \
+  "		vec2 comp = PAGE(texel);\n"                                               \
+  "		vec2 clut_pos = v_page_clut.zw;\n"                                        \
+  "		int index = int(mod(tc.x, 2.0));\n"                                       \
+  "		clut_pos.x += _idx2(comp, index) * 255.0 * c_VRAMTexel.x;\n"              \
+  "		vec2 color_rg = VRAM(clut_pos);\n"                                        \
+  "		return VRAM(clut_pos);\n"                                                 \
+  "	}\n"
+#define GPU_OLD_SAMPLE_16BIT                                          \
+  "	vec2 samplePSXOld(vec2 tc) {\n"                                               \
+  "		vec2 texel = tc + v_page_clut.xy;\n"                                      \
+  "		vec2 color_rg = PAGE(texel);\n"                                           \
+  "		return color_rg;\n"                                                       \
+  "	}\n"
+#define GPU_COLOR_CHECK \
+  "#ifdef CHECK_COLORCOPY\n" \
+  "	vec4 lutOld(vec2 rg) { return texture2D(s_rgLut, rg - c_LUTTexel * 0.0001); }\n" \
+  "	bool colorMismatch(vec2 P) { vec2 q = floor(boundedPSX(P) + vec2(0.5)); vec2 o = samplePSXOld(q); vec4 n = samplePSX(q); vec4 oc = lutOld(o); float os = float(o.r + o.g > 0.0); if (os != solidOf(n)) return true; return os > 0.0 && any(greaterThan(abs(oc - n), vec4(0.5 / 255.0))); }\n" \
+  "#endif\n"
+
 #define GPU_FRAGMENT_SAMPLE_SHADER(bit)                                        \
   GPU_FETCH_VRAM_FUNC                                                          \
   GPU_ARRAY_FUNC                                                               \
   GPU_SAMPLE_TEXTURE_##bit##BIT_FUNC                                           \
+  GPU_OLD_SAMPLE_##bit##BIT                                                    \
       "	uniform int textureBlendMode;\n"                                       \
       "	uniform sampler2D s_rgLut;\n"                                          \
       "	const vec2 c_LUTTexel = vec2(1.0 / 256.0, 1.0 / 256.0);\n"             \
-      "	vec4 lut(vec2 rg) { return texture2D(s_rgLut, rg - c_LUTTexel * "      \
-      "0.0001); }\n"                                                           \
+      "	vec4 lut(vec4 c) { return c; }\n"                                                           \
       "	vec2 boundedPSX(vec2 P) { return clamp(P, v_texbounds.xy, "            \
       "v_texbounds.zw); }\n"                                                   \
+      GPU_COLOR_CHECK \
       "	vec4 bilinearTextureSample(vec2 P, out float coverage) {\n"            \
       "		// Clamp the coordinate and every footprint tap to this "             \
       "primitive's\n"                                                          \
@@ -1382,15 +1483,14 @@ GLint u_textureBlendModeLoc;
       "		vec2 safeP = boundedPSX(P);\n"                                        \
       "		vec2 pixel = floor(safeP);\n"                                         \
       "		vec2 frac = safeP - pixel;\n"                                         \
-      "		vec2 C11 = samplePSX(boundedPSX(pixel));\n"                           \
-      "		vec2 C21 = samplePSX(boundedPSX(pixel + vec2(1.0, 0.0)));\n"          \
-      "		vec2 C12 = samplePSX(boundedPSX(pixel + vec2(0.0, 1.0)));\n"          \
-      "		vec2 C22 = samplePSX(boundedPSX(pixel + vec2(1.0, 1.0)));\n"          \
+      "		vec4 C11 = samplePSX(boundedPSX(pixel));\n"                           \
+      "		vec4 C21 = samplePSX(boundedPSX(pixel + vec2(1.0, 0.0)));\n"          \
+      "		vec4 C12 = samplePSX(boundedPSX(pixel + vec2(0.0, 1.0)));\n"          \
+      "		vec4 C22 = samplePSX(boundedPSX(pixel + vec2(1.0, 1.0)));\n"          \
       "		vec4 weights = vec4((1.0 - frac.x) * (1.0 - frac.y), frac.x "         \
       "* (1.0 - frac.y), (1.0 - frac.x) * frac.y, frac.x * frac.y);\n"         \
-      "		vec4 solid = vec4(float(C11.r + C11.g > 0.0), float(C21.r + "         \
-      "C21.g > 0.0), float(C12.r + C12.g > 0.0), float(C22.r + C22.g > "       \
-      "0.0));\n"                                                               \
+      "		vec4 solid = vec4(solidOf(C11), solidOf(C21), solidOf(C12), "        \
+      "solidOf(C22));\n"                                                               \
       "		coverage = dot(weights, solid);\n"                                    \
       "		vec4 t = (lut(C11) * weights.x * solid.x + lut(C21) * "               \
       "weights.y * solid.y + lut(C12) * weights.z * solid.z + lut(C22) * "     \
@@ -1399,24 +1499,47 @@ GLint u_textureBlendModeLoc;
       "		return t;\n"                                                          \
       "	}\n"                                                                   \
       "	vec4 pointTextureSample(vec2 P, out float coverage) {\n"               \
-      "		vec2 rg = samplePSX(floor(boundedPSX(P) + vec2(0.5)));\n"             \
-      "		coverage = float(rg.r + rg.g > 0.0);\n"                               \
+      "		vec4 rg = samplePSX(floor(boundedPSX(P) + vec2(0.5)));\n"             \
+      "		coverage = solidOf(rg);\n"                               \
       "		vec4 t = lut(rg);\n"                                                  \
       "		t.w = 1.0 - t.w;\n"                                                   \
       "		return t;\n"                                                          \
       "	}\n" GPU_MINIFICATION_FILTER "	vec4 nearestTextureSample(vec2 P) {\n"  \
-      "		vec2 rg = samplePSX(boundedPSX(P));\n"                                \
-      "		float rgm = rg.x + rg.y;\n"                                           \
+      "		vec4 rg = samplePSX(boundedPSX(P));\n"                                \
+      "		float rgm = solidOf(rg);\n"                                           \
       "		if (rgm == 0.0) { discard; }\n"                                       \
       "		vec4 t = lut(rg);\n"                                                  \
       "		t.w = 1.0 - t.w;\n"                                                   \
       "		return t;\n"                                                          \
       "	}\n"                                                                   \
       "	uniform int textureFilterMode;\n"                                      \
+      "	uniform int u_prepass;\n"                                              \
+      "	uniform sampler2DArray s_tiles;\n"                                     \
       "	void main() {\n"                                                       \
+      "		if (u_prepass == 1) {\n"                                              \
+      "			if (textureFilterMode > 0) { float sc; vec4 sco = pointTextureSample(v_texcoord.xy, sc); if (textureBlendMode == 0 && sc < 0.5) { discard; } }\n" \
+      "			else { vec4 rgx = samplePSX(boundedPSX(v_texcoord.xy)); if (solidOf(rgx) == 0.0) { discard; } }\n" \
+      "			fragColor = vec4(0.0); return;\n"                                  \
+      "		}\n"                                                                  \
+      "		vec2 tdx = dFdx(v_texcoord.xy), tdy = dFdy(v_texcoord.xy);\n"        \
       "		float coverage = 1.0;\n"                                              \
       "		vec4 color;\n"                                                        \
-      "		if (textureFilterMode > 0) {\n"                                       \
+      "		if (textureFilterMode > 0 && v_tile > 0.5 && textureBlendMode == 0) {\n" \
+      "			vec2 tl = (clamp(v_texcoord.xy, v_texbounds.xy, v_texbounds.zw) - v_texbounds.xy + vec2(0.5)) / 64.0;\n" \
+      "			vec4 hw = textureGrad(s_tiles, vec3(tl, v_tile - 1.0), tdx / 64.0, tdy / 64.0);\n" \
+      "			coverage = hw.a;\n"                                                 \
+      "			color = vec4(hw.rgb / max(hw.a, 0.0001), 0.0);\n"                   \
+      "			float sourceCoverage;\n"                                             \
+      "			vec4 sourceColor = pointTextureSample(v_texcoord.xy, sourceCoverage);\n" \
+      "			if (sourceCoverage < 0.5) { discard; }\n"                           \
+      "			color.w = sourceColor.w;\n"                                         \
+      "			float mipConfidence = smoothstep(0.50, 0.75, coverage);\n"          \
+      "			color = mix(sourceColor, color, mipConfidence);\n"                  \
+      "			coverage = 1.0;\n"                                                  \
+      "#ifdef TILE_DEBUG\n"                                                     \
+      "			color = vec4(1.0, 0.0, 0.0, 1.0);\n"                                 \
+      "#endif\n"                                                               \
+      "		} else if (textureFilterMode > 0) {\n"                                \
       "			color = textureFilterMode > 2\n"                                     \
       "				? anisotropicTextureSample(v_texcoord.xy, coverage)\n"            \
       "				: textureFilterMode > 1\n"                                        \
@@ -1438,6 +1561,9 @@ GLint u_textureBlendModeLoc;
       "		} else {\n"                                                           \
       "			color = nearestTextureSample(v_texcoord.xy);\n"                      \
       "		}\n"                                                                  \
+      "#ifdef CHECK_COLORCOPY\n"                                                \
+      "		if (colorMismatch(v_texcoord.xy)) { fragColor = vec4(1.0, 0.0, 1.0, 1.0); return; }\n" \
+      "#endif\n"                                                               \
       "		vec4 shaded = dither(color * v_color);\n"                             \
       "		if (textureFilterMode > 0 && textureBlendMode > 0) {\n"               \
       "			shaded.a *= coverage;\n"                                             \
@@ -1453,6 +1579,7 @@ static const char *gpu_shader_common = R"(
 	FLAT varying vec4 v_page_clut;
 	FLAT varying float v_alias_page;
 	FLAT varying vec4 v_texbounds;
+	FLAT varying float v_tile;
 )";
 
 const char *gpu_shader_4 = GPU_FRAGMENT_SAMPLE_SHADER(4);
@@ -1494,6 +1621,7 @@ const char *gpu_shader_32_rgba =
   "precise-UV flag\n"                                                          \
   "	attribute vec4 a_texbounds; // inclusive primitive UV bounds\n"            \
   "	attribute vec4 a_zw;\n"                                                    \
+  "	attribute float a_tile;\n"                                                 \
   "	uniform mat4 Projection;\n"                                                \
   "	uniform mat4 Projection3D;\n"                                              \
   "	uniform vec2 PresentationScale;\n"                                         \
@@ -1503,6 +1631,7 @@ const char *gpu_shader_32_rgba =
   "		v_texcoord.xy = a_precise_uv;\n"                                          \
   "		v_texcoord.xy += a_extra.xy * 0.5;\n"                                     \
   "		v_texbounds = a_texbounds;\n"                                             \
+  "		v_tile = a_tile;\n"                                                       \
   "		v_color = a_color;\n"                                                     \
   "		v_color.xyz *= a_texcoord.z;\n"                                           \
   "		v_alias_page = floor(a_page_clut.x / 1024.0);\n"                          \
@@ -1621,6 +1750,8 @@ ShaderID GR_Shader_Compile(const char *source, int isPsxShader) {
 
   strcat(extra_vs_defines, "#define VERTEX\n");
   strcat(extra_fs_defines, "#define FRAGMENT\n");
+  if (getenv("SF3N_COMPROBAR_COLOR")) strcat(extra_fs_defines, "#define CHECK_COLORCOPY\n");
+  if (getenv("SF3N_TESELAS_ROJO")) strcat(extra_fs_defines, "#define TILE_DEBUG\n");
   if (g_cfg_bilinearFiltering || g_cfg_anisotropicFiltering) {
     strcat(extra_fs_defines, "#define BILINEAR_FILTER\n");
   }
@@ -1678,6 +1809,7 @@ ShaderID GR_Shader_Compile(const char *source, int isPsxShader) {
   glBindAttribLocation(program, a_extra, "a_extra");
   glBindAttribLocation(program, a_texbounds, "a_texbounds");
   glBindAttribLocation(program, a_precise_uv, "a_precise_uv");
+  glBindAttribLocation(program, a_tile, "a_tile");
 
 #if USE_PGXP
   glBindAttribLocation(program, a_zw, "a_zw");
@@ -1796,6 +1928,10 @@ void GR_CompilePSXShader(PSXGPU_Shader *sh, const char *source) {
   sh->texLoc = glGetUniformLocation(sh->shader, "s_texture");
   sh->lutLoc = glGetUniformLocation(sh->shader, "s_rgLut");
   sh->aliasLoc = glGetUniformLocation(sh->shader, "s_aliasTexture");
+  sh->vramColorLoc = glGetUniformLocation(sh->shader, "s_vramColor");
+  sh->aliasColorLoc = glGetUniformLocation(sh->shader, "s_aliasColor");
+  sh->prepassLoc = glGetUniformLocation(sh->shader, "u_prepass");
+  sh->tilesLoc = glGetUniformLocation(sh->shader, "s_tiles");
   sh->appliedTextureFilterMode = -1;
 #if USE_PGXP
   sh->projection3DLoc = glGetUniformLocation(sh->shader, "Projection3D");
@@ -1807,6 +1943,12 @@ void GR_CompilePSXShader(PSXGPU_Shader *sh, const char *source) {
     glUniform1i(sh->lutLoc, 1);
   if (sh->aliasLoc != -1)
     glUniform1i(sh->aliasLoc, 2);
+  if (sh->vramColorLoc != -1)
+    glUniform1i(sh->vramColorLoc, 3);
+  if (sh->aliasColorLoc != -1)
+    glUniform1i(sh->aliasColorLoc, 4);
+  if (sh->tilesLoc != -1)
+    glUniform1i(sh->tilesLoc, 5);
 #endif
 }
 
@@ -2001,6 +2143,32 @@ int GR_InitialisePSX() {
                  VRAM_ALIAS_HEIGHT, 0, VRAM_FORMAT, GL_UNSIGNED_BYTE,
                  g_vramAliasPages);
     glBindTexture(GL_TEXTURE_2D, 0);
+    // v269: copias en color (todo transparente al empezar, como la VRAM a cero)
+    TextureID* targets[2] = {&g_vramColorTexture, &g_aliasColorTexture};
+    const int widths[2] = {VRAM_WIDTH, VRAM_ALIAS_WIDTH}, heights[2] = {VRAM_HEIGHT, VRAM_ALIAS_HEIGHT};
+    for (int t = 0; t < 2; ++t) {
+      glGenTextures(1, targets[t]);
+      glActiveTexture(GL_TEXTURE3 + t);
+      glBindTexture(GL_TEXTURE_2D, *targets[t]);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      std::vector<u_int> zero(size_t(widths[t]) * size_t(heights[t]), ((const u_int *)rgLUT)[0]);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, widths[t], heights[t], 0, GL_RGBA, GL_UNSIGNED_BYTE, zero.data());
+    }
+    {
+      glGenTextures(1, &g_whiteColorTexture);
+      glActiveTexture(GL_TEXTURE3);
+      glBindTexture(GL_TEXTURE_2D, g_whiteColorTexture);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      const u_int w = ((const u_int *)rgLUT)[0xFFFF];
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &w);
+    }
+    glActiveTexture(GL_TEXTURE0);
   }
 
   // gen vertex buffer and index buffer
@@ -2027,6 +2195,7 @@ int GR_InitialisePSX() {
       glEnableVertexAttribArray(a_extra);
       glEnableVertexAttribArray(a_texbounds);
       glEnableVertexAttribArray(a_precise_uv);
+      glEnableVertexAttribArray(a_tile);
 
 #if USE_PGXP
       glVertexAttribPointer(a_position, 2, GL_FLOAT, GL_FALSE,
@@ -2053,6 +2222,8 @@ int GR_InitialisePSX() {
       glVertexAttribPointer(a_precise_uv, 2, GL_FLOAT, GL_FALSE,
                             sizeof(GrVertex),
                             &((GrVertex *)NULL)->precise_u);
+      glVertexAttribPointer(a_tile, 1, GL_FLOAT, GL_FALSE, sizeof(GrVertex),
+                            &((GrVertex *)NULL)->tile);
     }
 
     glBindVertexArray(0);
@@ -2225,6 +2396,7 @@ void GR_SetTexture(TextureID texture, TexFormat texFormat,
     GR_SetShader(g_gpu_shader_4.shader);
     textureFilterModeLoc = g_gpu_shader_4.textureFilterModeLoc;
     u_textureBlendModeLoc = g_gpu_shader_4.textureBlendModeLoc;
+    u_prepassLoc = g_gpu_shader_4.prepassLoc;
     u_projectionLoc = g_gpu_shader_4.projectionLoc;
     u_projection3DLoc = g_gpu_shader_4.projection3DLoc;
     u_presentationScaleLoc = g_gpu_shader_4.presentationScaleLoc;
@@ -2235,6 +2407,7 @@ void GR_SetTexture(TextureID texture, TexFormat texFormat,
     GR_SetShader(g_gpu_shader_8.shader);
     textureFilterModeLoc = g_gpu_shader_8.textureFilterModeLoc;
     u_textureBlendModeLoc = g_gpu_shader_8.textureBlendModeLoc;
+    u_prepassLoc = g_gpu_shader_8.prepassLoc;
     u_projectionLoc = g_gpu_shader_8.projectionLoc;
     u_projection3DLoc = g_gpu_shader_8.projection3DLoc;
     u_presentationScaleLoc = g_gpu_shader_8.presentationScaleLoc;
@@ -2245,6 +2418,7 @@ void GR_SetTexture(TextureID texture, TexFormat texFormat,
     GR_SetShader(g_gpu_shader_16.shader);
     textureFilterModeLoc = g_gpu_shader_16.textureFilterModeLoc;
     u_textureBlendModeLoc = g_gpu_shader_16.textureBlendModeLoc;
+    u_prepassLoc = g_gpu_shader_16.prepassLoc;
     u_projectionLoc = g_gpu_shader_16.projectionLoc;
     u_projection3DLoc = g_gpu_shader_16.projection3DLoc;
     u_presentationScaleLoc = g_gpu_shader_16.presentationScaleLoc;
@@ -2255,6 +2429,7 @@ void GR_SetTexture(TextureID texture, TexFormat texFormat,
     GR_SetShader(g_gpu_shader_32_rgba.shader);
     textureFilterModeLoc = -1;
     u_textureBlendModeLoc = -1;
+    u_prepassLoc = -1;
     u_projectionLoc = g_gpu_shader_32_rgba.projectionLoc;
     u_projection3DLoc = g_gpu_shader_32_rgba.projection3DLoc;
     u_presentationScaleLoc = g_gpu_shader_32_rgba.presentationScaleLoc;
@@ -2276,6 +2451,13 @@ void GR_SetTexture(TextureID texture, TexFormat texFormat,
 
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, g_vramAliasTexture);
+
+    const bool white = texture == g_whiteTexture;
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, white ? g_whiteColorTexture : g_vramColorTexture);
+
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, white ? g_whiteColorTexture : g_aliasColorTexture);
 
     glActiveTexture(GL_TEXTURE0);
     g_lastBoundTexture = texture;
@@ -2483,6 +2665,13 @@ void GR_CopyRGBAFramebufferToVRAM(u_int *src, int x, int y, int w, int h,
 
   if (update_vram)
     GR_MarkVRAMDirty(x, y, w, h);
+#if USE_OPENGL
+  else {
+    GR_ColorizeUpload(g_vramColorTexture, (const unsigned short *)vram + VRAM_WIDTH * y + x, VRAM_WIDTH, x, y, w, h);
+    GR_TileMarkVRAMFwd(x, y, x + w, y + h);
+    g_lastBoundTexture = 0;
+  }
+#endif
 }
 
 void GR_ReadFramebufferDataToVRAM() {
@@ -2517,6 +2706,14 @@ void GR_ReadFramebufferDataToVRAM() {
 }
 
 void GR_SetScissorState(int enable) {
+#if USE_OPENGL
+  if (g_psyx_subview_on) {   // con subventana el recorte nunca se apaga (los borrados no pisan la otra mitad)
+    glEnable(GL_SCISSOR_TEST);
+    if (!enable) { const PsyXPresentationViewport v = PsyX_GetRenderViewport(); glScissor(v.x, v.y, v.w, v.h); }
+    g_PreviousScissorState = enable;
+    return;
+  }
+#endif
   if (g_PreviousScissorState == enable)
     return;
 
@@ -2760,6 +2957,322 @@ void GR_ReadVRAM(unsigned short *dst, int x, int y, int dst_w, int dst_h) {
   }
 }
 
+#if USE_OPENGL
+// v269: valor de 16 bits de la PS1 -> color RGBA8, igual que la tabla rgLUT
+static void GR_ColorizeUpload(TextureID texture, const unsigned short *src,
+                              int stride, int x, int y, int w, int h) {
+  if (w <= 0 || h <= 0 || !texture)
+    return;
+  static std::vector<u_int> tmp;
+  tmp.resize(size_t(w) * size_t(h));
+  const u_int *lut = (const u_int *)rgLUT;
+  for (int row = 0; row < h; ++row) {
+    const unsigned short *in = src + size_t(row) * size_t(stride);
+    u_int *out = tmp.data() + size_t(row) * size_t(w);
+    for (int col = 0; col < w; ++col)
+      out[col] = lut[in[col]];
+  }
+  glActiveTexture(GL_TEXTURE3);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
+                  tmp.data());
+  glBindTexture(GL_TEXTURE_2D, g_vramColorTexture);
+  glActiveTexture(GL_TEXTURE0);
+}
+#endif
+
+
+// ---------------------------------------------------------------------------
+// SF3 v272: CACHE DE TESELAS. Cada rectangulo de textura que usa un poligono
+// opaco de las salas (pagina + paleta + limites) se descodifica una vez a
+// color (RGBA premultiplicado por "hay texel", alfa = cobertura) en una capa
+// de 64x64 de una textura de capas, con sus mipmaps. Fuera del rectangulo se
+// repiten los bordes, asi que la tarjeta grafica filtra (trilineal y
+// anisotropico de verdad) exactamente como si la textura se acabara en el
+// borde del poligono, igual que el filtro manual de antes, sin mezclar con
+// texturas vecinas. Una lectura por pixel en vez de decenas.
+// ---------------------------------------------------------------------------
+#if USE_OPENGL
+#ifndef GL_TEXTURE_2D_ARRAY
+#define GL_TEXTURE_2D_ARRAY 0x8C1A
+#endif
+#ifndef GL_MAX_ARRAY_TEXTURE_LAYERS
+#define GL_MAX_ARRAY_TEXTURE_LAYERS 0x88FF
+#endif
+static const int kTileSize = 64, kTileLevels = 7;
+static GLuint g_tileTexture = 0;
+static int g_tileLayers = 0;
+static int g_tilesOn = -1;
+static unsigned long long g_tileEpoch = 1, g_tileFrame = 1;
+static const int kTBW = 16, kTBH = 4;  // bloques de 16 palabras x 4 filas
+static unsigned long long g_vramBlockEpoch[VRAM_HEIGHT / kTBH][VRAM_WIDTH / kTBW];
+static unsigned long long g_clutEpoch[VRAM_HEIGHT][VRAM_WIDTH / 16];  // paletas: fila exacta, 16 palabras
+static unsigned long long g_aliasPageEpoch[VRAM_ALIAS_PAGE_COUNT + 2];
+struct GrTileKey {
+  unsigned long long a, b;
+  bool operator==(const GrTileKey &o) const { return a == o.a && b == o.b; }
+};
+struct GrTileKeyHash {
+  size_t operator()(const GrTileKey &k) const {
+    unsigned long long x = k.a * 0x9e3779b97f4a7c15ull ^ (k.b + 0x632be59bd9b4e019ull + (k.a << 6));
+    x ^= x >> 31; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 29;
+    return size_t(x);
+  }
+};
+struct GrTile {
+  GrTileKey key{};
+  unsigned long long decoded = 0, lastUsed = 0, checked = 0;
+  int alias = -1;            // pagina alias (o -1 = VRAM)
+  int bx0 = 0, by0 = 0, bx1 = -1, by1 = -1;  // bloques 64x64 de la VRAM que lee (texeles)
+  int cbx0 = 0, cbx1 = -1, cby = 0;          // paleta: fila y columnas de 16 palabras
+  bool used = false;
+};
+static std::vector<GrTile> g_tiles;
+static std::unordered_map<GrTileKey, int, GrTileKeyHash> g_tileMap;
+static std::vector<int> g_tileFree;
+
+static void GR_TileMarkVRAM(int x0, int y0, int x1, int y1) {  // x1,y1 exclusivos
+  if (x0 >= x1 || y0 >= y1) return;
+  const unsigned long long e = ++g_tileEpoch;
+  x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(VRAM_WIDTH, x1); y1 = std::min(VRAM_HEIGHT, y1);
+  for (int by = y0 / kTBH; by <= (y1 - 1) / kTBH; ++by)
+    for (int bx = x0 / kTBW; bx <= (x1 - 1) / kTBW; ++bx)
+      g_vramBlockEpoch[by][bx] = e;
+  for (int y = y0; y < y1; ++y)
+    for (int cx = x0 / 16; cx <= (x1 - 1) / 16; ++cx)
+      g_clutEpoch[y][cx] = e;
+}
+static void GR_TileMarkVRAMFwd(int x0, int y0, int x1, int y1) { GR_TileMarkVRAM(x0, y0, x1, y1); }
+static void GR_TileMarkAlias(int page) {
+  if (page >= 0 && page < VRAM_ALIAS_PAGE_COUNT + 2) g_aliasPageEpoch[page] = ++g_tileEpoch;
+}
+
+static void GR_TileCreateFwd(void);
+int GR_TilesEnabled(void) {
+  if (g_tilesOn < 0) {
+    const char *e = getenv("SF3N_TESELAS");
+    g_tilesOn = e ? atoi(e) : 1;
+  }
+  if (g_tilesOn > 0 && !g_tileTexture) GR_TileCreateFwd();
+  return g_tilesOn > 0 && g_tileTexture != 0;
+}
+
+static double g_tileMsCreate = 0, g_tileMsDecode = 0; static int g_tileDecN = 0;   // tiempos del cuadro (cuadros lentos)
+static double GR_TileNowMs() { LARGE_INTEGER c, fq; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&fq); return double(c.QuadPart) * 1000.0 / double(fq.QuadPart); }
+void GR_TileFrameMs(double out[3]) { out[0] = g_tileMsCreate; out[1] = g_tileMsDecode; out[2] = g_tileDecN; }
+static void GR_TileCreateImpl(void);
+static void GR_TileCreate(void) { const double t0 = GR_TileNowMs(); GR_TileCreateImpl(); g_tileMsCreate += GR_TileNowMs() - t0; }
+static void GR_TileCreateImpl(void) {
+  if (g_tileTexture) return;
+  if (g_tilesOn == 0) return;
+  GLint maxLayers = 256;
+  glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &maxLayers);
+  g_tileLayers = std::min(2048, (int)maxLayers);
+  if (g_tileLayers < 64) { g_tilesOn = 0; return; }
+  glGenTextures(1, &g_tileTexture);
+  glActiveTexture(GL_TEXTURE5);
+  glBindTexture(GL_TEXTURE_2D_ARRAY, g_tileTexture);
+  for (int l = 0; l < kTileLevels; ++l)
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, l, GL_RGBA8, kTileSize >> l, kTileSize >> l, g_tileLayers, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, kTileLevels - 1);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, g_cfg_trilinearFiltering ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  if (g_cfg_anisotropicFiltering && g_maxTextureAnisotropy > 1.0f)
+    glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(16.0f, g_maxTextureAnisotropy));
+  glActiveTexture(GL_TEXTURE0);
+  g_tiles.assign(size_t(g_tileLayers), GrTile{});
+  g_tileFree.clear();
+  for (int i = g_tileLayers - 1; i >= 0; --i) g_tileFree.push_back(i);
+  g_tileMap.clear();
+  g_tileMap.reserve(size_t(g_tileLayers) * 2);
+  if (GLenum err = glGetError()) { eprintwarn("teselas: error GL %x, desactivadas\n", err); glDeleteTextures(1, &g_tileTexture); g_tileTexture = 0; g_tilesOn = 0; }
+}
+
+static int g_tileStatUsed = 0, g_tileStatNew = 0, g_tileStatRedo = 0, g_tileStatFail = 0;
+static int g_tileDecodesLeft = 96;  // descodificaciones por cuadro (el resto, con el filtro de antes ese cuadro)
+static long long g_tileSum[4] = {0, 0, 0, 0}; static int g_tileSumN = 0;
+void GR_TileStats(double out[4]) {
+  for (int i = 0; i < 4; ++i) { out[i] = g_tileSumN ? double(g_tileSum[i]) / g_tileSumN : 0.0; g_tileSum[i] = 0; }
+  g_tileSumN = 0;
+}
+void GR_TileFrame(void) {
+  if (static const bool lg = getenv("SF3N_TESELAS_STATS") != nullptr; lg) {
+    static FILE *f = fopen("teselas_stats.txt", "w");
+    if (f && g_tileFrame % 30 == 0) { fprintf(f, "cuadro %llu usadas %d nuevas %d redescodificadas %d sin sitio %d libres %zu\n", g_tileFrame, g_tileStatUsed, g_tileStatNew, g_tileStatRedo, g_tileStatFail, g_tileFree.size()); fflush(f); }
+  }
+  g_tileSum[0] += g_tileStatUsed; g_tileSum[1] += g_tileStatNew; g_tileSum[2] += g_tileStatRedo; g_tileSum[3] += g_tileStatFail; ++g_tileSumN;
+  g_tileStatUsed = g_tileStatNew = g_tileStatRedo = g_tileStatFail = 0;
+  g_tileDecodesLeft = 96;
+  g_tileMsCreate = g_tileMsDecode = 0; g_tileDecN = 0;
+  ++g_tileFrame;
+}
+static void GR_TileCreateFwd(void) { GR_TileCreate(); }
+
+static bool GR_TileValid(const GrTile &t) {
+  if (t.alias >= 0) { if (g_aliasPageEpoch[t.alias] >= t.decoded) return false; }
+  else
+    for (int by = t.by0; by <= t.by1; ++by)
+      for (int bx = t.bx0; bx <= t.bx1; ++bx)
+        if (g_vramBlockEpoch[by][bx] >= t.decoded) return false;
+  for (int bx = t.cbx0; bx <= t.cbx1; ++bx)
+    if (g_clutEpoch[t.cby][bx] >= t.decoded) return false;
+  return true;
+}
+
+// texel (u,v) de la tesela -> valor de 16 bits ya pasado por la paleta
+static void GR_TileDecodeImpl(GrTile &t, int layer, int fmt, int page, int clut, int umin, int vmin, int umax, int vmax);
+static void GR_TileDecode(GrTile &t, int layer, int fmt, int page, int clut, int umin, int vmin, int umax, int vmax) {
+  const double t0 = GR_TileNowMs(); GR_TileDecodeImpl(t, layer, fmt, page, clut, umin, vmin, umax, vmax); g_tileMsDecode += GR_TileNowMs() - t0; ++g_tileDecN;
+}
+static void GR_TileDecodeImpl(GrTile &t, int layer, int fmt, int page, int clut, int umin, int vmin, int umax, int vmax) {
+  const int aliasPage = page / 1024;
+  const int nativePage = page % 32;
+  const int aliasIndex = std::max(aliasPage - 1, 0) + 63 * (page % 2);
+  const unsigned short *src = aliasPage > 0 ? g_vramAliasPages : vram;
+  const int srcW = aliasPage > 0 ? VRAM_ALIAS_WIDTH : VRAM_WIDTH;
+  const int px = aliasPage > 0 ? (aliasIndex % 16) * 64 : (nativePage % 16) * 64;
+  const int py = aliasPage > 0 ? (aliasIndex / 16) * 256 : (nativePage / 16) * 256;
+  const int cx = (clut & 63) * 16, cy = (clut >> 6) & 511;
+  const u_int *lut = (const u_int *)rgLUT;
+  const int w = umax - umin + 1, h = vmax - vmin + 1;
+  // nivel 0 en flotante premultiplicado (r,g,b,stp ignorado, a = hay texel)
+  static float lv[kTileSize * kTileSize * 4];
+  auto texel = [&](int u, int v) -> unsigned {
+    const int yy = py + v;
+    if (fmt == TF_4_BIT) {
+      const unsigned short word = src[yy * srcW + px + u / 4];
+      const int idx = (word >> ((u & 3) * 4)) & 15;
+      return vram[cy * VRAM_WIDTH + ((cx + idx) & (VRAM_WIDTH - 1))];
+    }
+    if (fmt == TF_8_BIT) {
+      const unsigned short word = src[yy * srcW + px + u / 2];
+      const int idx = (word >> ((u & 1) * 8)) & 255;
+      return vram[cy * VRAM_WIDTH + ((cx + idx) & (VRAM_WIDTH - 1))];
+    }
+    return src[yy * srcW + ((px + u) & (srcW - 1))];
+  };
+  for (int y = 0; y < kTileSize; ++y) {
+    const int v = vmin + std::min(y, h - 1);
+    for (int x = 0; x < kTileSize; ++x) {
+      const int u = umin + std::min(x, w - 1);
+      const unsigned value = texel(u, v) & 0xffff;
+      float *o = lv + (y * kTileSize + x) * 4;
+      if (value == 0) { o[0] = o[1] = o[2] = o[3] = 0.0f; continue; }
+      const u_int c = lut[value];
+      o[0] = float(c & 255); o[1] = float((c >> 8) & 255); o[2] = float((c >> 16) & 255); o[3] = 255.0f;
+    }
+  }
+  // todos los niveles en un bufer de subida (PBO): glTexSubImage directo sobre una textura que la tarjeta esta usando la
+  // esperaba (0,5-5 ms por tesela). SF3N_TESELAS_DIRECTO = antes.
+  static const bool directo = getenv("SF3N_TESELAS_DIRECTO") != nullptr;
+  static unsigned char todo[kTileSize * kTileSize * 4 * 4 / 3 + 64];
+  static GLuint pbo = 0; size_t en[kTileLevels] = {}, tot = 0;
+  if (!directo && !pbo) glGenBuffers(1, &pbo);
+  static float nxt[kTileSize * kTileSize * 4];
+  glActiveTexture(GL_TEXTURE5);
+  glBindTexture(GL_TEXTURE_2D_ARRAY, g_tileTexture);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  float *cur = lv;
+  for (int l = 0, sz = kTileSize; l < kTileLevels; ++l, sz >>= 1) {
+    unsigned char *out = todo + tot; en[l] = tot; tot += size_t(sz) * sz * 4;
+    for (int i = 0; i < sz * sz * 4; ++i) out[i] = (unsigned char)int(std::min(255.0f, cur[i] + 0.5f));
+    if (directo) glTexSubImage3D(GL_TEXTURE_2D_ARRAY, l, 0, 0, layer, sz, sz, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    if (l + 1 < kTileLevels) {
+      const int ns = sz / 2;
+      float *dst = (cur == lv) ? nxt : lv;
+      for (int y = 0; y < ns; ++y)
+        for (int x = 0; x < ns; ++x)
+          for (int c = 0; c < 4; ++c)
+            dst[(y * ns + x) * 4 + c] = 0.25f * (cur[((2 * y) * sz + 2 * x) * 4 + c] + cur[((2 * y) * sz + 2 * x + 1) * 4 + c] +
+                                                 cur[((2 * y + 1) * sz + 2 * x) * 4 + c] + cur[((2 * y + 1) * sz + 2 * x + 1) * 4 + c]);
+      cur = dst;
+    }
+  }
+  if (!directo) {
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, GLsizeiptr(tot), todo, GL_STREAM_DRAW);
+    for (int l = 0, sz = kTileSize; l < kTileLevels; ++l, sz >>= 1)
+      glTexSubImage3D(GL_TEXTURE_2D_ARRAY, l, 0, 0, layer, sz, sz, 1, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)en[l]);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  }
+  glActiveTexture(GL_TEXTURE0);
+  // lo que lee, para saber cuando hay que volver a descodificarla
+  t.alias = aliasPage > 0 ? aliasIndex : -1;
+  const int wordsW = fmt == TF_4_BIT ? 4 : fmt == TF_8_BIT ? 2 : 1;
+  t.bx0 = (px + umin / wordsW) / kTBW; t.bx1 = std::min(VRAM_WIDTH - 1, px + umax / wordsW) / kTBW;
+  t.by0 = (py + vmin) / kTBH; t.by1 = std::min(VRAM_HEIGHT - 1, py + vmax) / kTBH;
+  if (fmt == TF_16_BIT) { t.cbx0 = 0; t.cbx1 = -1; }
+  else { t.cby = cy; t.cbx0 = cx / 16; t.cbx1 = std::min(VRAM_WIDTH - 1, cx + (fmt == TF_4_BIT ? 15 : 255)) / 16; }
+  t.decoded = ++g_tileEpoch;
+}
+
+// presupuesto de TIEMPO por cuadro para descodificar teselas (antes solo 96 por cuadro: ~25 ms en el primer
+// cuadro de cada escena en una Iris Xe). Al pasarse, esas caras usan ese cuadro el filtro de antes y la tesela se hace en
+// los cuadros siguientes. SF3N_TESELAS_MS (3 por defecto; siempre se hacen al menos 3 por cuadro).
+static bool GR_TileBudgetOut() {
+  static const double ms = [] { const char *e = getenv("SF3N_TESELAS_MS"); return e ? atof(e) : 3.0; }();
+  return g_tileDecodesLeft <= 0 || (g_tileDecN >= 3 && g_tileMsDecode >= ms);
+}
+void GR_TileWarm(void) { GR_TilesEnabled(); }   // crear la textura de teselas al arrancar (22 ms) y no en el primer cuadro de juego
+float GR_TileLayer(int fmt, int page, int clut, int umin, int vmin, int umax, int vmax) {
+  if (!g_tileTexture) { GR_TileCreate(); if (!g_tileTexture) return 0.0f; }
+  if (fmt != TF_4_BIT && fmt != TF_8_BIT && fmt != TF_16_BIT) return 0.0f;
+  if (umax < umin || vmax < vmin || umax - umin >= kTileSize || vmax - vmin >= kTileSize) return 0.0f;
+  if (page / 1024 > VRAM_ALIAS_PAGE_COUNT) return 0.0f;
+  const GrTileKey key{(unsigned long long)(unsigned)page << 32 | (unsigned)clut << 8 | (unsigned)fmt,
+                      (unsigned long long)umin | (unsigned long long)vmin << 8 | (unsigned long long)umax << 16 | (unsigned long long)vmax << 24};
+  auto it = g_tileMap.find(key);
+  int layer;
+  if (it != g_tileMap.end()) {
+    layer = it->second;
+    GrTile &t = g_tiles[size_t(layer)];
+    if (t.checked != g_tileFrame) {
+      t.checked = g_tileFrame; ++g_tileStatUsed;
+      if (!GR_TileValid(t)) {
+        if (GR_TileBudgetOut()) { t.checked = 0; ++g_tileStatFail; return 0.0f; }
+        --g_tileDecodesLeft; ++g_tileStatRedo; GR_TileDecode(t, layer, fmt, page, clut, umin, vmin, umax, vmax);
+      }
+    }
+    t.lastUsed = g_tileFrame;
+    return float(layer + 1);
+  }
+  if (GR_TileBudgetOut()) { ++g_tileStatFail; return 0.0f; }
+  if (g_tileFree.empty()) {
+    // se liberan de una vez las no usadas en los ultimos cuadros (una sola pasada)
+    static unsigned long long lastSweep = 0;
+    if (lastSweep == g_tileFrame) { ++g_tileStatFail; return 0.0f; }
+    lastSweep = g_tileFrame;
+    for (unsigned long long age : {600ull, 120ull, 8ull, 1ull}) {
+      for (int i = 0; i < g_tileLayers; ++i)
+        if (g_tiles[size_t(i)].used && g_tiles[size_t(i)].lastUsed + age <= g_tileFrame) {
+          g_tileMap.erase(g_tiles[size_t(i)].key); g_tiles[size_t(i)].used = false; g_tileFree.push_back(i);
+        }
+      if (g_tileFree.size() >= size_t(g_tileLayers / 8)) break;
+    }
+    if (g_tileFree.empty()) { ++g_tileStatFail; return 0.0f; }  // todas en uso en este cuadro: filtro de antes
+  }
+  --g_tileDecodesLeft;
+  layer = g_tileFree.back(); g_tileFree.pop_back();
+  GrTile &t = g_tiles[size_t(layer)];
+  t = GrTile{}; t.key = key; t.used = true; t.checked = g_tileFrame; t.lastUsed = g_tileFrame; ++g_tileStatNew; ++g_tileStatUsed;
+  GR_TileDecode(t, layer, fmt, page, clut, umin, vmin, umax, vmax);
+  g_tileMap.emplace(key, layer);
+  return float(layer + 1);
+}
+#else
+float GR_TileLayer(int, int, int, int, int, int, int) { return 0.0f; }
+void GR_TileFrame(void) {}
+void GR_TileFrameMs(double out[3]) { out[0] = out[1] = out[2] = 0; }
+void GR_TileWarm(void) {}
+void GR_TileStats(double out[4]) { for (int i = 0; i < 4; ++i) out[i] = 0; }
+int GR_TilesEnabled(void) { return 0; }
+#endif
+
 void GR_UploadVRAMAliasPage(int page, const unsigned short *src) {
   if (page < 0 || page >= VRAM_ALIAS_PAGE_COUNT || src == NULL)
     return;
@@ -2778,6 +3291,11 @@ void GR_UploadVRAMAliasPage(int page, const unsigned short *src) {
   glBindTexture(GL_TEXTURE_2D, g_vramAliasTexture);
   glTexSubImage2D(GL_TEXTURE_2D, 0, pageX, pageY, 64, 256, VRAM_FORMAT,
                   GL_UNSIGNED_BYTE, upload);
+  glActiveTexture(GL_TEXTURE0);
+  GR_ColorizeUpload(g_aliasColorTexture, upload, 64, pageX, pageY, 64, 256);
+  GR_TileMarkAlias(page);
+  glActiveTexture(GL_TEXTURE4);
+  glBindTexture(GL_TEXTURE_2D, g_aliasColorTexture);
   glActiveTexture(GL_TEXTURE0);
   g_lastBoundTexture = 0;
 #endif
@@ -2836,6 +3354,12 @@ void GR_UpdateVRAM() {
     glTexSubImage2D(GL_TEXTURE_2D, 0, x0, firstRow, x1 - x0, rowCount,
                     VRAM_FORMAT, GL_UNSIGNED_BYTE,
                     vram + firstRow * VRAM_WIDTH + x0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    GR_ColorizeUpload(g_vramColorTexture, vram + firstRow * VRAM_WIDTH + x0,
+                      VRAM_WIDTH, x0, firstRow, x1 - x0, rowCount);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_vramTexture);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, VRAM_WIDTH);
     for (int clearRow = firstRow; clearRow <= row; ++clearRow) {
       dirty.x0[clearRow] = 0;
       dirty.x1[clearRow] = 0;
@@ -2848,6 +3372,9 @@ void GR_UpdateVRAM() {
   // there; desktop and ES3 use the batched dirty path above.
   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, VRAM_WIDTH, VRAM_HEIGHT, VRAM_FORMAT,
                   GL_UNSIGNED_BYTE, vram);
+  GR_ColorizeUpload(g_vramColorTexture, vram, VRAM_WIDTH, 0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, g_vramTexture);
   for (int row = 0; row < VRAM_HEIGHT; ++row) {
     dirty.x0[row] = 0;
     dirty.x1[row] = 0;
@@ -2862,10 +3389,16 @@ void GR_UpdateVRAM() {
 
 extern "C" void (*g_psyx_before_swap)(void);
 void (*g_psyx_before_swap)(void) = nullptr;
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+extern "C" void PsyX_ScreenshotIfPending(void);  // v263 (F12, PsyX_main.cpp)
+#endif
 void GR_SwapWindow() {
 #if defined(RENDERER_OGL) || defined(RENDERER_OGLES)
   PsyX_PresentNativeFramebuffer();
   if (g_psyx_before_swap) g_psyx_before_swap();
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+  PsyX_ScreenshotIfPending();
+#endif
   SDL_GL_SwapWindow(g_window);
 #endif
 
@@ -2896,6 +3429,58 @@ void GR_SetDepthState(int testEnable, int writeEnable) {
     g_PreviousDepthWrite = appliedWrite;
     glDepthMask(appliedWrite ? GL_TRUE : GL_FALSE);
   }
+#endif
+}
+
+// SF3 v270: pasada previa de profundidad para las salas (ver DrawAllSplits).
+void GR_PrepassMode(int pass) {
+#if USE_OPENGL
+  if (pass == 1) {
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glStencilMask(0x00);
+  } else {
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glStencilMask(0xFF);
+    const PSXGPU_Shader *all[3] = {&g_gpu_shader_4, &g_gpu_shader_8, &g_gpu_shader_16};
+    for (int i = 0; i < 3; ++i)
+      if (all[i]->prepassLoc != -1) { glUseProgram(all[i]->shader); glUniform1i(all[i]->prepassLoc, 0); }
+    glUseProgram(g_PreviousShader);
+  }
+#endif
+}
+void GR_SetPrepassUniform(void) {
+#if USE_OPENGL
+  if (u_prepassLoc != -1) glUniform1i(u_prepassLoc, 1);
+#endif
+}
+// pasada de color: solo el primer fragmento a la profundidad final (como GREATER)
+void GR_EqualDepthState(int on) {
+#if USE_OPENGL
+  if (on) {
+    if (g_PreviousDepthMode != 1) { glEnable(GL_DEPTH_TEST); g_PreviousDepthMode = 1; }
+    glDepthFunc(GL_EQUAL);
+    glDepthMask(GL_FALSE);
+    glStencilFunc(GL_EQUAL, 0x00, 0x05);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INVERT);  // marca el bit 0x04: los siguientes ya no pasan
+    glStencilMask(0x04);
+  } else {
+    glStencilMask(0xFF);
+  }
+  g_PreviousDepthFunc = -1;
+  g_PreviousDepthWrite = -1;
+  g_PreviousStencilMode = -1;
+#endif
+}
+void GR_PrepassClearGate(void) {
+#if USE_OPENGL
+  GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
+  if (sc) glDisable(GL_SCISSOR_TEST);
+  glStencilMask(0x04);
+  glClearStencil(0);
+  glClear(GL_STENCIL_BUFFER_BIT);
+  glStencilMask(0xFF);
+  if (sc) glEnable(GL_SCISSOR_TEST);
+  g_PreviousStencilMode = -1;
 #endif
 }
 
@@ -3102,3 +3687,20 @@ void GR_PopDebugLabel() {
   glPopDebugGroup();
 #endif
 }
+
+// enciende/apaga la subventana (pantalla partida) y aplica ya viewport y recorte.
+void PsyX_SetSubView(int on, float x, float y, float w, float h, int horMinus) {
+  g_psyx_subview[0] = x; g_psyx_subview[1] = y; g_psyx_subview[2] = w; g_psyx_subview[3] = h;
+  g_psyx_subview_horm = horMinus;
+#if USE_OPENGL
+  if (!on && g_psyx_subview_on) { g_psyx_subview_on = 0; glDisable(GL_SCISSOR_TEST); g_PreviousScissorState = 0; }
+  g_psyx_subview_on = on;
+  const PsyXPresentationViewport v = PsyX_GetRenderViewport();
+  GR_SetViewPort(v.x, v.y, v.w, v.h);
+  if (on) { glEnable(GL_SCISSOR_TEST); glScissor(v.x, v.y, v.w, v.h); g_PreviousScissorState = 0; }
+#else
+  g_psyx_subview_on = on;
+#endif
+}
+
+#include "PsyX_crt.inc"

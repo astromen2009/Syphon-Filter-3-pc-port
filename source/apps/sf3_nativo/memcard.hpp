@@ -114,7 +114,7 @@ class MemCard {
       put32(e, chain.size() == 1 ? 0x51 : state);
       put32(e + 4, i == 0 ? std::uint32_t(blocks) * kBlock : 0);
       put16(e + 8, i + 1 < chain.size() ? std::uint16_t(chain[i + 1] - 1) : 0xffff);
-      if (i == 0) std::memcpy(e + 0x0a, name.data(), name.size());
+      if (i == 0) std::memcpy(e + 0x0a, name.data(), std::min<std::size_t>(name.size(), 20));
       fixChecksum(chain[i]);
       std::memset(data_.data() + std::size_t(chain[i]) * kBlock, 0, kBlock);
     }

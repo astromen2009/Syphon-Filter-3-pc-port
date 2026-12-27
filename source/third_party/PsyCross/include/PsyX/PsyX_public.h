@@ -102,6 +102,7 @@ extern "C"
 	extern int g_cfg_trilinearFiltering;
 	extern int g_cfg_anisotropicFiltering;
 	extern int g_cfg_smaa;
+extern int g_cfg_crt;	// filtro CRT: 0 no, 1 lineas, 2 televisor
 	extern int g_cfg_volumetricEffects;
 	extern int g_cfg_pgxpTextureCorrection;
 	extern int g_cfg_msaaSamples;
@@ -138,7 +139,8 @@ extern "C"
 	/* Preserves the authored 4:3 pixel aspect: Hor+ for wide adaptive outputs,
  *
 	 * Vert+ for narrow adaptive outputs, and identity for original mode. */
-	extern PsyXPresentationScale PsyX_CalculatePresentationScale(int drawableWidth,
+	extern void PsyX_SetSubView(int on, float x, float y, float w, float h, int horMinus);   // pantalla partida
+extern PsyXPresentationScale PsyX_CalculatePresentationScale(int drawableWidth,
 																 int drawableHeight,
 																 int aspectMode);
 

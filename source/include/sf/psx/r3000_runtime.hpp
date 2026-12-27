@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <cstdio>
 
 #include "sf/psx/executable.hpp"
 #include "sf/psx/gte_runtime.hpp"
@@ -11,6 +13,8 @@
 #include <vector>
 
 namespace sf::psx {
+extern std::uint32_t* g_cov; extern int g_cov_fase;
+extern std::uint32_t g_traza_fa, g_traza_ret; extern bool g_traza_armada, g_traza_on; extern int g_traza_saltar, g_traza_veces; extern std::FILE* g_traza_f;
 
 enum class R3000StopReason {
     running,
@@ -75,16 +79,32 @@ struct R3000State {
     R3000DelayedLoadState next_load_delay{};
 };
 
+struct R3000PureRun {
+    const std::uint64_t* hook_bits = nullptr;
+    std::uint32_t range_lo = 0, range_hi = 0;
+    bool idle_check = false;
+    std::uint32_t idle_last_pc = 0;
+    std::uint32_t prev_pc = 0;
+    std::uint64_t budget = 0;
+    std::uint64_t executed = 0;
+    std::uint64_t hook_gen = 0;
+    std::uint32_t* idle_pc = nullptr;
+    std::uint32_t* idle_regs = nullptr;
+    int* idle_count = nullptr;
+};
+
 class R3000Runtime final {
 public:
     static constexpr std::size_t ram_size = 2U * 1024U * 1024U;
 
     static constexpr std::uint32_t extra_ram_base = 0x00700000U;
-    static constexpr std::size_t extra_ram_size = 0x70000U;
+    static constexpr std::size_t extra_ram_size = 0xA0000U;
 
     static constexpr std::uint32_t arms_ram_base = 0x00600000U;
     static constexpr std::size_t arms_ram_size = 0x100000U;
     static constexpr std::uint32_t ramIndex(std::uint32_t physical) noexcept {
+
+        if (physical < std::uint32_t(ram_size)) return physical;
         return (physical - extra_ram_base) < extra_ram_size ? std::uint32_t(ram_size) + (physical - extra_ram_base)
              : (physical - arms_ram_base) < arms_ram_size ? std::uint32_t(ram_size + extra_ram_size) + (physical - arms_ram_base)
              : (physical & std::uint32_t(ram_size - 1U));
@@ -125,6 +145,8 @@ public:
     }
 
     [[nodiscard]] R3000RunResult step() noexcept;
+    void runPure(R3000PureRun& run) noexcept;
+    bool jitCompile(std::uint32_t pc, const R3000PureRun& run) noexcept;
     [[nodiscard]] R3000RunResult call(
         std::uint32_t address,
         std::span<const std::uint32_t> arguments = {},
@@ -149,8 +171,9 @@ public:
     [[nodiscard]] std::span<std::byte> armsRam() noexcept { return std::span<std::byte>(ram_).subspan(ram_size + extra_ram_size, arms_ram_size); }
     [[nodiscard]] std::span<const std::byte> armsRam() const noexcept { return std::span<const std::byte>(ram_).subspan(ram_size + extra_ram_size, arms_ram_size); }
     bool restoreExtraRam(std::span<const std::byte> bytes) noexcept {
-        if (bytes.size() != extra_ram_size) return false;
+        if (bytes.size() > extra_ram_size) return false;
         std::copy(bytes.begin(), bytes.end(), ram_.begin() + std::ptrdiff_t(ram_size));
+        std::fill(ram_.begin() + std::ptrdiff_t(ram_size + bytes.size()), ram_.begin() + std::ptrdiff_t(ram_size + extra_ram_size), std::byte{0});
         return true;
     }
 

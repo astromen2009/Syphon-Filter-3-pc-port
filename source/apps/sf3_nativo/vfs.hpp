@@ -16,7 +16,8 @@
 #include "pakfs.hpp"
 
 struct VirtualDiscFiles {
-  struct File { std::vector<std::byte> data; std::uint32_t lba = 0; };
+
+  struct File { std::vector<std::byte> data; std::uint32_t lba = 0, hueco = 0; bool activo = true; };
   std::map<std::string, File> files;
   std::uint32_t base = 0, end = 0;
 
@@ -81,15 +82,24 @@ struct VirtualDiscFiles {
     std::uint32_t lba = base;
     for (auto& [k, f] : files) {
       f.lba = lba;
-      lba += std::uint32_t((f.data.size() + 2047) / 2048) + 1;
+      lba += std::max(std::uint32_t((f.data.size() + 2047) / 2048), f.hueco) + 1;
     }
     end = lba;
   }
 
   const File* find(const std::string& path) const {
     auto it = files.find(key(path));
-    return it == files.end() ? nullptr : &it->second;
+    return it == files.end() || !it->second.activo ? nullptr : &it->second;
   }
+
+  void cambia(const std::string& path, std::vector<std::byte> data) {
+    File& f = files[key(path)];
+    const auto n = std::uint32_t((data.size() + 2047) / 2048);
+    if (f.lba == 0 || n > f.hueco) { f.lba = end; f.hueco = n + 128; end += f.hueco + 1; }
+    f.data = std::move(data); f.activo = true;
+  }
+  void quita(const std::string& path) { if (auto it = files.find(key(path)); it != files.end()) it->second.activo = false; }
+  void reserva(const std::string& path, std::uint32_t sectores) { files[key(path)].hueco = sectores; }
 
   bool readData(std::uint32_t lba, std::span<std::byte, 2048> d) const {
     if (lba < base || lba >= end) return false;

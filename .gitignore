@@ -1,0 +1,22 @@
+# build output and what is generated from your own disc
+source/build/
+source/decomp/original/
+source/decomp/c/auto/
+source/decomp/c/manual/rc_8*.c
+__pycache__/
+
+# the game and its data
+*.bin
+!source/data/recursos.bin
+*.cue
+*.pak
+*.sf3s
+*.sf3r
+
+# created by the game
+*.ini
+*_registro.txt
+*.log
+bin/partidas*/
+bin/audios_vs/
+bin/mapas_editor/

@@ -51,6 +51,10 @@ public:
   [[nodiscard]] bool hasDue(std::uint64_t through) const noexcept {
     return state_.event_count != 0U && state_.events[0].deadline <= through;
   }
+
+  [[nodiscard]] std::uint64_t nextDeadline() const noexcept {
+    return state_.events[0].deadline;
+  }
   [[nodiscard]] EventSchedulerState captureState() const noexcept {
     return state_;
   }

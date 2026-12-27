@@ -146,7 +146,10 @@ public:
   }
 
   std::function<void(const std::string&)> on_text;
+  std::function<bool(const std::string&)> quitar;
   std::unordered_map<std::string, std::string> dyn;
+
+  std::uint32_t colocar(sf::psx::R3000Runtime& cpu, const std::string& t) { if (!active_ || sinTocar) return 0; ensureGlyphs(cpu); return place(cpu, t); }
 
   void onPrint(sf::psx::R3000Runtime& cpu) {
     const auto& st = cpu.state();
@@ -157,7 +160,13 @@ public:
       if (!cpu.read8(str + i, c) || c == 0) break;
       s.push_back(char(c));
     }
+    if (sinTocar) { restoreOriginal(cpu); aprende(s); return; }
     if (on_text) on_text(s);
+    if (quitar && quitar(s)) {
+      if (static int nq = 0; log_ && nq < 12 && std::getenv("SF3O_DIAG_QUITAR")) { ++nq; std::uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, s0 = 0, s1 = 0; if (box) { cpu.read32(box, w0); cpu.read32(box + 4, w1); cpu.read32(box + 8, w2); cpu.read32(box + 0xc, w3); }
+        cpu.read32(st.gpr[29] + 0x10, s0); cpu.read32(st.gpr[29] + 0x14, s1);
+        std::fprintf(log_, "TEXTO QUITADO \"%s\" caja %08x [%08x %08x %08x %08x] ra %08x sp %08x a2 %08x a3 %08x s0 %08x s1 %08x pila %08x %08x\n", s.c_str(), box, w0, w1, w2, w3, st.gpr[31], st.gpr[29], st.gpr[6], st.gpr[7], st.gpr[16], st.gpr[17], s0, s1); }
+      cpu.setRegister(5, place(cpu, std::string())); return; }
     bool small = false;
     if (box) { std::uint32_t w = 0; if (cpu.read32(box, w)) small = (w & 0x10) != 0; }
     if (static const bool tl = std::getenv("SF3N_TEXTLOG") != nullptr; tl && log_ && (seen_.insert(s).second || std::getenv("SF3N_TEXTALL"))) {
@@ -167,7 +176,7 @@ public:
     }
     if (std::getenv("SF3N_TEXTRET")) {
       retWatch_ = st.gpr[31]; retStr_ = s.substr(0, 20);
-      std::uint32_t bw = 0, bh = 0, h = 0; if (box) { cpu.read32(box + 0xc, bw); }
+      std::uint32_t bw = 0, h = 0; if (box) { cpu.read32(box + 0xc, bw); }
       if (st.gpr[7]) cpu.read32(st.gpr[7], h);
       if (log_ && retLogs_ < 4000) { std::uint32_t r2 = 0; cpu.read32(st.gpr[29] + 0x34, r2); std::fprintf(log_, "  caja %08x wh %08x a2 %08x a3 %08x *a3 %08x ra2 %08x\n", box, bw, st.gpr[6], st.gpr[7], h, r2); }
     }
@@ -190,7 +199,7 @@ public:
       }
       return;
     }
-    if (small) out = foldAccents(out);
+    if (small && !ru) out = foldAccents(out);
     if (static const int bl = std::getenv("SF3N_LARGOLOG") ? std::atoi(std::getenv("SF3N_LARGOLOG")) : -1; bl >= 0 && log_ && int(s.size()) > bl) {
       auto esc = [&](const std::string& t) { for (unsigned char c : t) { if (c == '\n') std::fputs("\\n", log_); else if (c >= 0x20 && c < 0x7f) std::fputc(c, log_); else std::fprintf(log_, "\\x%02x", c); } };
       std::fprintf(log_, "LARGO EN \""); esc(s); std::fprintf(log_, "\"\nLARGO ES \""); esc(out); std::fprintf(log_, "\"\n");
@@ -207,7 +216,7 @@ public:
   }
 
   void perField(sf::psx::R3000Runtime& cpu) {
-    if (!active_) return;
+    if (!active_ || sinTocar) return;
     for (const auto& t : kMenuPatch) {
       std::uint32_t w = 0;
       (void)cpu.read32(t[0][0], w);
@@ -222,7 +231,7 @@ public:
   }
 
   void onInitPrims(sf::psx::R3000Runtime& cpu) {
-    if (active_ && cpu.state().gpr[4] == kMenuPanel) initPrims(cpu, kMenuSub, kMenuSubN);
+    if (active_ && !sinTocar && cpu.state().gpr[4] == kMenuPanel) initPrims(cpu, kMenuSub, kMenuSubN);
   }
 
   static void initPrims(sf::psx::R3000Runtime& cpu, std::uint32_t a, std::uint32_t n) {
@@ -242,6 +251,7 @@ public:
       std::fprintf(log_, "\"\n");
     }
     if (!active_ || s.empty()) return;
+    if (sinTocar) { aprende(s); return; }
     std::string out;
     if (auto it = dict_.find(s); it != dict_.end()) out = it->second;
     else if (!translateFormat(s, out) && !translatePieces(s, out)) return;
@@ -257,7 +267,7 @@ public:
   }
   void resync(sf::psx::R3000Runtime& cpu) {
 
-    muteHudBufs(cpu);
+    muteHudBufs(cpu); rehacer_ = true;
     placed_.clear(); next_ = kSlots;
     while (next_ < kSlotsEnd) {
       std::string t;
@@ -268,7 +278,109 @@ public:
     }
   }
 
+  bool sinTocar = false;
+  int fuenteX = -1, fuenteY = -1;
+  using Paquetes = std::vector<std::vector<std::uint32_t>>;
+  static std::string claveLetras(const std::string& s) { std::string k; for (unsigned char c : s) if (c > ' ') k.push_back(char(c)); return k; }
+  bool traduccion(const std::string& s, std::string& out) const {
+    if (auto d = dyn.find(s); d != dyn.end()) { out = d->second; return true; }
+    if (auto it = dict_.find(s); it != dict_.end()) { out = it->second; return true; }
+    if (translateFormat(s, out) || translatePieces(s, out)) return true;
+    if (ru && rufont::needsTranslit(s)) { out = rufont::latinToRu(s); return true; }
+    return false;
+  }
+  void aprende(const std::string& s) {
+    if (!active_ || s.empty()) return;
+    if (std::string out; traduccion(s, out)) vsTxt_[claveLetras(s)] = out;
+    if (vsTxt_.size() > 4000) vsTxt_.clear();
+  }
+
+  std::array<std::uint8_t, 3> celda(unsigned char c) const {
+    if (haveGlyphs_) return {glyphs_[c * 3u], glyphs_[c * 3u + 1u], glyphs_[c * 3u + 2u]};
+    return celdaUsa(c);
+  }
+  static std::array<std::uint8_t, 3> celdaUsa(unsigned char c) {
+    static constexpr std::uint8_t T[95][3] = {
+      {0, 0, 0}, {8, 24, 1}, {24, 24, 3}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {24, 24, 1}, {88, 16, 3}, {96, 16, 3}, {0, 0, 0}, {0, 0, 0},
+      {0, 32, 1}, {4, 32, 3}, {28, 16, 1}, {20, 16, 5}, {0, 0, 5}, {8, 0, 5}, {16, 0, 5}, {24, 0, 5}, {0, 8, 5}, {8, 8, 5}, {16, 8, 5}, {24, 8, 5},
+      {0, 16, 5}, {8, 16, 5}, {16, 16, 2}, {66, 16, 2}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 24, 4}, {0, 0, 0}, {56, 16, 6}, {32, 24, 5}, {40, 24, 5},
+      {48, 24, 6}, {56, 24, 4}, {32, 32, 4}, {40, 32, 5}, {48, 32, 5}, {56, 32, 1}, {32, 40, 4}, {40, 40, 5}, {48, 40, 4}, {56, 40, 7}, {32, 48, 6}, {40, 48, 5},
+      {48, 48, 5}, {56, 48, 6}, {32, 56, 5}, {40, 56, 5}, {48, 56, 5}, {56, 56, 5}, {64, 0, 6}, {72, 0, 9}, {88, 0, 6}, {96, 0, 6}, {64, 8, 5}, {0, 0, 0},
+      {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {98, 41, 6}, {0, 0, 0}, {8, 32, 5}, {16, 32, 4}, {24, 32, 4}, {0, 40, 5}, {8, 40, 4}, {16, 40, 4}, {24, 40, 5},
+      {0, 48, 5}, {8, 48, 1}, {16, 48, 4}, {24, 48, 4}, {0, 56, 4}, {8, 56, 6}, {16, 56, 5}, {24, 56, 5}, {32, 0, 4}, {40, 0, 5}, {48, 0, 4}, {56, 0, 4},
+      {32, 8, 5}, {40, 8, 5}, {48, 8, 5}, {56, 8, 8}, {32, 16, 5}, {40, 16, 5}, {48, 16, 4}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}
+    };
+    if (c < 32 || c > 126) return {0, 0, 0};
+    return {T[c - 32][0], T[c - 32][1], T[c - 32][2]};
+  }
+
+  void traduceDibujo(Paquetes& P) {
+    struct Letra { std::size_t i; int x, y; char c; int w; std::uint32_t e1, e3, e4, e5, col, clut; };
+    std::vector<Letra> L; std::uint32_t e1 = 0, e3 = 0, e4 = 0, e5 = 0;
+    if (vsCelda_.empty()) for (int c = 33; c < 127; ++c) if (const auto g = celdaUsa((unsigned char)c); g[2]) vsCelda_.emplace(g[0] | (g[1] << 8), char(c));
+    auto s11 = [](std::uint32_t v) { return int(std::int32_t(v << 21) >> 21); };
+    for (std::size_t i = 0; i < P.size(); ++i) {
+      const auto& pk = P[i]; if (pk.empty()) continue; const auto c = pk[0] >> 24;
+      if (c == 0xe1) { e1 = pk[0]; continue; } if (c == 0xe3) { e3 = pk[0]; continue; } if (c == 0xe4) { e4 = pk[0]; continue; } if (c == 0xe5) { e5 = pk[0]; continue; }
+      if ((c & 0xfcu) != 0x64u || pk.size() < 4 || ((pk[3] >> 16) & 0x1ffu) != 8u || ((e1 >> 7) & 3u) != 1u) continue;
+      const auto it = vsCelda_.find(int(pk[2] & 0xffffu)); const int w = int(pk[3] & 0x3ffu);
+      L.push_back({i, s11(pk[1]), s11(pk[1] >> 16), it == vsCelda_.end() || std::abs(int(celdaUsa((unsigned char)it->second)[2]) - w) > 1 ? '\x01' : it->second, w, e1, e3, e4, e5, pk[0], pk[2] & 0xffff0000u});
+    }
+    if (L.empty()) return;
+    std::stable_sort(L.begin(), L.end(), [](const Letra& a, const Letra& b) { if (a.e5 != b.e5) return a.e5 < b.e5; if (a.e3 != b.e3) return a.e3 < b.e3; if (a.y != b.y) return a.y < b.y; return a.x < b.x; });
+    struct Fila { std::size_t a, b; std::string k; int x0, x1, y; bool hecha = false; };
+    std::vector<Fila> F;
+    for (std::size_t a = 0; a < L.size();) {
+      std::size_t b = a + 1; while (b < L.size() && L[b].e5 == L[a].e5 && L[b].e3 == L[a].e3 && L[b].y == L[a].y && L[b].clut == L[a].clut && L[b].x - (L[b - 1].x + L[b - 1].w) <= 14) ++b;
+      Fila f{a, b, "", L[a].x, L[b - 1].x + L[b - 1].w, L[a].y}; for (std::size_t q = a; q < b; ++q) f.k.push_back(L[q].c); F.push_back(std::move(f)); a = b;
+    }
+    if (vsNorm_.empty()) for (const auto& [en, tx] : dict_) if (en.size() < 200 && en.find('%') == std::string::npos) vsNorm_.emplace(claveLetras(en), tx);
+    auto busca = [&](const std::string& k) -> const std::string* { if (auto it = vsTxt_.find(k); it != vsTxt_.end()) return &it->second; if (auto it = vsNorm_.find(k); it != vsNorm_.end()) return &it->second; return nullptr; };
+    auto ancho = [&](const std::string& t) { int w = 0; for (unsigned char c : t) w += c == ' ' ? 4 : int(celda(c)[2]) + 2; return std::max(0, w - 2); };
+    for (std::size_t f = 0; f < F.size(); ++f) {
+      if (F[f].hecha || F[f].k.find('\x01') != std::string::npos) continue;
+      std::vector<std::size_t> g{f}; std::string k = F[f].k; const std::string* tx = busca(k);
+      for (std::size_t n = f + 1; !tx && n < F.size() && g.size() < 4; ++n) {
+        const auto& A = F[g.back()]; const auto& B = F[n];
+        if (L[B.a].e5 != L[A.a].e5 || L[B.a].e3 != L[A.a].e3 || B.y - A.y > 16) break;
+        if (B.hecha || B.y == A.y || L[B.a].clut != L[A.a].clut || B.x1 < A.x0 || B.x0 > A.x1 || B.k.find('\x01') != std::string::npos) continue;
+        g.push_back(n); k += B.k; tx = busca(k);
+      }
+      if (F[f].k.size() >= 3 && fuenteX < 0) { fuenteX = int(L[F[f].a].e1 & 15u) * 64; fuenteY = int((L[F[f].a].e1 >> 4) & 1u) * 256; }
+      if (static const bool dg = std::getenv("SF3O_DIAG_VSTXT") != nullptr; dg && log_ && seen_.insert("vs:" + F[f].k + (tx ? "=" : "?")).second)
+        std::fprintf(log_, "VSTXT x %d..%d y %d e3 %06x e4 %06x e5 %06x lineas %zu \"%s\" -> %s\n", F[f].x0, F[f].x1, F[f].y, L[F[f].a].e3 & 0xffffffu, L[F[f].a].e4 & 0xffffffu, L[F[f].a].e5 & 0xffffffu, g.size(), k.c_str(), tx ? tx->c_str() : "(igual)");
+      if (!tx) continue;
+      std::vector<std::string> pal; { std::string w; for (char c : *tx + " ") { if (static_cast<unsigned char>(c) <= ' ') { if (!w.empty()) pal.push_back(w); w.clear(); } else w.push_back(c); } }
+      if (pal.empty()) continue;
+      const Letra m = L[F[f].a]; const int ox = s11(m.e5);
+      int x0 = 9999, x1 = -9999; for (auto q : g) { x0 = std::min(x0, F[q].x0); x1 = std::max(x1, F[q].x1); }
+      int a0 = int(m.e3 & 0x3ffu) - ox, a1 = int(m.e4 & 0x3ffu) + 1 - ox; if (a1 - a0 > 300) { const int mm = (a0 + a1) / 2; if (x0 + x1 < 2 * mm) a1 = mm; else a0 = mm; }
+      const int hueco = std::max(60, a1 - a0 - 16);
+      std::vector<std::string> lin; const int paso = g.size() > 1 ? F[g[1]].y - F[g[0]].y : 10;
+      const int maxw = g.size() > 1 ? std::min(hueco, std::max(x1 - x0 + 8, (ancho(*tx) / int(g.size())) + 20)) : hueco;
+      for (const auto& w : pal) { if (lin.empty() || ancho(lin.back() + " " + w) > maxw) lin.push_back(w); else lin.back() += " " + w; }
+      const int medio = (a0 + a1) / 2, c0 = (x0 + x1) / 2; const int lado = std::abs(c0 - medio) <= 10 ? 1 : c0 > medio ? 2 : 0;
+      std::vector<std::size_t> libres; for (auto q : g) { F[q].hecha = true; for (std::size_t z = F[q].a; z < F[q].b; ++z) libres.push_back(L[z].i); }
+      for (auto z : libres) P[z] = {0u};
+      bool cola = false;
+      for (std::size_t l = 0; l < lin.size(); ++l) {
+        const int w = ancho(lin[l]); int x = lado == 1 ? c0 - w / 2 : lado == 2 ? x1 - w : x0;
+        if (a1 > a0) x = std::max(a0 + 4, std::min(x, a1 - 4 - w));
+        const int y = F[f].y + int(l) * paso;
+        for (unsigned char c : lin[l]) {
+          if (c == ' ') { x += 4; continue; }
+          const auto ce = celda(c); if (!ce[2]) continue;
+          std::vector<std::uint32_t> pk{m.col, (std::uint32_t(std::uint16_t(y)) << 16) | std::uint32_t(std::uint16_t(x)), m.clut | (std::uint32_t(ce[1]) << 8) | ce[0], 0x80000u | ce[2]};
+          x += int(ce[2]) + 2;
+          if (!cola) { cola = true; for (std::uint32_t e : {m.e3, m.e4, m.e5, m.e1}) if (e) P.push_back({e}); }
+          P.push_back(std::move(pk));
+        }
+      }
+      }
+  }
+
 private:
+  std::unordered_map<std::string, std::string> vsTxt_, vsNorm_; std::unordered_map<int, char> vsCelda_;
 
   struct Format { std::vector<std::string> parts; std::vector<char> kinds; std::string es; };
   std::vector<Format> formats_;
@@ -393,11 +505,13 @@ private:
     (void)cpu.read32(kGlyph, w0);
     (void)cpu.read32(kStub, t0);
     const std::uint32_t jump = 0x08000000u | ((kStub >> 2) & 0x03ffffffu);
-    if (w0 == jump && t0 == kStubCode[0]) return;
+    if (w0 == jump && t0 == kStubCode[0] && !rehacer_) return;
+    rehacer_ = false;
     for (const auto& p : kPoolPatch) {
       std::uint32_t w = 0;
       (void)cpu.read32(p[0], w);
       if (w == p[1]) (void)cpu.write32(p[0], (w & 0xffff0000u) | p[2]);
+      else if (w == ((p[1] & 0xffff0000u) | p[2])) {}
       else if (log_) std::fprintf(log_, "textos castellano: %08x no esperado (%08x)\n", p[0], w);
     }
     for (std::size_t i = 0; i < kStubCode.size(); ++i) (void)cpu.write32(kStub + std::uint32_t(4 * i), kStubCode[i]);
@@ -466,7 +580,7 @@ private:
   struct File { std::string name; std::vector<std::uint8_t> data; std::uint32_t lba; };
   std::vector<File> files_;
   std::uint32_t retWatch_ = 1; int retLogs_ = 0; std::string retStr_;
-  bool active_ = false, haveGlyphs_ = false;
+  bool active_ = false, haveGlyphs_ = false, rehacer_ = false;
   FILE* log_ = nullptr;
   std::unordered_map<std::string, std::string> dict_;
   std::array<std::uint8_t, 768> glyphs_{};

@@ -8,6 +8,10 @@
 #include <stdexcept>
 
 namespace sf::psx {
+
+void (*g_ll_gpu)(std::uint32_t madr, bool fin) = nullptr;
+
+std::uint32_t (*g_ll_palabra)(std::uint32_t direccion, std::uint32_t valor) = nullptr;
 namespace {
 
 constexpr std::uint32_t interrupt_base = 0x1f801070U;
@@ -203,6 +207,24 @@ bool PsxMachine::completePendingDmaTransfers() noexcept {
   return true;
 }
 
+bool PsxMachine::completePendingDmaChannels(std::uint32_t mask) noexcept {
+  for (std::size_t pass = 0U; pass < DmaController::channel_count; ++pass) {
+    auto completed_any = false;
+    for (std::size_t index = 0U; index < DmaController::channel_count; ++index) {
+      if (((mask >> index) & 1U) == 0U) continue;
+      const auto channel = channelFromIndex(index);
+      const auto token = dma_.scheduledToken(channel);
+      if (token == 0U) continue;
+      if (!scheduler_.cancel(token)) return false;
+      dispatchEvent(MachineEvent{.deadline = scheduler_.now(), .token = token, .payload = 0U, .type = MachineEventType::dma_complete, .index = static_cast<std::uint8_t>(index)});
+      if (dma_.scheduledToken(channel) == token) return false;
+      completed_any = true;
+    }
+    if (!completed_any) return true;
+  }
+  return true;
+}
+
 bool PsxMachine::completeNextPendingCdRomEvent() noexcept {
   const auto command = cdrom_.commandSchedule();
   const auto sector = cdrom_.sectorSchedule();
@@ -293,20 +315,26 @@ PsxMachineState PsxMachine::captureState() const {
   return state;
 }
 
+int g_psx_validate_why = 0;
 bool PsxMachine::validateState(const PsxMachineState &state) const noexcept {
   EventScheduler scheduler;
   InterruptController interrupts;
   DmaController dma;
   CdRomController cdrom{cdrom_.media()};
-  if (state.cpu_clock_scale != cpu_clock_scale_ ||
-      state.pending_cpu_ticks >= maximum_cpu_slice_ticks ||
-      state.device_tick_remainder >= cpu_clock_scale_.numerator ||
-      !scheduler.restoreState(state.scheduler) ||
-      !interrupts.restoreState(state.interrupts) ||
-      !dma.restoreState(state.dma) || !cdrom.restoreState(state.cdrom) ||
-      state.spu == nullptr || !spu_.validateState(*state.spu) ||
-      !xa_decoder_.validateState(state.xa_decoder)) {
-    return false;
+
+  {
+    int why = 0;
+    if (state.cpu_clock_scale != cpu_clock_scale_) why = 1;
+    else if (state.pending_cpu_ticks >= maximum_cpu_slice_ticks) why = 2;
+    else if (state.device_tick_remainder >= cpu_clock_scale_.numerator) why = 3;
+    else if (!scheduler.restoreState(state.scheduler)) why = 4;
+    else if (!interrupts.restoreState(state.interrupts)) why = 5;
+    else if (!dma.restoreState(state.dma)) why = 6;
+    else if (!cdrom.restoreState(state.cdrom)) why = 7;
+    else if (state.spu == nullptr) why = 8;
+    else if (!spu_.validateState(*state.spu)) why = 9;
+    else if (!xa_decoder_.validateState(state.xa_decoder)) why = 10;
+    if (why) { g_psx_validate_why = why; return false; }
   }
 
   std::array<bool, DmaController::channel_count> found_tokens{};
@@ -321,22 +349,22 @@ bool PsxMachine::validateState(const PsxMachineState &state) const noexcept {
             ? std::numeric_limits<std::uint64_t>::max()
             : state.scheduler.now + state.pending_cpu_ticks;
     if (event.deadline <= logical_now) {
-      return false;
+      { g_psx_validate_why = __LINE__; return false; }
     }
     if (event.type == MachineEventType::dma_complete) {
       if (event.index >= DmaController::channel_count || event.payload != 0U) {
-        return false;
+        { g_psx_validate_why = __LINE__; return false; }
       }
       const auto channel = channelFromIndex(event.index);
       if (dma.scheduledToken(channel) != event.token ||
           found_tokens[event.index]) {
-        return false;
+        { g_psx_validate_why = __LINE__; return false; }
       }
       found_tokens[event.index] = true;
       continue;
     }
     if (event.index != 0U) {
-      return false;
+      { g_psx_validate_why = __LINE__; return false; }
     }
     if (event.type == MachineEventType::cdrom_command) {
       const auto request = cdrom.commandSchedule();
@@ -350,7 +378,7 @@ bool PsxMachine::validateState(const PsxMachineState &state) const noexcept {
           request.generation != event.payload ||
           event.deadline <= state.scheduler.now ||
           event.deadline > latest_deadline) {
-        return false;
+        { g_psx_validate_why = __LINE__; return false; }
       }
       found_cdrom_command = true;
       continue;
@@ -367,46 +395,46 @@ bool PsxMachine::validateState(const PsxMachineState &state) const noexcept {
           request.generation != event.payload ||
           event.deadline <= state.scheduler.now ||
           event.deadline > latest_deadline) {
-        return false;
+        { g_psx_validate_why = __LINE__; return false; }
       }
       found_cdrom_sector = true;
       continue;
     }
-    return false;
+    { g_psx_validate_why = __LINE__; return false; }
   }
   if ((cdrom.commandSchedule().pending != 0U) != found_cdrom_command ||
       (cdrom.sectorSchedule().pending != 0U) != found_cdrom_sector) {
-    return false;
+    { g_psx_validate_why = __LINE__; return false; }
   }
   for (std::size_t index = 0U; index < DmaController::channel_count; ++index) {
     const auto token = dma.scheduledToken(channelFromIndex(index));
     if ((token != 0U) != found_tokens[index]) {
-      return false;
+      { g_psx_validate_why = __LINE__; return false; }
     }
   }
   if ((state.spu->transfer_busy != 0U) !=
       found_tokens[channelIndex(DmaChannel::spu)]) {
-    return false;
+    { g_psx_validate_why = __LINE__; return false; }
   }
   if (state.spu->cd_input_matrix != state.cdrom.cd_volume_matrix) {
-    return false;
+    { g_psx_validate_why = __LINE__; return false; }
   }
 
   const auto dma_bit = static_cast<std::uint16_t>(
       1U << static_cast<std::uint8_t>(InterruptSource::dma));
   if (((interrupts.inputLines() & dma_bit) != 0U) != dma.interruptLine()) {
-    return false;
+    { g_psx_validate_why = __LINE__; return false; }
   }
   const auto cdrom_bit = static_cast<std::uint16_t>(
       1U << static_cast<std::uint8_t>(InterruptSource::cdrom));
   if (((interrupts.inputLines() & cdrom_bit) != 0U) != cdrom.interruptLine()) {
-    return false;
+    { g_psx_validate_why = __LINE__; return false; }
   }
   const auto spu_bit = static_cast<std::uint16_t>(
       1U << static_cast<std::uint8_t>(InterruptSource::spu));
   if (((interrupts.inputLines() & spu_bit) != 0U) !=
       spuInterruptLine(*state.spu)) {
-    return false;
+    { g_psx_validate_why = __LINE__; return false; }
   }
 
   return true;
@@ -470,6 +498,7 @@ void PsxMachine::setXaOutputMixer(
 bool PsxMachine::readMmio(std::uint32_t physical_address,
                           R3000AccessWidth width,
                           std::uint32_t &value) noexcept {
+  ++mmio_count_;
   flushPendingCpuTicks();
   if (gpu_ != nullptr && physical_address >= 0x1f801810U && physical_address < 0x1f801818U) {
     value = gpu_->readGpu(physical_address & 4U);
@@ -569,6 +598,7 @@ bool PsxMachine::readMmio(std::uint32_t physical_address,
 bool PsxMachine::writeMmio(std::uint32_t physical_address,
                            R3000AccessWidth width,
                            std::uint32_t value) noexcept {
+  ++mmio_count_;
   flushPendingCpuTicks();
   if (gpu_ != nullptr && physical_address >= 0x1f801810U && physical_address < 0x1f801818U) {
     gpu_->writeGpu(physical_address & 4U, value);
@@ -741,6 +771,18 @@ void PsxMachine::flushPendingCpuTicks() noexcept {
   const auto ticks = pending_cpu_ticks_;
   pending_cpu_ticks_ = 0U;
   advanceTicks(ticks);
+}
+
+std::uint64_t PsxMachine::ticksBeforeFlush() const noexcept {
+
+  std::uint64_t k = pending_cpu_ticks_ >= maximum_cpu_slice_ticks ? 1U : maximum_cpu_slice_ticks - pending_cpu_ticks_;
+  if (scheduler_.pendingEvents() != 0U) {
+    const auto now = scheduler_.now() + pending_cpu_ticks_;
+    const auto due = scheduler_.nextDeadline();
+    const std::uint64_t ke = due <= now ? 1U : due - now;
+    if (ke < k) k = ke;
+  }
+  return k;
 }
 
 void PsxMachine::queueCpuTicks(std::uint64_t ticks) noexcept {
@@ -1045,6 +1087,9 @@ bool PsxMachine::executeLinkedListDma(DmaChannel channel) noexcept {
   }
 
   auto address = linkAddress(dma_.madr(channel));
+  struct Aviso { std::uint32_t a; ~Aviso() { if (g_ll_gpu != nullptr) g_ll_gpu(a, true); } };
+  if (g_ll_gpu != nullptr) g_ll_gpu(address, false);
+  const Aviso aviso{address};
   std::uint64_t transferred_words{};
   for (std::uint64_t node = 0U; node < maximum_linked_list_nodes; ++node) {
     std::uint32_t header{};
@@ -1059,7 +1104,9 @@ bool PsxMachine::executeLinkedListDma(DmaChannel channel) noexcept {
       const auto word_address =
           linkAddress(address + (index + 1U) * 4U);
       std::uint32_t value{};
-      if (!cpu_.read32(word_address, value) || !port->writeDmaWord(value)) {
+      if (!cpu_.read32(word_address, value)) return false;
+      if (g_ll_palabra != nullptr) value = g_ll_palabra(word_address, value);
+      if (!port->writeDmaWord(value)) {
         return false;
       }
     }

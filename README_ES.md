@@ -2,25 +2,80 @@
 
 [English](README.md) | Español | [Русский](README_RU.md)
 
-Versión 0.9.1, Windows 10/11 de 64 bits.
+Versión 0.9.2, Windows 10/11 de 64 bits.
 
-Este proyecto ejecuta el Syphon Filter 3 original de PlayStation (el ejecutable `SCUS_946.40` del disco USA) y lo dibuja con un renderizador nativo de PC. La lógica del juego no se toca: la IA, las misiones, el combate y las animaciones son las del juego. Lo que cambia es la imagen, los controles y algunos añadidos.
+Youtube:
 
-Hace falta tu propia copia del juego (disco USA en `.bin` + `.cue`). Aquí no se incluye ningún archivo del juego.
+[![Ver el vídeo](https://img.youtube.com/vi/xkTZhP7I7t4/hqdefault.jpg)](https://www.youtube.com/embed/xkTZhP7I7t4)
+
+Este proyecto ejecuta el Syphon Filter 3 original de PlayStation (el ejecutable `SCUS_946.40` del disco USA) y lo dibuja con un renderizador nativo de PC. La campaña es la del juego: la IA, las misiones, el combate y las animaciones son las originales. Lo que cambia es la imagen, los controles y lo que se añade alrededor: multijugador, mapas, armas, personajes y un editor.
+
+Hace falta tu propia copia del juego (disco USA en `.bin` + `.cue`). Aquí no se incluye la imagen del disco ni sus modelos, texturas, músicas o vídeos.
+
+| Programa | Qué es |
+|---|---|
+| `sf3_nativo.exe` | El juego: campaña, minijuegos y 2 jugadores en pantalla partida |
+| `sf3_multijugador.exe` | Modo Multijugador, hasta 6 jugadores por red local o red virtual |
+| `sf3_editor.exe` | Editor de mapas |
+
+## Novedades de la 0.9.2
+
+**Rendimiento**
+- La emulación gasta bastante menos procesador: traduce a código nativo las partes del juego que más se repiten.
+- El dibujo de escenarios, personajes y efectos es más ligero. En la prueba de la misión de la nieve, el trabajo del procesador por imagen bajó de 5,07 a 3,04 ms.
+- Menos tirones al empezar cada misión, durante los vídeos y en portátiles con batería.
+
+**Armas**
+- El menú de armas (Select) ya no salta, no deja huecos ni coloca iconos en la casilla equivocada, y no se queda atascado.
+- Lanzallamas rehecho a partir del de Syphon Filter 2: chorro, fuego en el suelo, sonidos y llama piloto (solo en 1 jugador, con los trucos).
+- Armas nuevas de Syphon Filter 1: escopeta de combate, revólver JYG .357 y Super-G con su mira original.
+- Arreglos de munición, de los iconos del HUD y de varias armas que no hacían daño o sonido a otros jugadores.
+
+**Mapas añadidos**
+- Los 20 mapas de 2 jugadores de Syphon Filter 2, en el Multijugador, en 2 jugadores y en el editor.
+- Georgia Street, la calle de la primera misión de Syphon Filter 1, para el Multijugador.
+- Freedom Memorial (Syphon Filter 1), normal e Insane, para el modo Last Man Standing.
+- Nombres, imágenes y textos de carga en inglés, español y ruso.
+
+**Mecánicas añadidas**
+- Trepar por ventanas, contenedores, cajas y bordes de Georgia Street, y puertas de cristal que se rompen al cruzarlas corriendo.
+- Cristales, objetos rotos y marcas de bala que se ven igual en la pantalla de todos los jugadores.
+- Enemigo controlado por el juego en Last Man Standing: Girdeux, con lanzallamas, mochila que explota y fases de furia.
+- Nieve y vaho en las Rocosas de Colorado, reaparición con cámara a la espalda y modo espectador.
+
+**Modo Multijugador** (nuevo)
+- Hasta 6 jugadores: Todos contra todos, Equipos, Last Man Standing y VS clásico.
+- Más abajo se explica cómo jugar.
+
+**2 jugadores en pantalla partida**
+- Ahora se dibuja de forma nativa, lado a lado o arriba y abajo, con cualquier combinación de mandos y teclados.
+- Pasa de 10 a 30 mapas.
+
+**Editor de mapas** (nuevo)
+- Mueve salidas, cajas, armas y objetos, quita paredes y añade muros. El mapa se envía solo a los demás al jugar.
+
+**Trucos**
+- Arreglado el modo Invulnerable: ahora protege también de explosiones, granadas, gas y disparos a la cabeza, que antes seguían matando.
+- Truco nuevo de munición infinita.
+
+**Imagen, idiomas y otros**
+- Filtro CRT opcional (líneas de monitor o televisor curvado), nieve más natural y vídeos más nítidos.
+- Traducción rusa nueva, con los textos de ViT Co.
+- Retratos nuevos y texturas corregidas en los personajes añadidos.
+- El lanzador permite buscar el disco. Se pueden cargar partidas que antes fallaban.
+- Los datos opcionales quedan en solo dos archivos: `idiomas.pak` y `data.pak`.
 
 ## Características
 
 - Resolución interna libre, antialiasing MSAA/SMAA y pantalla ancha Hor+.
 - PGXP: sin vértices temblando ni texturas deformadas, con z-buffer real.
 - El juego mantiene su velocidad original en su propio hilo y la imagen se interpola a la frecuencia del monitor.
-- Mira AU300 rehecha. La vista de rayos X ahora dibuja la escena real con la misma cámara, así que ve a través de las paredes, coincide con la vista exterior, no tiene retraso y pinta a los personajes y sus armas en verde como en la PS1.
-- Iluminación del escenario, fogonazos que iluminan la habitación, humo, sangre, cristales, chispas, marcas de bala, nieve y vaho en las misiones frías, y visión nocturna rehechos como el original.
-- Ratón 1:1 para apuntar, teclado y mando configurables, para el modo 2 jugadores solo se admite movimiento clásico.
-- Banco de armas: cualquier arma se puede usar en cualquier misión con su modelo, foto y sonido (truco Todas las armas). Se añadieron armas de Syphon Filter 1 y 2 para propósitos de testeo y futura implementación.
-- El idioma del texto y el de las voces se eligen por separado: inglés (original), español (textos, voces y audio de los vídeos) y ruso (textos y doblaje).
-- Lanzador de Windows, menú de opciones del PC (F12), tarjeta de memoria guardada como archivos, vídeo del menú principal en alta calidad, personajes añadidos al minijuego y al modo de 2 jugadores.
-- Agregados mas personajes al modo 2 jugadores y Minijuegos.
-- El modo 2 jugadores aún no está finalizado, es jugable pero está siendo emulado por el momento, en el futuro se trabajará eso y un modo online/lan.
+- Mira AU300 rehecha: la vista de rayos X dibuja la escena real con la misma cámara, sin retraso.
+- Iluminación del escenario, fogonazos, humo, sangre, cristales, chispas, marcas de bala, nieve, vaho y visión nocturna.
+- Ratón 1:1 para apuntar, teclado y mando configurables, movimiento clásico o moderno.
+- Banco de armas: cualquier arma en cualquier misión con su modelo, foto y sonido (truco Todas las armas).
+- Textos y voces se eligen por separado: inglés, español y ruso.
+- Lanzador de Windows, opciones del PC (F12), tarjeta de memoria en archivos y menú principal en alta calidad.
 
 La lista completa está en [CARACTERISTICAS.txt](CARACTERISTICAS.txt).
 
@@ -28,56 +83,80 @@ La lista completa está en [CARACTERISTICAS.txt](CARACTERISTICAS.txt).
 
 1. Pon el disco USA (`.bin` + `.cue`) en una carpeta, por ejemplo `SYPHON3\`.
 2. Copia este proyecto dentro, por ejemplo `SYPHON3\SF3_PC\`.
-3. Abre `bin\sf3_nativo.exe`. Busca el disco en su carpeta y en las de arriba.
+3. Abre `bin\sf3_nativo.exe`. Busca el disco en su carpeta y en las de arriba; también puedes elegirlo en Configuración.
 
-La resolución, el idioma, los controles y lo demás se configuran en el lanzador. En la partida, F12 abre las opciones del PC (ahí están también los trucos: desbloquear todo, invulnerable, todas las armas, invisible), Esc abre el menú de pausa del juego y Alt+Enter cambia a pantalla completa.
+La resolución, el idioma, los controles y lo demás se configuran en el lanzador. En la partida, F12 abre las opciones del PC (ahí están también los trucos), Esc abre el menú de pausa del juego y Alt+Enter cambia a pantalla completa.
+
+## Modo Multijugador
+
+No hay servidor: los jugadores se conectan directamente entre ellos.
+
+- **En la misma red local**, la sala aparece sola en la lista.
+- **A distancia**, todos instalan un programa de red virtual (Radmin VPN, ZeroTier o Tailscale) y entran en la misma red. La sala sale en la lista, o se entra con *Unirse por IP*.
+
+1. Todos abren `sf3_multijugador.exe` y lo permiten en el cortafuegos de Windows (puerto UDP 27960).
+2. Uno crea la partida y elige modo, mapa y reglas. Los demás entran, eligen personaje y se ponen listos.
+3. El anfitrión empieza la partida.
+
+| Modo | Jugadores | Descripción |
+|---|---|---|
+| Todos contra todos | 2 a 6 | Gana quien llegue a los puntos elegidos |
+| Equipos | 2 a 6 | Con o sin fuego amigo |
+| Last Man Standing | 1 a 6 | Sobrevive a Girdeux en Freedom Memorial |
+| VS clásico | 2 y hasta 4 espectadores | El modo de 2 jugadores del juego, por red |
+
+Se pueden ajustar puntos, vidas, tiempo, blindaje, munición, armas, reaparición y disparos a la cabeza. Todos necesitan la misma versión, el disco USA y el mismo `data.pak`. Cada uno puede jugar con su idioma. Tab muestra el marcador.
+
+## Editor de mapas
+
+Abre `bin\sf3_editor.exe`, elige un mapa y crea una copia multijugador; el original no se toca. Se guarda en `mapas_editor\`, junto al programa, y `sf3_multijugador.exe` la usa cuando eres el anfitrión. Los menús del editor están en español.
 
 ## Datos opcionales
 
-Algunas funciones necesitan datos que no se distribuyen en este repositorio. Van junto al exe o en una de las tres carpetas de arriba.
+Algunas funciones necesitan datos que no se distribuyen en este repositorio. Van junto al exe o en una de las tres carpetas de arriba. Sin ellos se juega igual, en inglés y con lo que trae el disco.
 
 | Archivo | Contenido |
 |---|---|
 | `idiomas.pak` | Textos y voces en español y ruso, audio en español de los vídeos |
-| `armas.pak` | Modelos, texturas, iconos, fotos, sonidos y configuración (`armas.txt`) de las armas extra |
-| `personajes.pak` | Personajes añadidos al minijuego y al modo de 2 jugadores (la carpeta `personajes`) |
-| `m_media.pak` | Sonidos, voces y vídeos propios (las carpetas `sonidos`, `voces_propias` y `videos_propios`) |
+| `data.pak` | Armas, personajes, sonidos, voces propias, mapas añadidos, imágenes de los mapas y vídeo del menú en HD |
 
-Si tienes los archivos sueltos (`textos_es.pak`, `voces_es.pak`, `videos_es_*.pak`, `voces_ru_*.pak` y la carpeta `armas`), `bin\CREAR_PAKS.bat` los junta en `idiomas.pak` y `armas.pak`. Un archivo suelto con el mismo nombre siempre tiene prioridad sobre el del pak.
+`data.pak` sustituye a `armas.pak`, `personajes.pak` y `m_media.pak` de la 0.9.1. Esos archivos antiguos siguen valiendo si no hay `data.pak`, pero no llevan los mapas ni las armas nuevas.
 
-`bin\EMPAQUETAR_PERSONAJES.bat` junta la carpeta `personajes` en `personajes.pak`, y `bin\EMPAQUETAR_MEDIA.bat` junta `sonidos`, `voces_propias` y `videos_propios` en `m_media.pak`. Vuelve a ejecutarlos cada vez que cambien esas carpetas. Las carpetas sueltas siguen funcionando y mandan sobre los paks.
+Si tienes los archivos sueltos, `bin\CREAR_PAKS.bat` crea los dos paquetes. Un archivo suelto con el mismo nombre siempre tiene prioridad sobre el del paquete.
 
 ## Carpetas
 
 ```
-bin/                 listo para jugar: sf3_nativo.exe, SDL2.dll y utilidades
+bin/                 listo para jugar: los tres programas, SDL2.dll y utilidades
 source/
-  apps/sf3_nativo/   ventana, renderizador, menús, lanzador
-  src/, include/     emulación del R3000, GPU/SPU/CD, disco y formatos
-  third_party/       PsyCross, pl_mpeg, stb_vorbis
-  data/recursos.bin  imágenes y sonidos del menú, comprimidos
-  build.sh           script de compilación
+  apps/sf3_nativo/   juego y multijugador: ventana, renderizador, menús, red, lanzador
+  apps/sf3_editor/   editor de mapas
+  src/, include/     emulación del R3000, SPU/CD, disco y formatos
+  decomp/            funciones reescritas en C y traductor del código del juego
+  third_party/       PsyCross, Dear ImGui, stb_vorbis
+  build.ps1          script de compilación
 ```
 
 ## Compilar
 
-Se compila con Clang. Para Windows se usa [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), que también funciona desde Linux:
+Se compila en Windows con [llvm-mingw](https://github.com/mstorsjo/llvm-mingw). Hacen falta también los archivos de desarrollo de SDL2 (mingw), OpenAL Soft, Python 3 y tu disco USA:
 
-```bash
+```powershell
 cd source
-SDL2_DIR=/ruta/SDL2/x86_64-w64-mingw32 \
-OPENAL_INCLUDE=/ruta/openal-soft/include \
-LLVM_MINGW=/ruta/llvm-mingw \
-./build.sh win
+powershell -ExecutionPolicy Bypass -File build.ps1 -Disc "D:\SF3\Syphon Filter 3 (USA).cue" -LlvmMingw D:\tools\llvm-mingw -Sdl2 D:\tools\SDL2 -OpenAL D:\tools\openal-soft
 ```
 
-Hacen falta los archivos de desarrollo de SDL2, las cabeceras de OpenAL Soft (las usa PsyCross) y Python 3 (para incrustar `data/recursos.bin`). `./build.sh linux` compila la versión de Linux.
+El disco se usa la primera vez para traducir a C el código del juego. Esa traducción no está en el repositorio: cada uno la genera con su copia. Los programas ya compilados sí la llevan dentro. Con `-Only game`, `-Only multiplayer` u `-Only editor` se compila solo una parte.
 
 ## Créditos
 
+- **ViT Co**, por la traducción al ruso. ¡Muchas gracias!
 - PsyCross del REDRIVER2 Project (MIT), base del renderizador de PC
+- Dear ImGui de Omar Cornut (MIT), interfaz del editor
 - pl_mpeg de Dominic Szablewski (MIT), vídeo del menú
 - stb_vorbis de Sean Barrett (dominio público / MIT)
 - SDL2 (zlib)
 
-Syphon Filter es una marca de Sony Interactive Entertainment. Este es un proyecto de aficionados sin relación con Sony ni con Bend Studio, y no incluye ningún archivo del juego original.
+Syphon Filter es una marca de Sony Interactive Entertainment. Este es un proyecto de aficionados sin relación con Sony ni con Bend Studio.
+
+Para portear el juego se utilizó inteligencia artificial (IA) como recurso.

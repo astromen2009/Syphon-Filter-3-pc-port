@@ -973,7 +973,16 @@ void PsyX_EndScene()
 }
 
 #if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+// v263 (SF3): F12 solo pide la captura; se hace en PsyX_EndScene con el cuadro ya
+// terminado y antes de mostrarlo (antes se leia entre cuadros y salia negra) y
+// con las filas en el orden correcto (salia boca abajo).
+static int g_psyx_shot_pending = 0;
 void PsyX_TakeScreenshot()
+{
+	g_psyx_shot_pending = 1;
+}
+
+static void PsyX_SaveScreenshotNow()
 {
 	int drawableWidth = g_windowWidth;
 	int drawableHeight = g_windowHeight;
@@ -982,23 +991,37 @@ void PsyX_TakeScreenshot()
 		return;
 
 	u_char* pixels = (u_char*)malloc(drawableWidth * drawableHeight * 4);
+	u_char* flipped = (u_char*)malloc(drawableWidth * drawableHeight * 4);
+	if (!pixels || !flipped) { free(pixels); free(flipped); return; }
 
 #if defined(RENDERER_OGL)
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+	glReadBuffer(GL_BACK);
 	glReadPixels(0, 0, drawableWidth, drawableHeight, GL_BGRA, GL_UNSIGNED_BYTE,
 				 pixels);
 #elif defined(RENDERER_OGLES)
 	glReadPixels(0, 0, drawableWidth, drawableHeight, GL_RGBA, GL_UNSIGNED_BYTE,
 				 pixels); // FIXME: is that correct format?
 #endif
+	for (int y = 0; y < drawableHeight; ++y)
+		memcpy(flipped + (size_t)y * drawableWidth * 4, pixels + (size_t)(drawableHeight - 1 - y) * drawableWidth * 4, (size_t)drawableWidth * 4);
 
 	SDL_Surface* surface =
-		SDL_CreateRGBSurfaceFrom(pixels, drawableWidth, drawableHeight, 8 * 4,
-								 drawableWidth * 4, 0, 0, 0, 0);
+		SDL_CreateRGBSurfaceFrom(flipped, drawableWidth, drawableHeight, 8 * 4,
+								 drawableWidth * 4, 0x00ff0000, 0x0000ff00, 0x000000ff, 0);
 
 	SDL_SaveBMP(surface, "SCREENSHOT.BMP");
 	SDL_FreeSurface(surface);
 
 	free(pixels);
+	free(flipped);
+}
+
+// Llamada desde GR_SwapWindow con el cuadro completo (mundo, HUD y menus) ya en
+// el bufer trasero, justo antes de mostrarlo.
+extern "C" void PsyX_ScreenshotIfPending(void)
+{
+	if (g_psyx_shot_pending) { g_psyx_shot_pending = 0; PsyX_SaveScreenshotNow(); }
 }
 #endif
 

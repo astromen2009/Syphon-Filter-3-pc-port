@@ -363,6 +363,7 @@ void CdRomController::eventSector() noexcept {
   eventSector(state_.sector_event.generation);
 }
 
+int g_psx_cd_why = 0;
 bool CdRomController::validateState(const CdRomState &state) const noexcept {
   if (state.parameter_count > CdRomState::fifo_capacity ||
       state.response_count > CdRomState::fifo_capacity ||
@@ -377,55 +378,57 @@ bool CdRomController::validateState(const CdRomState &state) const noexcept {
       !byteFlag(state.data_valid) || !byteFlag(state.data_requested) ||
       !validSchedule(state.command_event) ||
       !validSchedule(state.sector_event)) {
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
 
   switch (state.command_phase) {
   case CdRomCommandPhase::idle:
     if (state.command_event.pending != 0U) {
-      return false;
+      { g_psx_cd_why = __LINE__; return false; }
     }
     break;
   case CdRomCommandPhase::execute:
     if (state.command_event.pending == 0U &&
         (state.interrupt_flags & interrupt_type_mask) == 0U) {
-      return false;
+      { g_psx_cd_why = __LINE__; return false; }
     }
     break;
   case CdRomCommandPhase::complete:
     if (!completionCommand(state.pending_command) ||
         (state.command_event.pending == 0U &&
          (state.interrupt_flags & interrupt_type_mask) == 0U)) {
-      return false;
+      { g_psx_cd_why = __LINE__; return false; }
     }
     break;
   default:
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
 
   if (state.reading != 0U && state.seeking != 0U) {
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
   if (state.xa_current_set == 0U &&
       (state.xa_current_file != 0U || state.xa_current_channel != 0U)) {
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
   if (state.sector_event.pending != 0U && state.reading == 0U) {
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
+
   if (state.reading != 0U && state.sector_event.pending == 0U &&
+      state.command_phase == CdRomCommandPhase::idle &&
       (state.interrupt_flags & interrupt_type_mask) == 0U) {
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
   if (state.response_count != 0U &&
       (state.interrupt_flags & interrupt_type_mask) == 0U) {
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
 
   if (state.data_valid == 0U) {
     if (state.data_begin != 0U || state.data_position != 0U ||
         state.data_end != 0U || state.data_requested != 0U) {
-      return false;
+      { g_psx_cd_why = __LINE__; return false; }
     }
   } else {
     const auto data_only = state.data_begin == sector_header_size &&
@@ -435,13 +438,13 @@ bool CdRomController::validateState(const CdRomState &state) const noexcept {
     if ((!data_only && !whole_sector) ||
         state.data_position < state.data_begin ||
         state.data_position >= state.data_end) {
-      return false;
+      { g_psx_cd_why = __LINE__; return false; }
     }
   }
 
   if (media_ == nullptr && (state.motor_on != 0U || state.reading != 0U ||
                             state.seeking != 0U || state.data_valid != 0U)) {
-    return false;
+    { g_psx_cd_why = __LINE__; return false; }
   }
   return true;
 }
