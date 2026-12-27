@@ -5421,7 +5421,8 @@ if (static const char* dv = envC("SF3N_PORT_VLC"); !dv || std::strcmp(dv, "no") 
                 char nb[24]; std::snprintf(nb, sizeof nb, "FOG2/ARENA%02d.FOG", s2 + 20); virtualDisc().cambia(nb, mapasSf2().fog(s2, "ARENA11")); LOG("2 jugadores: %s -> %s (mapa de SF2)\n", path.c_str(), nb); path = nb; name = std::string("\\FOG2\\") + (nb + 5) + ";1"; }
             if (const auto* rd = extraRoster().mpRedirect(path)) { static int n = 0; if (n++ < 8) LOG("2 jugadores: %s -> %s (traje del minijuego)\n", path.c_str(), rd->c_str()); path = *rd; }
             if (window) { std::string q = path; while (!q.empty() && q[0] == '/') q.erase(0, 1);
-                if (q.rfind("MPLAYER/", 0) == 0 && q.size() > 12 && q.substr(q.size() - 4) == ".HOG") { window->noteMpCargado("MP" + q.substr(8, q.size() - 12) + ".HMD"); LOG("multijugador: modelo del multijugador cargado: MP%s.HMD\n", q.substr(8, q.size() - 12).c_str()); } }
+                if (q.rfind("MPLAYER/", 0) == 0 && q.size() > 12 && q.substr(q.size() - 4) == ".HOG") { window->noteMpCargado("MP" + q.substr(8, q.size() - 12) + ".HMD"); LOG("multijugador: modelo del multijugador cargado: MP%s.HMD\n", q.substr(8, q.size() - 12).c_str()); }
+                else if (q.rfind("MINIGAME/", 0) == 0 && q.size() > 13 && q.substr(q.size() - 4) == ".HOG") window->noteMpCargado(q.substr(9, q.size() - 13) + ".HMD"); }
             try {
                 std::uint32_t vlba = 0, vsize = 0;
                 if (const auto* vf = virtualDisc().find(path)) { vlba = vf->lba; vsize = std::uint32_t(vf->data.size()); }

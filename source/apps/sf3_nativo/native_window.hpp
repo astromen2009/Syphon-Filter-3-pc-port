@@ -4074,6 +4074,15 @@ std::uint64_t huella = 0; if (vf) { huella = 0xcbf29ce484222325ull; for (std::si
   void noteMpCargado(const std::string& modelo) { std::lock_guard<std::mutex> g(mp_cargados_mtx_); std::erase(mp_cargados_, modelo); mp_cargados_.push_back(modelo); if (mp_cargados_.size() > 8) mp_cargados_.erase(mp_cargados_.begin()); model_cache_clear_ = true; }
  private:
   std::atomic<bool> model_cache_clear_{false};
+
+  int piezasCasan(const Model& md, std::uint32_t a0) const {
+    const std::uint32_t base = a0 & 0x1fffffu; auto r32 = [&](std::uint32_t o) { std::uint32_t v = 0; if (base + o + 4u <= ram_.size()) std::memcpy(&v, ram_.data() + base + o, 4); return v; };
+    const std::uint32_t n = r32(4), tri = r32(8); if (md.part_vertex_offsets.empty() || n == 0 || n > 64 || tri > 0x8000u) return 0;
+    if (n != md.part_vertex_offsets.size()) return -1;
+    std::uint32_t c = 0x24u + tri * 4u;
+    for (std::uint32_t i = 0; i < n; ++i) { if (md.part_vertex_offsets[i] != c + 0x44u) return -1; const std::uint32_t z = r32(c); if (z < 0x44u || z > 0x10000u) return i ? 1 : 0; c += z; }
+    return 1;
+  }
   std::optional<std::size_t> identifyModel(std::uint32_t a0) {
     if (model_cache_clear_.exchange(false)) model_cache_.clear();
     if ((a0 & 0x1fffffffu) - 0x00600000u < 0x00100000u) {
@@ -4099,9 +4108,9 @@ std::uint64_t huella = 0; if (vf) { huella = 0xcbf29ce484222325ull; for (std::si
 
         { std::lock_guard<std::mutex> g(mp_cargados_mtx_);
           for (auto it = mp_cargados_.rbegin(); it != mp_cargados_.rend() && bestModel < 0; ++it)
-            for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == *it && (mission_->models[i].hmd_name == nm || mission_->models[i].name == "MP" + nm + ".HMD")) { bestModel = int(i); break; } }
-        if (bestModel < 0 && nm.size() >= 4) for (const std::string& cand : {nm + ".HMD", "MP" + nm + ".HMD"}) {
-          for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == cand) { bestModel = int(i); break; }
+            for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == *it && (mission_->models[i].hmd_name == nm || mission_->models[i].name == "MP" + nm + ".HMD") && piezasCasan(mission_->models[i], a0) >= 0) { bestModel = int(i); break; } }
+        if (bestModel < 0 && nm.size() >= 4) for (const std::string& cand : {nm + ".HMD", "MP" + nm + ".HMD", "MG" + nm + ".HMD"}) {
+          for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == cand && piezasCasan(mission_->models[i], a0) >= 0) { bestModel = int(i); break; }
           if (bestModel >= 0) break; }
         if (bestModel >= 0) { model_cache_[a0] = bestModel; if (static const bool vl = envC("SF3N_VISTALOG") != nullptr; vl) std::fprintf(log, "modelo por nombre (primero) %08x \"%s\" -> %s\n", a0, nm.c_str(), mission_->models[std::size_t(bestModel)].name.c_str()); return std::size_t(bestModel); }
       }
@@ -4123,7 +4132,7 @@ std::uint64_t huella = 0; if (vf) { huella = 0xcbf29ce484222325ull; for (std::si
         for (std::uint32_t k = 0; k < 8; ++k) { const char c = char(std::to_integer<unsigned>(ram_[base + 0x1c + k])); if (!c) break; nm += char(std::toupper(static_cast<unsigned char>(c))); }
 
         if (nm.size() >= 3) for (const std::string& cand : {nm + ".HMD", "MP" + nm + ".HMD", "MG" + nm + ".HMD"}) {
-          for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == cand) { bestModel = int(i); break; }
+          for (std::size_t i = 0; i < mission_->models.size(); ++i) if (mission_->models[i].name == cand && piezasCasan(mission_->models[i], a0) >= 0) { bestModel = int(i); break; }
           if (bestModel >= 0) break; }
         for (int pasada = 0; pasada < 2 && bestModel < 0 && nm.size() >= 3; ++pasada)
           for (std::size_t i = 0; i < mission_->models.size(); ++i) { const auto& md = mission_->models[i];
