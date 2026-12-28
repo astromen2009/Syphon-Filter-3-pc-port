@@ -81,15 +81,23 @@
     if (!demoJugando() && demo_humano_.load() && mj_reloj_t0_.load() <= 0) { demo_humano_ = false; demoOlvida(); }
     const bool partida = mj_reloj_t0_.load() > 0; if (partida) { demo_hubo_ = true; demo_sala_t_ = 0; }
     static const int total = int(demoEscenas().size());
-    if (demo_k_ == 0 && partida) if (const long p = InterlockedExchange(&demo_m_->pide, 0); p) {
+    if (static const char* tc = envC("SF3O_DEMO_PIDE"); tc && demo_k_ == 0) {
+      static int hechas = 0, serie = -1; static std::vector<double> v = [] { std::vector<double> q; for (const char* c = envC("SF3O_DEMO_PIDE"); c && *c; c = std::strchr(c, ',') ? std::strchr(c, ',') + 1 : nullptr) q.push_back(std::atof(c)); return q; }();
+      if (demo_carga_t_ > 0 && serie != int(demo_m_->serie) && hechas < int(v.size()) && (v[std::size_t(hechas)] < 0 ? partida : now - demo_carga_t_ > v[std::size_t(hechas)])) { serie = demo_m_->serie; ++hechas; demo_m_->pide = 1; } }
+
+    if (demo_k_ == 0 && (partida || N.state().start != 0)) if (const long p = InterlockedExchange(&demo_m_->pide, 0); p) {
+      demo_hubo_ = true;
       demo_paso_ = p == 1 ? 1 : p == 2 ? total - 1 : 0; std::fprintf(log, "demo: se pide otro escenario (%ld)\n", p); mj_reloj_t0_ = 0; fin_t0_ = 0; on_ready_ = false; N.hostFin(); onlinePushMine(); on_salir_req_ = true; return; }
+    if (demo_k_ == 0 && demo_puesta_ >= 0 && !partida && N.inRoom() && N.state().start == 0) if (const long p = InterlockedExchange(&demo_m_->pide, 0); p) {
+      const int q = p == 1 ? 1 : p == 2 ? total - 1 : 0; if (demo_hubo_) demo_paso_ = q; else demo_m_->escena = (demo_m_->escena + q) % total; }
     if (partida || !N.inRoom() || on_start_req_.load() || on_cover_.load() || N.state().start != 0 || on_salir_req_.load()) return;
     if (demo_k_ == 0 && demo_hubo_) { demo_hubo_ = false; demo_m_->escena = (demo_m_->escena + demo_paso_) % total; demo_paso_ = 1; }
     if (demo_puesta_ != int(demo_m_->escena) || (demo_hubo_ && demo_k_)) { demo_puesta_ = int(demo_m_->escena); demo_hubo_ = false; demo_puesta_t_ = now; demoPone(); }
     if (now - demo_puesta_t_ > 0.8) on_ready_ = true;
     if (demo_k_ != 0) return;
     if (N.state().n >= demo_n_ && title_top_.load() && onlineAllReady() && now - demo_puesta_t_ > 2.5) { if (demo_sala_t_ == 0) demo_sala_t_ = now; } else demo_sala_t_ = 0;
-    if (demo_sala_t_ > 0 && now - demo_sala_t_ > 1.0) { demo_sala_t_ = 0; demo_m_->serie = demo_m_->serie + 1; demo_puesta_t_ = now + 5.0; N.hostStart(); on_start_seen_ = N.state().start; std::fprintf(log, "demo: ESCENARIO %d de %d: %s\n", demo_puesta_ + 1, total, demoEsc().nombre); onlineStartNow(N.name()); } }
+    if (demo_sala_t_ > 0 && now - demo_sala_t_ > 1.0) { demo_sala_t_ = 0; demo_m_->serie = demo_m_->serie + 1; demo_puesta_t_ = now + 5.0; N.hostStart(); on_start_seen_ = N.state().start; std::fprintf(log, "demo: ESCENARIO %d de %d: %s\n", demo_puesta_ + 1, total, demoEsc().nombre); onlineStartNow(N.name()); demo_carga_t_ = now; } }
+  double demo_carga_t_ = 0;
   void demoPone() {
     const auto& E = demoEsc(); const std::string pj = E.j[demo_k_ % 4].pj; int c = -1; for (std::size_t i = 0; i < on_chars_.size(); ++i) if (on_chars_[i] == pj) c = int(i); if (c < 0) for (std::size_t i = 0; i < on_chars_.size(); ++i) if (on_chars_[i].rfind(pj.substr(0, 4), 0) == 0) { c = int(i); break; } if (c >= 0) on_char_ = c;
     static const char* const nombres[8] = {"Pollo", "Leon", "GaBe", "Lili", "José", "Layun", "Ruso", "Chayanne"}; online::net().setName(nombres[(demo_k_ + int(demo_m_->escena) / 3 * 3) % 8]);

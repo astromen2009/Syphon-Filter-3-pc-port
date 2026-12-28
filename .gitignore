@@ -1,7 +1,8 @@
 # build output and what is generated from your own disc
 source/build/
 source/decomp/original/
-source/decomp/c/auto/
+source/decomp/c/auto/*
+!source/decomp/c/auto/rc.h
 source/decomp/c/manual/rc_8*.c
 __pycache__/
 

@@ -2,7 +2,7 @@
 
 English | [Español](README_ES.md) | [Русский](README_RU.md)
 
-Version 0.9.2, Windows 10/11 64-bit.
+Version 0.9.2b, Windows 10/11 64-bit.
 
 Youtube:
 
@@ -17,6 +17,16 @@ You need your own copy of the game (USA disc as `.bin` + `.cue`). The disc image
 | `sf3_nativo.exe` | The game: campaign, mini-games and split-screen 2 players |
 | `sf3_multijugador.exe` | Multiplayer mode, up to 6 players over a local or virtual network |
 | `sf3_editor.exe` | Map editor |
+
+## What's new in 0.9.2b
+
+- **Invulnerable cheat**: falling from a high place no longer kills you or closes the game. A bottomless pit still does.
+- **Weapon wheel**: weapons disabled in the match no longer flash for a moment and block the change.
+- **Classic VS**: changing weapon with the mouse wheel no longer splits the match between the two players.
+- **Last Man Standing**: Girdeux now goes for the player in front of him, also in the second match in a row and with several players, and aims up at whoever is on the pedestal.
+- **Freedom Memorial**: the central pedestal can be climbed with Triangle, as in Syphon Filter 1.
+- **New character**: Girdeux with his visor up, next to Anton Girdeux in the list (not available in Last Man Standing).
+- **For Multiplayer, everyone needs 0.9.2b and the new `data.pak`.** Do not mix it with 0.9.2: the character list has changed.
 
 ## What's new in 0.9.2
 

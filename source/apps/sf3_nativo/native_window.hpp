@@ -1,6 +1,6 @@
 #pragma once
 #ifndef SF3_VERSION
-#define SF3_VERSION "0.9.2"
+#define SF3_VERSION "0.9.2b"
 #endif
 #ifdef SF3_MULTIJUGADOR
 #define SF3_TITULO "Syphon Filter 3 - PC " SF3_VERSION " - Multiplayer"
@@ -5318,6 +5318,7 @@ std::uint64_t huella = 0; if (vf) { huella = 0xcbf29ce484222325ull; for (std::si
   std::atomic<bool> on_start_req_{false};
   std::vector<std::string> on_chars_;
   bool takeOnlineStart() { return on_start_req_.exchange(false); }
+  std::atomic<bool> on_corte_{false};
   bool titleTop() const { return title_top_.load(); }
   bool titleSub() const { return title_sub_.load(); }
   void requestTitleGo(int v) { title_go_ = v; }
@@ -6306,7 +6307,7 @@ v.push_back({lr("PERSONAJE", onCharName(on_char_.load())), 1130});
   }
   void onlineSalirAhora() {
     on_rep_play_ = false; on_net_play_ = false; ol_menu_open_ = false; on_cuenta_ = 0; on_cuenta_t0_ = 0; on_cover_ = 0; vs_partida_ = false; mj_reloj_t0_ = 0; fin_t0_ = 0;
-requestLoad(titlePath()); on_menu_auto_done_ = false;
+requestLoad(titlePath()); on_menu_auto_done_ = false; on_start_req_ = false; on_corte_ = true;
     std::fprintf(log, "multijugador: fuera de la partida (al menu multijugador)\n");
   }
   std::vector<std::pair<std::string, int>> olMenuItems() const {
@@ -7664,6 +7665,16 @@ std::vector<OsdLinea> lines;
     return v;
   }
   void requestSave(const std::string& path) { std::lock_guard lk(req_mtx_); req_save_ = path; }
+
+  bool haySueloDebajo(double x, double y, double z) const {
+    if (!mission_) return true;
+    for (const auto& room : mission_->rooms) for (const auto& sec : room.sections()) for (const auto& p : sec.polygons) { if (p.degenerate) continue; const unsigned n = p.quad ? 4u : 3u; bool ok = true; for (unsigned k = 0; k < n; ++k) ok &= p.vertex_indices[k] < sec.vertices.size(); if (!ok) continue;
+      for (unsigned m = 0; m < (p.quad ? 2u : 1u); ++m) { const auto &A = sec.vertices[p.vertex_indices[m ? 1 : 0]], &B = sec.vertices[p.vertex_indices[m ? 3 : 1]], &C = sec.vertices[p.vertex_indices[2]];
+        const double e1[3] = {double(B.x) - A.x, double(B.y) - A.y, double(B.z) - A.z}, e2[3] = {double(C.x) - A.x, double(C.y) - A.y, double(C.z) - A.z}, nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0], l = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (l < 1e-6 || std::fabs(ny) / l < 0.7) continue; const double d = e1[0] * e2[2] - e1[2] * e2[0]; if (std::fabs(d) < 1e-9) continue;
+        const double qx = x - A.x, qz = z - A.z, u = (qx * e2[2] - qz * e2[0]) / d, v = (e1[0] * qz - e1[2] * qx) / d; if (u < -1e-3 || v < -1e-3 || u + v > 1.001) continue;
+        if (-(A.y + u * e1[1] + v * e2[1]) <= y + 60.0) return true; } }
+    return false; }
   void requestLoad(const std::string& path) { std::lock_guard lk(req_mtx_); req_load_ = path; }
   std::string takeSavePath() { std::lock_guard lk(req_mtx_); std::string p; p.swap(req_save_); return p; }
   std::string takeLoadPath() { std::lock_guard lk(req_mtx_); std::string p; p.swap(req_load_); return p; }
@@ -17031,15 +17042,34 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
     }
     return names;
   }
+
+  bool enVersus() const {
+#ifdef SF3_MULTIJUGADOR
+    return on_net_play_.load();
+#else
+    return false;
+#endif
+  }
+  std::uint32_t armaMia() const { return weapon_cur_addr_ + (enVersus() ? rueda_bloque_.load() : 0u); }
+  std::uint32_t municionMia() const { return weapon_ammo_addr_ + (enVersus() ? rueda_bloque_.load() : 0u); }
   void readWeapons() {
     menu_weapons_.clear();
     if (ram_.empty()) return;
     const auto names = weaponNames();
-    const int cur = ramByte(weapon_cur_addr_);
+    const int cur = ramByte(armaMia());
+    static const bool viejo = envC("SF3N_RUEDA_BALAS") != nullptr;
+    std::uint64_t tengo = 0; for (std::uint32_t k = 0; k < 3; ++k) tengo |= std::uint64_t(std::uint16_t(ramHalf(municionMia() - 8u + 2u * k))) << (16u * k);
+    std::uint64_t ids = 0, gob = 0, esp = 0; bool sala = false;
+#ifdef SF3_MULTIJUGADOR
+    sala = on_mj_.load(); if (sala) armasJuego(ids, gob, esp);
+#endif
+    (void)ids; (void)esp;
     for (int i = 0; i < 42; ++i) {
-      const int reserve = ramHalf(weapon_ammo_addr_ + std::uint32_t(4 * i)), clip = ramHalf(weapon_ammo_addr_ + std::uint32_t(4 * i) + 2);
+      const int reserve = ramHalf(municionMia() + std::uint32_t(4 * i)), clip = ramHalf(municionMia() + std::uint32_t(4 * i) + 2);
       if (reserve <= 0 && clip <= 0 && i != cur) continue;
-      if (i >= 36) continue;
+
+      if (i != cur && !viejo && !(tengo >> i & 1ull)) continue;
+      if (sala && !viejo ? !(gob >> i & 1ull) : i >= 36) continue;
       menu_weapons_.push_back({i, i < int(names.size()) ? names[std::size_t(i)] : ("ARMA " + std::to_string(i)), std::max(0, clip), std::max(0, reserve), i == cur});
     }
   }
@@ -17062,11 +17092,12 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
 
   int wheelPick(int game, std::uint32_t curAddr) {
     weapon_pick_hooked_ = true;
-    if (curAddr != weapon_cur_addr_) return -1;
+    if (enVersus() || curAddr != weapon_cur_addr_) return -1;
     const int t = direct_target_.load();
     if (t < 0 || t == game) return -1;
     return t;
   }
+  std::atomic<std::uint32_t> rueda_bloque_{0};
   void setWeaponPickHooked() { weapon_pick_hooked_ = true; }
  private:
   std::atomic<bool> modern_lr_block_{false};
@@ -17091,7 +17122,7 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
         if (std::sscanf(str.substr(p, q - p).c_str(), "%lf:%d", &t, &d) == 2 && field_count_ == std::uint64_t(t * 50 + 0.5)) mouse_wheel_ += d; p = q + 1; }
     }
     if (static const bool fwl = envC("SF3N_FAKEWHEEL") != nullptr; fwl && !ram_.empty()) {
-      static int lastW = -1; static std::uint16_t lastB = 0; const int wcur = ramByte(weapon_cur_addr_); const std::uint16_t rb = std::uint16_t(rawButtonsBase() & 0x0301u);
+      static int lastW = -1; static std::uint16_t lastB = 0; const int wcur = ramByte(armaMia()); const std::uint16_t rb = std::uint16_t(rawButtonsBase() & 0x0301u);
       if (wcur != lastW || rb != lastB) std::fprintf(log, "ARMAS campo %llu arma %d botones %04x\n", (unsigned long long)field_count_, wcur, unsigned(rb));
       lastW = wcur; lastB = rb;
     }
@@ -17100,28 +17131,28 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
     if (wheel_tap_phase_ > 0) {
       ++wheel_tap_wait_;
       if (wheel_tap_phase_ == 1 && wheel_tap_wait_ >= 4) { wheel_tap_phase_ = 2; wheel_tap_wait_ = 0; }
-      else if (wheel_tap_phase_ == 2 && direct_target_.load() >= 0 && direct_target_.load() != ramByte(weapon_cur_addr_) && ramByte(weapon_cur_addr_) == wheel_tap_from_ && wheel_tap_wait_ >= 12 && direct_tries_ < 6) {
+      else if (wheel_tap_phase_ == 2 && direct_target_.load() >= 0 && direct_target_.load() != ramByte(armaMia()) && ramByte(armaMia()) == wheel_tap_from_ && wheel_tap_wait_ >= 12 && direct_tries_ < 6) {
 
         ++direct_tries_; wheel_tap_phase_ = 1; wheel_tap_wait_ = 0;
         if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: otro toque (%d) campo %llu\n", direct_tries_, (unsigned long long)field_count_);
       }
-      else if (wheel_tap_phase_ == 2 && ((ramByte(weapon_cur_addr_) != wheel_tap_from_ && wheel_tap_wait_ >= 6) || wheel_tap_wait_ >= 50)) {
+      else if (wheel_tap_phase_ == 2 && ((ramByte(armaMia()) != wheel_tap_from_ && wheel_tap_wait_ >= 6) || wheel_tap_wait_ >= 50)) {
         direct_tries_ = 0;
         wheel_tap_phase_ = 0;
 
-        const int dt = direct_target_.load(), cur = ramByte(weapon_cur_addr_);
+        const int dt = direct_target_.load(), cur = ramByte(armaMia());
         if (dt >= 0 && dt != cur && wheel_tap_wait_ < 50) { wheel_tap_phase_ = 1; wheel_tap_wait_ = 0; wheel_tap_from_ = cur; }
         else direct_target_ = -1;
         if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA directo: fin del toque campo %llu arma %d objetivo %d\n", (unsigned long long)field_count_, cur, direct_target_.load());
       }
     } else if (wheel_taps_ > 0 && in_play_.load() && !menu_open_) {
       --wheel_taps_;
-      wheel_tap_phase_ = 1; wheel_tap_wait_ = 0; wheel_tap_from_ = ramByte(weapon_cur_addr_);
+      wheel_tap_phase_ = 1; wheel_tap_wait_ = 0; wheel_tap_from_ = ramByte(armaMia());
     }
     if (!in_play_.load()) wheel_taps_ = 0;
 
     if (const int wp = wheel_menu_phase_.load(); wp > 0) {
-      if (static const bool wl = envC("SF3N_FAKEWHEEL") != nullptr; wl && wheel_menu_wait_ == 0) std::fprintf(log, "RUEDA campo %llu fase %d pasos %d arma %d\n", (unsigned long long)field_count_, wp, wheel_steps_, ramByte(weapon_cur_addr_));
+      if (static const bool wl = envC("SF3N_FAKEWHEEL") != nullptr; wl && wheel_menu_wait_ == 0) std::fprintf(log, "RUEDA campo %llu fase %d pasos %d arma %d\n", (unsigned long long)field_count_, wp, wheel_steps_, ramByte(armaMia()));
       ++wheel_menu_wait_;
 
       if (wp == 3 && wheel_steps_ == 0 && wheel_menu_wait_ >= 6 && !no_lr_block_) {
@@ -17137,7 +17168,7 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
           wheel_steps_ += wheel_steps_ > 0 ? -1 : 1;
           wheel_menu_phase_ = 2; wheel_menu_wait_ = 0;
         } else if (wheel_menu_wait_ >= 45) { wheel_menu_phase_ = 4; wheel_menu_wait_ = 0; }
-      } else if (wp == 4 && ((ramByte(weapon_cur_addr_) != wheel_menu_from_ && wheel_menu_wait_ >= 4) || wheel_menu_wait_ >= 30)) wheel_menu_phase_ = 0;
+      } else if (wp == 4 && ((ramByte(armaMia()) != wheel_menu_from_ && wheel_menu_wait_ >= 4) || wheel_menu_wait_ >= 30)) wheel_menu_phase_ = 0;
     }
     {
       const int wp2 = wheel_menu_phase_.load();
@@ -17163,7 +17194,7 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
         if (st && st == hand_prev_) { if (++hand_hold_ >= 24 && (hand_hold_ - 24) % 8 == 0 && std::abs(menu_steps_) < 2) menu_steps_ += (st & 0x0200u) ? 1 : -1; }
         else hand_hold_ = 0;
         hand_prev_ = st;
-        const int cur = ramByte(weapon_cur_addr_);
+        const int cur = ramByte(armaMia());
         if (menu_step_on_.load() > 0) { if (menu_step_on_.load() >= 4) { menu_step_on_ = 0; menu_step_gap_ = 1; } else menu_step_on_ = menu_step_on_.load() + 1; }
         else if (menu_step_gap_ > 0) { ++menu_step_gap_; if ((cur != hand_from_ && menu_step_gap_ >= 4) || menu_step_gap_ >= 14) menu_step_gap_ = 0; }
         else if (menu_steps_ != 0) {
@@ -17204,11 +17235,11 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
     readWeapons();
     const int n = int(menu_weapons_.size());
 
-    static const bool oldTaps = envC("SF3N_RUEDA_SELECT") != nullptr;
+    static const bool tapsSiempre = envC("SF3N_RUEDA_SELECT") != nullptr; const bool oldTaps = tapsSiempre || enVersus();
 
     static const bool menuWheel = envC("SF3N_RUEDA_MENU") != nullptr;
     if (n >= 2 && !oldTaps && !menuWheel && weapon_pick_hooked_) {
-      const int cur = ramByte(weapon_cur_addr_);
+      const int cur = ramByte(armaMia());
       const int base = direct_target_.load() >= 0 ? direct_target_.load() : cur;
       int pos = 0;
       for (int i = 0; i < n; ++i) if (menu_weapons_[std::size_t(i)].index == base) pos = i;
@@ -17228,7 +17259,7 @@ if (envInt("SF3N_ALIAS_PERSONAJES_VIEJO", 0) != 0) {
       wheel_steps_ = std::clamp(wheel_steps_ - w, -(n - 1), n - 1);
       if (envC("SF3N_FAKEWHEEL")) std::fprintf(log, "RUEDA paso %d campo %llu -> pasos %d\n", w, (unsigned long long)field_count_, wheel_steps_);
       if (wheel_menu_phase_.load() == 0 || wheel_menu_phase_.load() == 4) {
-        if (wheel_menu_phase_.load() == 0) wheel_menu_from_ = ramByte(weapon_cur_addr_);
+        if (wheel_menu_phase_.load() == 0) wheel_menu_from_ = ramByte(armaMia());
         wheel_menu_phase_ = 1; wheel_menu_wait_ = 0;
       }
       return;

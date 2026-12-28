@@ -164,7 +164,7 @@ class GirCerebro {
   void empieza(bool insane, std::uint32_t azar) {
     e = GirEstado{}; e.insane = insane; rng_ = azar | 1u; f_.clear(); m_.clear(); pide_.clear(); for (auto& s : esl_) s = Esl{}; ind_ = 0; T_ = 0; tMuni_ = 160; tGas_ = 360; idF_ = 0; idM_ = 0; nodo_ = 33; ant_ = 32; alerta_ = 0; c34_ = 100; planta_ = rafaga_ = pausa_ = 0; anda_ = 0; cae_ = -1;
     fija_ = 0; fijaT_ = 0; ve_ = false; vista_.clear(); corre_ = 0; ladoV_ = 0; apunta_ = 0; giro_ = 0; dice_ = 0; callado_ = 0; listas_ = {}; sinVer_ = 0; hablando_ = 0;
-    caidos_ = 0; sprint_ = 0; paso_ = 0; sufre_ = 0; huyendo_ = false; huye_.clear(); mochT_ = 0; enfado_ = 0; plantes = 0; e.x = -207; e.z = -194; e.y = 127; ux_ = mx_ = 728; uy_ = 156; uz_ = mz_ = 511; vx_ = vz_ = 0; }
+    blanco_ = 0; tEl_ = ultV_ = -99;     caidos_ = 0; sprint_ = 0; paso_ = 0; sufre_ = 0; huyendo_ = false; huye_.clear(); mochT_ = 0; enfado_ = 0; plantes = 0; e.x = -207; e.z = -194; e.y = 127; ux_ = mx_ = 728; uy_ = 156; uz_ = mz_ = 511; vx_ = vz_ = 0; }
   void pideMuni(std::uint16_t id, std::uint32_t quien) { pide_.push_back({id, quien}); }
   int nodo() const { return nodo_; }
   int modo() const { return alerta_; }
@@ -191,9 +191,7 @@ class GirCerebro {
     const Jug* b = elige(js); const bool mal = sufre_ > 0 || huyendo_;
 
     ve_ = false; double d = 1e9;
-    if (b) { d = metrica(e.x - b->x, (e.y - 105) - b->y, e.z - b->z); const double fx = alerta_ == 2 ? ux_ - e.x : std::sin(e.rumbo), fz = alerta_ == 2 ? uz_ - e.z : std::cos(e.rumbo);
-      const double dif = std::fabs(norma(std::atan2(b->x - e.x, b->z - e.z) - std::atan2(fx, fz)));
-      ve_ = !mal && d < 3269.0 && dif < (alerta_ ? 110.0 : 80.0) * kGrad && linea(*b); }
+    if (b) { d = metrica(e.x - b->x, (e.y - 105) - b->y, e.z - b->z); ve_ = !mal && d < 3269.0 && enCono(*b) && linea(*b); }
     punteria(b, d, N);
     if (ve_) { ux_ = b->x; uy_ = b->y; uz_ = b->z; c34_ = N.rastro; if (alerta_ != 2) { alerta_ = 2; pausa_ = 0; }
       if (planta_ == 0) planta_ = N.planta;
@@ -239,18 +237,24 @@ class GirCerebro {
   static double metrica(double x, double y, double z) { double a[3] = {std::fabs(x), std::fabs(y), std::fabs(z)}; std::sort(a, a + 3); return a[2] + (a[0] + a[1]) * 0.25; }
   std::uint32_t rnd() { rng_ = rng_ * 1664525u + 1013904223u; return rng_ >> 12; }
   double azar() { return double(rnd() & 0xffffu) / 65535.0; }
+
+  bool enCono(const Jug& j) const { const double c = (alerta_ ? 110.0 : 80.0) * kGrad, a = std::atan2(j.x - e.x, j.z - e.z); return std::fabs(norma(a - double(e.rumbo))) < c || (alerta_ == 2 && std::fabs(norma(a - std::atan2(ux_ - e.x, uz_ - e.z))) < c); }
   bool linea(const Jug& j) const { const double a[3] = {e.x, e.y - 150.0, e.z}, b[3] = {j.x, j.y - 45.0, j.z}, c[3] = {j.x, j.y, j.z}; if (!mapa.ve(a, b, 12.0) && !mapa.ve(a, c, 12.0)) return false;
 
     const double dx = j.x - e.x, dz = j.z - e.z, l = std::hypot(dx, dz); if (l < 90.0) return true; const double u = dx / l, w = dz / l;
+    if (const double sube = (e.y - 122.0) - j.y; sube > 60.0) { const double n = std::hypot(l, sube); for (const double q : {0.0, 30.0}) if (mapa.rayo(e.x + w * q, e.y - 122.0, e.z - u * q, dx / n, -sube / n, dz / n, n) < n - 60.0) return false; return true; }
     for (const double q : {0.0, 30.0}) if (mapa.rayo(e.x + w * q, e.y - 122.0, e.z - u * q, u, 0, w, l) < l - 60.0) return false; return true; }
 
   const Jug* elige(const std::vector<Jug>& js) {
     if (js.empty() || ciego) { blanco_ = 0; return nullptr; }
     const Jug* act = nullptr; for (const auto& j : js) if (j.id == blanco_) act = &j;
     if (ve_ && act) ultV_ = T_;
-    if (act && (T_ - ultV_ < 40 || rafaga_ > 0)) return act;
+
+    if (act && (T_ - ultV_ < 8 || rafaga_ > 0)) return act;
     if (act && T_ - tEl_ < 5) return act; tEl_ = T_;
-    const Jug* m = nullptr; double md = 1e18; for (const auto& j : js) { double d = metrica(j.x - e.x, j.y - (e.y - 105), j.z - e.z); if (!linea(j)) d += 20000; if (&j == act) d *= 0.8; if (d < md) { md = d; m = &j; } }
+    std::vector<int> q(js.size()); bool delante = false; for (std::size_t i = 0; i < js.size(); ++i) { const auto& j = js[i]; q[i] = !linea(j) ? 2 : enCono(j) && metrica(j.x - e.x, j.y - (e.y - 105), j.z - e.z) < 3269.0 ? 0 : 1; delante |= q[i] == 0; }
+    if (act && T_ - ultV_ < 40 && !delante) return act;
+    const Jug* m = nullptr; double md = 1e18; for (std::size_t i = 0; i < js.size(); ++i) { const auto& j = js[i]; double d = metrica(j.x - e.x, j.y - (e.y - 105), j.z - e.z) + 20000.0 * q[i]; if (&j == act) d *= 0.8; if (d < md) { md = d; m = &j; } }
     if (m->id != blanco_) { blanco_ = m->id; ultV_ = -99; fija_ = 0; fijaT_ = T_; viendo_ = false; vista_.clear(); corre_ = 0; ladoV_ = 0; }
     return m; }
 
@@ -301,11 +305,15 @@ class GirCerebro {
     auto& s = esl_[std::size_t(ind_)]; ind_ = (ind_ + 1) % 72; s = Esl{}; s.vivo = true;
     const double o[3] = {boca_ok ? boca[0] : e.x, boca_ok ? boca[1] : e.y - 125.0, boca_ok ? boca[2] : e.z}, dx = std::sin(e.arma), dz = std::cos(e.arma), l = std::hypot(mx_ - o[0], mz_ - o[2]); const int n = int(l / 48.0);
     for (int i = 0; i < 3; ++i) s.p[i] = o[i]; s.v[0] = dx * 48.2; s.v[2] = dz * 48.2; s.v[1] = (uy_ - o[1]) / (n + 1) - n;
-    double nn[3]{}; const double t = mapa.rayo(o[0], o[1], o[2], dx, 0, dz, 6400.0, nn); s.w[0] = o[0] + dx * t; s.w[2] = o[2] + dz * t; s.hayN = t < 6399.0; s.choco = !s.hayN; for (int i = 0; i < 3; ++i) s.n[i] = nn[i];
+    double nn[3]{}; double t = 6400.0; bool alto = o[1] - uy_ > 60.0;
+    if (alto && l > 1.0) { const double sy = (uy_ - o[1]) / l, k = std::sqrt(1.0 + sy * sy); const double c = mapa.rayo(o[0], o[1], o[2], dx / k, sy / k, dz / k, l * k, nn) / k; t = c < l - 1.0 && std::fabs(nn[1]) < 0.7 ? c : l + mapa.rayo(o[0] + dx * l, uy_, o[2] + dz * l, dx, 0, dz, 6400.0, nn); }
+    else t = mapa.rayo(o[0], o[1], o[2], dx, 0, dz, 6400.0, nn);
+    s.w[0] = o[0] + dx * t; s.w[2] = o[2] + dz * t; s.hayN = t < 6399.0; s.choco = !s.hayN; for (int i = 0; i < 3; ++i) s.n[i] = nn[i];
     s.suelo = b ? mapa.baja(b->x, b->y - 20.0, b->z) : 261.0; if (std::fabs(s.suelo - 127.0) > 200.0) s.suelo = 261.0; }
   void llamas(const GirNivel& N) {
     for (int i = 0; i < 72; ++i) { auto& s = esl_[std::size_t(i)]; if (!s.vivo) continue; s.v[1] += 2.0;
-      if (std::fabs(s.p[1] - s.suelo) < std::fabs(s.v[1] / 2) || s.p[1] > s.suelo + 60.0) { if ((i & 7) == 0) prende(s.p[0], s.suelo, s.p[2], N, 0); s.vivo = false; continue; }
+      if (s.suelo < 200.0 && s.v[1] > 0 && s.p[1] > s.suelo - 40.0) { const double r = mapa.baja(s.p[0], s.suelo - 40.0, s.p[2]); if (r > s.suelo + 30.0) s.suelo = 261.0; }
+      if ((s.v[1] > 0 && std::fabs(s.p[1] - s.suelo) < std::fabs(s.v[1] / 2)) || s.p[1] > s.suelo + 60.0) { if ((i & 7) == 0) prende(s.p[0], s.suelo, s.p[2], N, 0); s.vivo = false; continue; }
       if (s.hayN && (std::fabs(s.p[0] - s.w[0]) < std::fabs(s.v[0] / 2) || std::fabs(s.p[2] - s.w[2]) < std::fabs(s.v[2] / 2)) && std::hypot(s.p[0] - s.w[0], s.p[2] - s.w[2]) < 90.0) {
         const double q = 2.0 * (s.v[0] * s.n[0] + s.v[1] * s.n[1] + s.v[2] * s.n[2]); s.v[0] = (s.v[0] - q * s.n[0]) / 4; s.v[2] = (s.v[2] - q * s.n[2]) / 4; s.hayN = false; s.choco = true; }
       for (int c = 0; c < 3; ++c) s.p[c] += s.v[c]; } }
